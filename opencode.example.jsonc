@@ -88,6 +88,11 @@
     //   memory (true), memoryTopK (4), memoryMinScore (0.3),
     //   memoryPrune (true; remove facts an explicit cardinal_remember
     //   supersedes, confirmed by update or negation language)
+    //   shortTerm (true): per-task .ai/SHORTTERM.md thought cache for Work and
+    //   Multi-step-job conversations. Reasoning-block findings are distilled
+    //   with embeddings, duplicate findings are filtered, and the file is
+    //   wiped when every goal is done or the final confidence check returns
+    //   COMPLETE; inert without a .ai/ directory
     //   userMemory (true), userMemoryPath (default: USER_CARDINAL.md in the
     //   system Documents directory; a directory gets /USER_CARDINAL.md
     //   appended), userMemoryTopK (4), userMemoryMinScore (0.3)
@@ -118,6 +123,7 @@
           "toolRetrieval": true,
           "memory": true,
           "memoryPrune": true,
+          "shortTerm": true,
           "userMemory": true,
           "search": true,
           "cache": false

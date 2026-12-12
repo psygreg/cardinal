@@ -117,9 +117,10 @@ Feature switches and defaults inside `embeddings`: `tools` / `toolExposure`
 floor for every embedder), skill suggestions always use the full
 `suggest` policy (`skillSuggestions` / `skills` are accepted but ignored),
 `memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
-`memoryPrune` (`true`), `userMemory` (`true`), `userMemoryPath` (defaults to
-`USER_CARDINAL.md` in the system Documents directory), `userMemoryTopK` (`4`),
-`userMemoryMinScore` (`0.3`), `search` (`true`), `cache` (`false`),
+`memoryPrune` (`true`), `shortTerm` (`true`), `userMemory` (`true`),
+`userMemoryPath` (defaults to `USER_CARDINAL.md` in the system Documents
+directory), `userMemoryTopK` (`4`), `userMemoryMinScore` (`0.3`), `search`
+(`true`), `cache` (`false`),
 `cacheThreshold` (`0.95`), `cacheMaxEntries` (`200`), `timeoutMs` (`20000`),
 `batchSize` (4 local / 16 remote), and `maxInputChars` (2,000 local / 8,000
 remote).
@@ -130,8 +131,8 @@ The plugin uses two local or remote models:
 
 - An OpenAI-compatible **embeddings endpoint** (`POST <baseURL>/embeddings`,
   `{ model, input }`) drives orchestration: tool retrieval, history
-  compaction, skill suggestions, loop detection, memory, semantic search and
-  the answer cache.
+  compaction, skill suggestions, long-term and short-term memory, semantic
+  search and the answer cache.
 - A **System One decision model** at `<baseURL>/systemone` is kept for the
   safety-critical checks and one advisory workflow classification: the shell
   guardrail, the confidence tool, and the conversation's task type. Local llama.cpp
@@ -209,6 +210,16 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 - **Embedding-driven skill suggestions**: on the opening prompt, the task is
   compared with each skill description and the closest matches are suggested.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
+- **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
+  Work or Multi-step-job conversation keeps a temporary `.ai/SHORTTERM.md`
+  thought cache for the current task. The embeddings model distills facts and
+  findings from the agent's reasoning blocks, and repeated observations are
+  filtered by embedding similarity before they are written. A reminder note
+  rides every model call of an eligible task, so the agent revisits the cache
+  through `cardinal_reminder`, records the approved plan with `cardinal_plan`,
+  and tracks goal status with `cardinal_progress`. Completing every goal, or a
+  `final` confidence check returning `COMPLETE`, wipes the file. Durable
+  project knowledge belongs in `.ai/LONGTERM.md` instead.
 - **Long-term project memory** (with embeddings): in a repository with a
   `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable
   facts are stored there as embedded Markdown chunks. A background pass extracts

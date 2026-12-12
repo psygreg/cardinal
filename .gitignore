@@ -25,6 +25,9 @@ Thumbs.db
 *.orig
 *.rej
 
+# Per-task thought cache (ephemeral; recreated by the plugin)
+.ai/SHORTTERM.md
+
 # Classifier debug logs (debugLog option writes here)
 cardinal.log
 *.log

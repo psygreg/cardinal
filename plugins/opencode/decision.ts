@@ -425,6 +425,12 @@ export const MEMORY_TOOL = "cardinal_remember";
 export const MEMORY_FORGET_TOOL = "cardinal_forget";
 export const USER_MEMORY_TOOL = "cardinal_remember_user";
 export const USER_MEMORY_FORGET_TOOL = "cardinal_forget_user";
+// Short-term task memory (.ai/SHORTTERM.md): the per-task thought cache. The
+// reminder tool reads it back; the plan and progress tools are the explicit
+// write surface the agent uses to keep goals and status in sync.
+export const SHORT_TERM_REMINDER_TOOL = "cardinal_reminder";
+export const SHORT_TERM_PLAN_TOOL = "cardinal_plan";
+export const SHORT_TERM_PROGRESS_TOOL = "cardinal_progress";
 export const SKILL_TOOL = "skill";
 export function contentToText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -448,6 +454,50 @@ export function proseOfMessage(msg: any): string {
     .map((p: any) => (typeof p?.text === "string" && p.text ? p.text : typeof p?.content === "string" ? p.content : ""))
     .join(" ")
     .trim();
+}
+
+// Reasoning blocks are structural for compaction but they are the raw material
+// of the short-term thought cache: the model's private findings, dead ends and
+// decisions usually appear there before (or instead of) the visible answer.
+// Extract only the reasoning parts, never tool payloads or visible prose.
+export function reasoningOfMessage(msg: any): string {
+  const direct =
+    (typeof msg?.reasoning === "string" && msg.reasoning) ||
+    (typeof msg?.reasoning_content === "string" && msg.reasoning_content) ||
+    "";
+  const parts = Array.isArray(msg?.content) ? msg.content : [];
+  const extracted = parts
+    .filter((p: any) => /^(?:thinking|reasoning|thought)$/i.test(String(p?.type ?? "")))
+    .map((p: any) =>
+      typeof p?.text === "string" && p.text
+        ? p.text
+        : typeof p?.thinking === "string" && p.thinking
+          ? p.thinking
+          : typeof p?.content === "string"
+            ? p.content
+            : "",
+    )
+    .join("\n")
+    .trim();
+  if (!direct) return extracted;
+  if (!extracted) return direct.trim();
+  return `${direct.trim()}\n${extracted}`;
+}
+
+// The short-term reminder is injected for the task kinds that keep working over
+// multiple turns. Information questions do not accumulate task state, so the
+// cache would be noise there.
+export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boolean {
+  return type === "work" || type === "multi-step";
+}
+
+export function buildShortTermMemoryNote(): string {
+  return (
+    `[Short-term task memory] This task has a short-term memory file, .ai/SHORTTERM.md, that persists across tool calls and turns but is cleared when the task completes. ` +
+    `Call ${SHORT_TERM_REMINDER_TOOL} to revisit the approved plan, recorded facts/findings, and progress before extending the work, or after a long run of tool calls. ` +
+    `After the user approves a plan of action, record its goals with ${SHORT_TERM_PLAN_TOOL}; track each goal with ${SHORT_TERM_PROGRESS_TOOL} as soon as its status changes. ` +
+    `Put durable, project-wide knowledge in .ai/LONGTERM.md (cardinal_remember), not here.`
+  );
 }
 
 // Messages whose content is entirely structural: tool results (role "tool"),
@@ -996,8 +1046,9 @@ export function loadedSkillIds(messages: any[]): Set<string> {
 // may explicitly instruct the model to call it, while retrieval only sees the
 // user prompt and could otherwise remove it as irrelevant. The tool-exposure
 // recovery tool is also core so it can restore the tools removed by this hook.
-// The semantic search and memory tools stay exposed whenever they are
-// registered, so the model can act on the orientation and retrieval notes.
+// The semantic search, memory and short-term task-memory tools stay exposed
+// whenever they are registered, so the model can act on the orientation,
+// retrieval and short-term reminder notes.
 export const TOOL_CORE = new Set([
   "read",
   "grep",
@@ -1019,6 +1070,9 @@ export const TOOL_CORE = new Set([
   MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
   USER_MEMORY_FORGET_TOOL,
+  SHORT_TERM_REMINDER_TOOL,
+  SHORT_TERM_PLAN_TOOL,
+  SHORT_TERM_PROGRESS_TOOL,
 ]);
 
 // Renders a nested tool result into plain text the model can read. OpenCode tool

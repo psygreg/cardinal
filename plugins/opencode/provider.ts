@@ -185,6 +185,9 @@ export interface EmbeddingsConfig {
   userMemoryPath?: string;
   userMemoryTopK: number;
   userMemoryMinScore: number;
+  // Short-term task memory in .ai/SHORTTERM.md. The per-task thought cache is
+  // captured from the agent's reasoning blocks and is reset on completion.
+  shortTerm: boolean;
   // The semantic_search tool over project docs and code.
   search: boolean;
   // Semantic answer cache (opening turn, plain-text answers only).
@@ -548,6 +551,7 @@ export function resolveEmbeddingsConfig(
     userMemoryPath: userMemoryPath?.trim() || undefined,
     userMemoryTopK: Math.round(clampNumber(object?.userMemoryTopK, USER_MEMORY_TOP_K, 1, 16)),
     userMemoryMinScore: clampNumber(object?.userMemoryMinScore, USER_MEMORY_MIN_SCORE, 0, 1),
+    shortTerm: object?.shortTerm !== false,
     search: object?.search !== false,
     cache: object?.cache === true,
     cacheThreshold: clampNumber(object?.cacheThreshold, SEMANTIC_CACHE_THRESHOLD, 0.5, 1),

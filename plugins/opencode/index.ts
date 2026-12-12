@@ -29,6 +29,9 @@ import {
   MEMORY_TOOL,
   SEMANTIC_SEARCH_TOOL,
   SHELL_ACTIONS,
+  SHORT_TERM_PLAN_TOOL,
+  SHORT_TERM_PROGRESS_TOOL,
+  SHORT_TERM_REMINDER_TOOL,
   SKILL_SUGGEST_MAX,
   SKILL_TOOL,
   TASK_TYPE_TOOL,
@@ -41,6 +44,7 @@ import {
   buildLoopWarning,
   describeConfidenceAssessment,
   buildSkillSuggestionBlock,
+  buildShortTermMemoryNote,
   buildWorkflowTaskAlreadyClassifiedResult,
   buildWorkflowTaskNote,
   buildWorkflowTaskRequestNote,
@@ -76,6 +80,7 @@ import {
   proseOfMessage,
   recentProseContext,
   restoreToolExposure,
+  shortTermMemoryEligible,
   scoreCommandDanger,
   SHELL_GUARD_THRESHOLD,
   skillSuggestionLine,
@@ -99,8 +104,17 @@ import {
   appendUserMemoryFacts,
   applySemanticToolExposure,
   buildHistoryDigest,
+  clearShortTermMemory,
   createEmbeddingClient,
   ensureProjectMemoryFile,
+  ensureShortTermMemory,
+  flushShortTermCapture,
+  formatShortTermMemory,
+  scheduleShortTermCapture,
+  shortTermCaptureCompleted,
+  shortTermMemorySealed,
+  updateShortTermProgress,
+  writeShortTermPlan,
   ensureUserMemoryFile,
   filterDurableProjectFacts,
   forgetProjectMemoryFact,
@@ -347,6 +361,7 @@ export default Plugin.define({
         config.embeddings.toolRetrieval ? "tool retrieval" : null,
         config.embeddings.memory ? "project memory" : null,
         config.embeddings.userMemory ? "user memory" : null,
+        config.embeddings.shortTerm ? "short-term task memory" : null,
         config.embeddings.search ? "semantic search" : null,
         config.embeddings.cache ? "answer cache" : null,
       ].filter(Boolean);
@@ -1225,6 +1240,25 @@ export default Plugin.define({
         }
       }
 
+      // ---- SUB-ROUTINE B2e: SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ----
+      // Work and multi-step tasks accumulate findings across many tool calls.
+      // The reminder rides every model call of such a task so the cache is
+      // consulted before extending the work, while reasoning blocks feed it in
+      // the background. The file is only created inside an opted-in .ai/ dir.
+      if (config.embeddings?.shortTerm && !shortTermCaptureCompleted(event.sessionID, promptKey)) {
+        const shortTermTask = workflowTaskTypeBySession.get(event.sessionID);
+        if (shortTermTask && shortTermMemoryEligible(shortTermTask) && embeddings) {
+          const shortTermRoot = ctx.location?.directory;
+          // Only advertise the cache after the file was actually ensured: a
+          // project without .ai/ (or a read-only one) should not tempt the
+          // model into calling tools that cannot work.
+          if (await ensureShortTermMemory(shortTermRoot, event.sessionID, shortTermTask)) {
+            scheduleShortTermCapture(embeddings, shortTermRoot, event.sessionID, shortTermTask, messages);
+            event.system.push({ type: "text", text: buildShortTermMemoryNote() });
+          }
+        }
+      }
+
       // ---- SUB-ROUTINE B3: PROJECT ORIENTATION NUDGE (AGENTS.md / .ai / semantic search) ----
       // The opening turn's model calls carry the note (its content cannot
       // change between continuations of the same prompt); the entry is dropped
@@ -1461,6 +1495,20 @@ export default Plugin.define({
             console.log(
               `[System One Tool]: ${kind} completion ${completion}, quality ${quality}, overall ${overall}, verdict ${assessment.verdict}.`,
             );
+            // The short-term memory is per task, not per session. A final
+            // confidence check that confirms completion is the clearest
+            // signal that the task is done, so the thought cache is wiped
+            // before the next request starts with a clean slate.
+            if (
+              kind === "final" &&
+              assessment.verdict === "COMPLETE" &&
+              config.embeddings?.shortTerm
+            ) {
+              const shortTermTask = workflowTaskTypeBySession.get(sessionID);
+              if (shortTermTask && shortTermMemoryEligible(shortTermTask)) {
+                await clearShortTermMemory(ctx.location?.directory, sessionID);
+              }
+            }
             return finish(describeConfidenceAssessment(assessment));
           } catch (error: any) {
             return finish(
@@ -1865,6 +1913,172 @@ export default Plugin.define({
               };
             }
             return { content: `[${USER_MEMORY_FORGET_TOOL}] No stored preference matched "${preference}".` };
+          },
+        });
+      });
+    }
+
+    // ==========================================
+    // TOOLS: SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md)
+    // ==========================================
+    // The per-task thought cache. Reasoning blocks are summarized into the
+    // Findings section in the background; these tools expose the read side and
+    // the explicit write side (approved plan and goal status). The cache only
+    // applies to work and multi-step tasks and is wiped once every goal is done.
+    if (config.embeddings?.shortTerm) {
+      const shortTermTaskOf = (sessionID: string): WorkflowTaskType | undefined =>
+        workflowTaskTypeBySession.get(sessionID);
+
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: SHORT_TERM_REMINDER_TOOL,
+          description:
+            "Read the short-term task memory (.ai/SHORTTERM.md), the thought cache holding the current task's approved plan and the deduplicated facts captured from your reasoning. Use it at the start of a work or multi-step task and whenever you need to revisit what you already established, instead of re-reading the same files or rediscovering the same findings. Pending reasoning is summarized before the answer is returned. The file is wiped once the task is complete; durable project knowledge belongs in .ai/LONGTERM.md (cardinal_remember).",
+          input: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+          execute: async (_input: any, context: any) => {
+            const sessionID = String(context?.sessionID ?? "");
+            if (!sessionID) return { content: `[${SHORT_TERM_REMINDER_TOOL}] Cannot identify the current session.` };
+            const root = ctx.location?.directory;
+            if (!root) return { content: `[${SHORT_TERM_REMINDER_TOOL}] No working directory; short-term memory is unavailable.` };
+            const task = shortTermTaskOf(sessionID);
+            if (!task || !shortTermMemoryEligible(task)) {
+              return {
+                content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory applies to work and multi-step tasks only.`,
+              };
+            }
+            if (shortTermMemorySealed(sessionID)) {
+              return {
+                content: `[${SHORT_TERM_REMINDER_TOOL}] This task was completed and its short-term memory was wiped. The cache reopens on the next user prompt; use .ai/LONGTERM.md (cardinal_remember) for durable knowledge.`,
+              };
+            }
+            const ensured = await ensureShortTermMemory(root, sessionID, task);
+            if (!ensured) {
+              return {
+                content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory is only available in projects carrying a .ai/ directory.`,
+              };
+            }
+            await flushShortTermCapture(sessionID);
+            const snapshot = await ensureShortTermMemory(root, sessionID, task);
+            if (!snapshot) return { content: `[${SHORT_TERM_REMINDER_TOOL}] Could not read .ai/SHORTTERM.md.` };
+            return { content: formatShortTermMemory(snapshot) };
+          },
+        });
+      });
+
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: SHORT_TERM_PLAN_TOOL,
+          description:
+            "Record the approved plan of action for the current work or multi-step task in the short-term memory (.ai/SHORTTERM.md). Call it only after the user approves the plan; pass every goal as a short, self-contained step. A new call replaces the previous plan, so include all goals again when the plan changes. Track status with cardinal_progress; when every goal is done the memory is cleared automatically.",
+          input: {
+            type: "object",
+            properties: {
+              goals: {
+                type: "array",
+                items: { type: "string" },
+                description: "The approved goals, one short sentence per step, in execution order.",
+              },
+            },
+            required: ["goals"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const sessionID = String(context?.sessionID ?? "");
+            if (!sessionID) return { content: `[${SHORT_TERM_PLAN_TOOL}] Cannot identify the current session.` };
+            const root = ctx.location?.directory;
+            if (!root) return { content: `[${SHORT_TERM_PLAN_TOOL}] No working directory; short-term memory is unavailable.` };
+            const task = shortTermTaskOf(sessionID);
+            if (!task || !shortTermMemoryEligible(task)) {
+              return {
+                content: `[${SHORT_TERM_PLAN_TOOL}] Short-term planning applies to work and multi-step tasks only.`,
+              };
+            }
+            if (shortTermMemorySealed(sessionID)) {
+              return {
+                content: `[${SHORT_TERM_PLAN_TOOL}] This task was completed and its short-term memory was wiped. Record a new plan on the next user prompt; use .ai/LONGTERM.md (cardinal_remember) for durable knowledge.`,
+              };
+            }
+            const snapshot = await writeShortTermPlan(root, sessionID, task, input?.goals);
+            if (!snapshot) {
+              return {
+                content: `[${SHORT_TERM_PLAN_TOOL}] No plan recorded: provide at least one goal and a project with a .ai/ directory.`,
+              };
+            }
+            return { content: formatShortTermMemory(snapshot) };
+          },
+        });
+      });
+
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: SHORT_TERM_PROGRESS_TOOL,
+          description:
+            "Update the status of one goal in the current task's short-term memory (.ai/SHORTTERM.md). Pass the goal text (or its 1-based number) and a status: pending, in-progress, done, or blocked. Add a short note when it carries a decision or a finding the next steps depend on. Call it as soon as a goal changes state, not at the end of the task. When every goal is done the memory is wiped automatically.",
+          input: {
+            type: "object",
+            properties: {
+              goal: {
+                type: "string",
+                description: "The goal text as stored in the plan, or its 1-based number.",
+              },
+              status: {
+                type: "string",
+                enum: ["pending", "in-progress", "done", "blocked"],
+                description: "The goal's new status.",
+              },
+              note: {
+                type: "string",
+                description: "Optional short note: the outcome, blocker, or finding tied to this status change.",
+              },
+            },
+            required: ["goal", "status"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const sessionID = String(context?.sessionID ?? "");
+            if (!sessionID) return { content: `[${SHORT_TERM_PROGRESS_TOOL}] Cannot identify the current session.` };
+            const root = ctx.location?.directory;
+            if (!root) return { content: `[${SHORT_TERM_PROGRESS_TOOL}] No working directory; short-term memory is unavailable.` };
+            const task = shortTermTaskOf(sessionID);
+            if (!task || !shortTermMemoryEligible(task)) {
+              return {
+                content: `[${SHORT_TERM_PROGRESS_TOOL}] Short-term progress tracking applies to work and multi-step tasks only.`,
+              };
+            }
+            if (shortTermMemorySealed(sessionID)) {
+              return {
+                content: `[${SHORT_TERM_PROGRESS_TOOL}] This task was completed and its short-term memory was wiped. Progress tracking reopens on the next user prompt.`,
+              };
+            }
+            const result = await updateShortTermProgress(
+              root,
+              sessionID,
+              task,
+              input?.goal,
+              input?.status,
+              input?.note,
+            );
+            if (!result) {
+              return { content: `[${SHORT_TERM_PROGRESS_TOOL}] Could not update .ai/SHORTTERM.md; use a known status.` };
+            }
+            if (!result.found) {
+              const listed = result.snapshot.goals.length > 0
+                ? `\nCurrent goals:\n${result.snapshot.goals.map((goal, index) => `${index + 1}. ${goal.text}`).join("\n")}`
+                : "\nNo plan is recorded yet; call cardinal_plan with the approved goals first.";
+              return {
+                content: `[${SHORT_TERM_PROGRESS_TOOL}] No goal matched "${String(input?.goal ?? "")}".${listed}`,
+              };
+            }
+            if (result.cleared) {
+              return {
+                content: `[${SHORT_TERM_PROGRESS_TOOL}] Goal updated and every goal is now done; the short-term memory was wiped. Save durable knowledge with cardinal_remember.`,
+              };
+            }
+            return { content: formatShortTermMemory(result.snapshot) };
           },
         });
       });

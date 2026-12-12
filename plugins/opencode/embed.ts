@@ -28,9 +28,11 @@ import {
   historyMessageKey,
   isFoldBlock,
   isStructuralMessage,
+  latestUserPromptKey,
   proseOfMessage,
+  reasoningOfMessage,
 } from "./decision";
-import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan } from "./decision";
+import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan, WorkflowTaskType } from "./decision";
 
 // One shared limit across every feature. A laptop runs the embeddings and
 // decision models on the same memory; the shared inference gate serializes
@@ -1225,7 +1227,11 @@ export function createEmbeddingClient(
 
     return texts.map((_, i) => {
       const embedding = ordered[i]?.row?.embedding ?? ordered[i]?.row;
-      return Array.isArray(embedding) ? normalizeVector(embedding) : null;
+      // llama.cpp's native /embeddings route wraps each text's vector one level
+      // deeper than the OpenAI shape (`embedding: [[...]]`). Accept both so a
+      // local server works regardless of which route it serves.
+      const vector = Array.isArray(embedding) && Array.isArray(embedding[0]) ? embedding[0] : embedding;
+      return Array.isArray(vector) ? normalizeVector(vector) : null;
     });
   };
 
@@ -3620,6 +3626,660 @@ export function scheduleUserMemoryCapture(
     });
 }
 
+// ============ SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ============
+// The per-task thought cache. Unlike LONGTERM.md, which keeps durable
+// project-wide facts across sessions, this file belongs to one Work or
+// Multi-step job task: it holds the approved plan, each goal's status and the
+// findings distilled from the agent's own reasoning blocks. It is deliberately
+// short-lived and is cleared when the task completes.
+//
+// The embeddings model is used in two places: the digest pass selects the
+// sentences worth keeping from a batch of reasoning, and the duplicate gate
+// compares a candidate with the stored plan/findings so repeated observations
+// do not accumulate. Both fail closed for the cache (nothing dirty is written)
+// and fail open for the session (the reminder and plan tools keep working).
+
+export const SHORT_TERM_FILENAME = "SHORTTERM.md";
+export const SHORT_TERM_HEADER = `# SHORTTERM
+
+<!-- Short-term task memory read and written by Cardinal. It holds the approved plan, goal progress and findings for the current task; the file is cleared when the task completes. Durable project knowledge belongs in .ai/LONGTERM.md instead. -->
+`;
+export const SHORT_TERM_MAX_GOALS = 24;
+export const SHORT_TERM_MAX_GOAL_CHARS = 300;
+export const SHORT_TERM_MAX_FINDINGS = 24;
+export const SHORT_TERM_MAX_FINDING_CHARS = 500;
+// Captured findings are short, self-contained claims, so paraphrases of the same
+// claim usually land well above this score while unrelated technical facts stay
+// far below it. The exact-text and token-containment checks still run first; the
+// embedding pass only catches restatements those miss.
+export const SHORT_TERM_DUPLICATE_SIMILARITY = 0.65;
+export const SHORT_TERM_CAPTURE_MAX_PENDING = 24;
+export const SHORT_TERM_CAPTURE_MAX_CHARS = 12_000;
+
+export type ShortTermGoalStatus = "pending" | "in-progress" | "done" | "blocked";
+
+export interface ShortTermGoal {
+  text: string;
+  status: ShortTermGoalStatus;
+  note?: string;
+}
+
+export interface ShortTermSnapshot {
+  exists: boolean;
+  sessionID?: string;
+  task?: WorkflowTaskType;
+  goals: ShortTermGoal[];
+  findings: string[];
+}
+
+export interface ShortTermUpdateResult {
+  snapshot: ShortTermSnapshot;
+  found: boolean;
+  cleared: boolean;
+}
+
+const SHORT_TERM_OWNER_RE = /<!--\s*cardinal-short-term:\s*session=(\S+)\s+task=(\S+)\s*-->/i;
+const SHORT_TERM_GOAL_RE = /^\s*[-*]\s+\[([ xX~!])\]\s+(.+?)\s*$/;
+const SHORT_TERM_GOAL_NOTE_RE = /^(.*?)\s+\(note:\s*(.*)\)$/;
+
+function shortTermStatusOfMarker(marker: string): ShortTermGoalStatus {
+  if (marker === "x" || marker === "X") return "done";
+  if (marker === "~") return "in-progress";
+  if (marker === "!") return "blocked";
+  return "pending";
+}
+
+function shortTermMarkerOfStatus(status: ShortTermGoalStatus): string {
+  if (status === "done") return "x";
+  if (status === "in-progress") return "~";
+  if (status === "blocked") return "!";
+  return " ";
+}
+
+function normalizeShortTermStatus(value: unknown): ShortTermGoalStatus | undefined {
+  const text = String(value ?? "").trim().toLowerCase().replace(/[_\s]+/g, "-");
+  if (text === "pending" || text === "todo" || text === "open") return "pending";
+  if (text === "in-progress" || text === "doing" || text === "active") return "in-progress";
+  if (text === "done" || text === "complete" || text === "completed") return "done";
+  if (text === "blocked" || text === "block" || text === "stuck") return "blocked";
+  return undefined;
+}
+
+function shortTermSection(text: string, heading: string): string {
+  const pattern = new RegExp(`^##\\s+${heading}\\s*$`, "im");
+  const match = pattern.exec(text);
+  if (!match) return "";
+  const rest = text.slice(match.index + match[0].length);
+  const next = /^##\s+/m.exec(rest);
+  return next ? rest.slice(0, next.index) : rest;
+}
+
+function cleanShortTermLine(value: string, maxChars: number): string {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .replace(/^(?:(?:[-*+]|\d+[.)])\s+)+/, "")
+    .trim()
+    .slice(0, maxChars);
+}
+
+function parseShortTermSnapshot(text: string): ShortTermSnapshot {
+  const owner = SHORT_TERM_OWNER_RE.exec(text);
+  const taskText = owner?.[2];
+  const task: WorkflowTaskType | undefined =
+    taskText === "work" || taskText === "multi-step" || taskText === "information"
+      ? (taskText as WorkflowTaskType)
+      : undefined;
+  const goals: ShortTermGoal[] = [];
+  for (const line of shortTermSection(text, "Plan").split(/\r?\n/)) {
+    const match = SHORT_TERM_GOAL_RE.exec(line);
+    if (!match) continue;
+    let goalText = match[2].trim();
+    let note: string | undefined;
+    const noteMatch = SHORT_TERM_GOAL_NOTE_RE.exec(goalText);
+    if (noteMatch) {
+      goalText = noteMatch[1].trim();
+      note = cleanShortTermLine(noteMatch[2], SHORT_TERM_MAX_FINDING_CHARS) || undefined;
+    }
+    if (!goalText) continue;
+    goals.push({
+      text: cleanShortTermLine(goalText, SHORT_TERM_MAX_GOAL_CHARS),
+      status: shortTermStatusOfMarker(match[1]),
+      note,
+    });
+  }
+  const findings = shortTermSection(text, "Findings")
+    .split(/\r?\n/)
+    .map((line) => line.match(/^\s*[-*]\s+(.+?)\s*$/)?.[1] ?? "")
+    .map((line) => cleanShortTermLine(line, SHORT_TERM_MAX_FINDING_CHARS))
+    .filter((line) => line && !line.startsWith("<!--"));
+  return {
+    exists: Boolean(owner?.[1]),
+    sessionID: owner?.[1],
+    task,
+    goals: goals.slice(0, SHORT_TERM_MAX_GOALS),
+    findings: findings.slice(-SHORT_TERM_MAX_FINDINGS),
+  };
+}
+
+function renderShortTermSnapshot(snapshot: ShortTermSnapshot): string {
+  const lines = [SHORT_TERM_HEADER.trimEnd(), ""];
+  if (snapshot.sessionID && snapshot.task) {
+    lines.push(`<!-- cardinal-short-term: session=${snapshot.sessionID} task=${snapshot.task} -->`, "");
+  }
+  lines.push("## Plan", "");
+  for (const goal of snapshot.goals) {
+    const note = goal.note ? ` (note: ${goal.note})` : "";
+    lines.push(`- [${shortTermMarkerOfStatus(goal.status)}] ${goal.text}${note}`);
+  }
+  if (snapshot.goals.length === 0) lines.push("<!-- No approved plan recorded yet. -->");
+  lines.push("", "## Findings", "");
+  for (const finding of snapshot.findings) lines.push(`- ${finding}`);
+  if (snapshot.findings.length === 0) lines.push("<!-- No findings recorded yet. -->");
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function shortTermFileOf(root: string): string {
+  return `${root}/.ai/${SHORT_TERM_FILENAME}`;
+}
+
+export async function readShortTermMemory(root: string | undefined): Promise<ShortTermSnapshot | undefined> {
+  const dir = await projectAIDirectory(root);
+  if (!dir) return undefined;
+  try {
+    const { readFile } = await import("node:fs/promises");
+    return parseShortTermSnapshot(await readFile(`${dir}/${SHORT_TERM_FILENAME}`, "utf8"));
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return { exists: false, goals: [], findings: [] };
+    return undefined;
+  }
+}
+
+async function writeShortTermSnapshot(root: string, snapshot: ShortTermSnapshot): Promise<void> {
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(shortTermFileOf(root), renderShortTermSnapshot(snapshot), "utf8");
+}
+
+async function ensureShortTermMemoryLocked(
+  root: string,
+  sessionID: string,
+  task: WorkflowTaskType,
+): Promise<ShortTermSnapshot | undefined> {
+  const existing = await readShortTermMemory(root);
+  if (!existing) return undefined;
+  if (existing.exists && existing.sessionID === sessionID && existing.task === task) return existing;
+  if (existing.sessionID && (existing.sessionID !== sessionID || existing.task !== task)) {
+    // Another conversation or task kind owns the stale cache: drop its capture
+    // buffer together with the file so old reasoning cannot leak into this task.
+    shortTermCaptureBySession.delete(existing.sessionID);
+  }
+  const fresh: ShortTermSnapshot = { exists: true, sessionID, task, goals: [], findings: [] };
+  await writeShortTermSnapshot(root, fresh);
+  return fresh;
+}
+
+export async function ensureShortTermMemory(
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+): Promise<ShortTermSnapshot | undefined> {
+  if (!root) return undefined;
+  try {
+    return await queueMemoryWrite(shortTermFileOf(root), () => ensureShortTermMemoryLocked(root, sessionID, task));
+  } catch {
+    // A read-only .ai/ directory (or a transient filesystem error) must not
+    // break the model call that asked for the cache.
+    return undefined;
+  }
+}
+
+// Drops the session's queued reasoning without letting the next model call
+// re-discover it. The keys move to `captured` because they belong to the task
+// that was just completed, and the current prompt is sealed: reasoning that the
+// agent produces while wrapping up cannot refill a cache that was just wiped.
+// A later user prompt opens capture again.
+function discardShortTermPending(sessionID: string | undefined): void {
+  if (!sessionID) return;
+  const state = shortTermCaptureBySession.get(sessionID);
+  if (!state) return;
+  for (const item of state.pending) state.captured.add(item.key);
+  state.pending = [];
+  state.pendingKeys.clear();
+  state.completedPromptKey = state.promptKey;
+}
+
+// Truncates the cache to its header. Keeping the file (rather than unlinking
+// it) preserves the repository's opt-in and avoids a missing-file warning; the
+// memory itself is gone, which is what "wiped" means here.
+export async function clearShortTermMemory(root: string | undefined, sessionID?: string): Promise<boolean> {
+  if (!root) return false;
+  try {
+    return await queueMemoryWrite(shortTermFileOf(root), async () => {
+      const existing = await readShortTermMemory(root);
+      if (!existing) return false;
+      if (sessionID && existing.sessionID && existing.sessionID !== sessionID) return false;
+      const { writeFile } = await import("node:fs/promises");
+      await writeFile(shortTermFileOf(root), SHORT_TERM_HEADER, "utf8");
+      discardShortTermPending(sessionID ?? existing.sessionID);
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeShortTermGoals(input: unknown): string[] {
+  const raw = Array.isArray(input)
+    ? input
+    : typeof input === "string"
+      ? input.split(/\r?\n/)
+      : [];
+  const goals: string[] = [];
+  const seen = new Set<string>();
+  for (const value of raw) {
+    const text = cleanShortTermLine(String(value ?? ""), SHORT_TERM_MAX_GOAL_CHARS);
+    const key = normalizeMemoryLine(text);
+    if (!text || !key || seen.has(key)) continue;
+    seen.add(key);
+    goals.push(text);
+    if (goals.length >= SHORT_TERM_MAX_GOALS) break;
+  }
+  return goals;
+}
+
+export async function writeShortTermPlan(
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+  goalsInput: unknown,
+): Promise<ShortTermSnapshot | undefined> {
+  if (!root) return undefined;
+  const goals = normalizeShortTermGoals(goalsInput);
+  if (goals.length === 0) return undefined;
+  try {
+    return await queueMemoryWrite(shortTermFileOf(root), async () => {
+      // The completion wipe may have run after the tool checked the seal but
+      // before this queued write acquired the file. Re-check inside the queue.
+      if (shortTermMemorySealed(sessionID)) return undefined;
+      const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
+      if (!snapshot) return undefined;
+      const next: ShortTermSnapshot = {
+        ...snapshot,
+        goals: goals.map((text) => ({ text, status: "pending" as const })),
+      };
+      await writeShortTermSnapshot(root, next);
+      return next;
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function findShortTermGoal(goals: ShortTermGoal[], reference: string): number {
+  const numeric = Number(reference);
+  if (Number.isInteger(numeric) && numeric >= 1 && numeric <= goals.length) return numeric - 1;
+  const wanted = normalizeMemoryLine(reference);
+  if (!wanted) return -1;
+  const exact = goals.findIndex((goal) => normalizeMemoryLine(goal.text) === wanted);
+  if (exact >= 0) return exact;
+  const matches: number[] = [];
+  goals.forEach((goal, index) => {
+    if (normalizeMemoryLine(goal.text).includes(wanted)) matches.push(index);
+  });
+  return matches.length === 1 ? matches[0] : -1;
+}
+
+export async function updateShortTermProgress(
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+  goalReference: unknown,
+  statusInput: unknown,
+  noteInput?: unknown,
+): Promise<ShortTermUpdateResult | undefined> {
+  if (!root) return undefined;
+  const status = normalizeShortTermStatus(statusInput);
+  if (!status) return undefined;
+  try {
+    return await queueMemoryWrite(shortTermFileOf(root), async () => {
+      if (shortTermMemorySealed(sessionID)) return undefined;
+      const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
+      if (!snapshot) return undefined;
+      const index = findShortTermGoal(snapshot.goals, String(goalReference ?? "").trim());
+      if (index < 0) {
+        return { snapshot, found: false, cleared: false };
+      }
+      const note = noteInput === undefined ? undefined : cleanShortTermLine(String(noteInput), SHORT_TERM_MAX_FINDING_CHARS);
+      const goals = snapshot.goals.map((goal, goalIndex) =>
+        goalIndex === index
+          ? { ...goal, status, note: note === undefined ? goal.note : note || undefined }
+          : goal,
+      );
+      const updated: ShortTermSnapshot = { ...snapshot, goals };
+      if (goals.every((goal) => goal.status === "done")) {
+        const { writeFile } = await import("node:fs/promises");
+        await writeFile(shortTermFileOf(root), SHORT_TERM_HEADER, "utf8");
+        discardShortTermPending(sessionID);
+        return { snapshot: updated, found: true, cleared: true };
+      }
+      await writeShortTermSnapshot(root, updated);
+      return { snapshot: updated, found: true, cleared: false };
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+async function filterDuplicateShortTermFacts(
+  client: EmbeddingClient,
+  candidates: PreparedMemoryFact[],
+  references: PreparedMemoryFact[],
+): Promise<{ kept: PreparedMemoryFact[]; answered: boolean }> {
+  const lexical = candidates.filter(
+    (candidate) => !references.some((reference) => preparedMemoryFactsRedundant(candidate, reference)),
+  );
+  if (lexical.length === 0) return { kept: [], answered: true };
+  // One new finding with nothing stored needs no request. A larger first batch
+  // still goes through the embedding gate so two paraphrases of the same
+  // observation cannot enter the cache together.
+  if (references.length === 0 && lexical.length <= 1) return { kept: lexical, answered: true };
+
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed(
+      [...lexical.map((fact) => fact.text), ...references.map((fact) => fact.text)],
+      {
+        stable: (_text, index) => index >= lexical.length,
+        task: "clustering",
+      },
+    );
+  } catch {
+    // Embeddings unavailable: keep the stored summary stable rather than risk
+    // writing a near-duplicate. The caller retries the same batch later.
+    return { kept: [], answered: false };
+  }
+  const candidateVectors = vectors.slice(0, lexical.length);
+  const referenceVectors = vectors.slice(lexical.length);
+  if (candidateVectors.some((vector) => !vector) || referenceVectors.some((vector) => !vector)) {
+    return { kept: [], answered: false };
+  }
+
+  const kept: PreparedMemoryFact[] = [];
+  const keptVectors: number[][] = [];
+  lexical.forEach((candidate, index) => {
+    const vector = candidateVectors[index] as number[];
+    const duplicate = [...referenceVectors, ...keptVectors].some(
+      (other) => other && cosineSimilarity(vector, other as number[]) >= SHORT_TERM_DUPLICATE_SIMILARITY,
+    );
+    if (duplicate) return;
+    kept.push(candidate);
+    keptVectors.push(vector);
+  });
+  return { kept, answered: true };
+}
+
+export async function appendShortTermFindings(
+  client: EmbeddingClient | undefined,
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+  factsInput: string[],
+  shouldWrite?: () => boolean,
+): Promise<{ written: number; answered: boolean }> {
+  if (!client || !root || factsInput.length === 0) return { written: 0, answered: false };
+  const candidates: PreparedMemoryFact[] = [];
+  for (const value of factsInput) {
+    const text = cleanShortTermLine(memoryFactText(String(value ?? "")), SHORT_TERM_MAX_FINDING_CHARS);
+    if (text.length < 16 || isMemoryFactJunk(text) || MEMORY_SECRET_CANDIDATE_RE.test(text)) continue;
+    if (!candidates.some((candidate) => preparedMemoryFactsRedundant(candidate, prepareMemoryFact(text)))) {
+      candidates.push(prepareMemoryFact(text));
+    }
+  }
+  if (candidates.length === 0) return { written: 0, answered: true };
+
+  try {
+    return await queueMemoryWrite(shortTermFileOf(root), async () => {
+      // A background pass may hold an embedding response from before the task
+      // was completed. Re-check inside the write queue so a wipe cannot be
+      // undone by findings that were already in flight.
+      if (shouldWrite && !shouldWrite()) return { written: 0, answered: true };
+      const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
+      if (!snapshot) return { written: 0, answered: false };
+      const references = [...snapshot.goals.map((goal) => goal.text), ...snapshot.findings].map(prepareMemoryFact);
+      const filtered = await filterDuplicateShortTermFacts(client, candidates, references);
+      if (filtered.kept.length === 0) return { written: 0, answered: filtered.answered };
+      const next: ShortTermSnapshot = {
+        ...snapshot,
+        findings: [...snapshot.findings, ...filtered.kept.map((fact) => fact.text)].slice(-SHORT_TERM_MAX_FINDINGS),
+      };
+      await writeShortTermSnapshot(root, next);
+      return { written: filtered.kept.length, answered: true };
+    });
+  } catch {
+    return { written: 0, answered: false };
+  }
+}
+
+// Summarize the agent's reasoning with the same embedding digest the session
+// fold uses. The digest's bucket labels are stripped before storage, so a
+// finding appears once and the duplicate gate compares fact text to fact text.
+export async function captureShortTermFindings(
+  client: EmbeddingClient,
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+  reasoningText: string,
+  shouldWrite?: () => boolean,
+): Promise<{ written: number; answered: boolean }> {
+  if (!client || !root || !reasoningText.trim()) return { written: 0, answered: false };
+  let digest: { lines: string[]; cacheable: boolean };
+  try {
+    // Keep the newest reasoning when a batch exceeds the cap: the latest
+    // findings are what the next step depends on, and the pending buffer
+    // already drops its oldest messages at SHORT_TERM_CAPTURE_MAX_PENDING.
+    digest = await buildHistoryDigest(
+      client,
+      reasoningText.length > SHORT_TERM_CAPTURE_MAX_CHARS
+        ? reasoningText.slice(-SHORT_TERM_CAPTURE_MAX_CHARS)
+        : reasoningText,
+    );
+  } catch {
+    return { written: 0, answered: false };
+  }
+  if (!digest.cacheable) return { written: 0, answered: false };
+  // The digest classifies any sentence its buckets recognize, including
+  // reasoning narration ("Let me check the next file") and status updates.
+  // A thought cache holds findings, not the stream of consciousness that
+  // produced them, so the same narration and secret guards used by long-term
+  // memory run before anything reaches the file.
+  const facts = digest.lines
+    .map(memoryFactText)
+    .filter((fact) => {
+      const text = cleanShortTermLine(fact, SHORT_TERM_MAX_FINDING_CHARS);
+      return (
+        text.length >= 16 &&
+        !isMemoryFactJunk(text) &&
+        !sessionBoundMemoryReason(text) &&
+        !MEMORY_SECRET_CANDIDATE_RE.test(text)
+      );
+    });
+  if (facts.length === 0) return { written: 0, answered: true };
+  return appendShortTermFindings(client, root, sessionID, task, facts, shouldWrite);
+}
+
+export interface ShortTermCaptureState {
+  captured: Set<string>;
+  pending: Array<{ key: string; text: string }>;
+  pendingKeys: Set<string>;
+  inFlight: boolean;
+  promise: Promise<void> | null;
+  client?: EmbeddingClient;
+  root?: string;
+  task?: WorkflowTaskType;
+  lastAnswered?: boolean;
+  // Latest user prompt seen by the scheduler, and the prompt whose task was
+  // already completed. Capture stays sealed after a wipe until a new prompt.
+  promptKey?: string;
+  completedPromptKey?: string;
+}
+
+export const shortTermCaptureBySession = new Map<string, ShortTermCaptureState>();
+
+function shortTermCaptureSealed(state: ShortTermCaptureState | undefined): boolean {
+  return Boolean(state?.promptKey && state.completedPromptKey === state.promptKey);
+}
+
+// True when the cache for this session was completed during the current user
+// prompt. The context hook uses it to stop recreating and advertising a file
+// that the task just wiped, until a new prompt starts a new task.
+export function shortTermCaptureCompleted(sessionID: string, promptKey: string | undefined): boolean {
+  if (!sessionID || !promptKey) return false;
+  return shortTermCaptureBySession.get(sessionID)?.completedPromptKey === promptKey;
+}
+
+// True while the current prompt's task is completed and its cache is wiped.
+// The short-term tools consult it so a late reminder/plan/progress call cannot
+// recreate the file; the next prompt clears the seal in the scheduler.
+export function shortTermMemorySealed(sessionID: string): boolean {
+  if (!sessionID) return false;
+  return shortTermCaptureSealed(shortTermCaptureBySession.get(sessionID));
+}
+
+// Drains every queued batch, not just the one that was in flight when the
+// reminder asked. Reasoning that arrived during the first batch is summarized
+// too, so the file the tool reads is current.
+async function runShortTermCapture(sessionID: string): Promise<void> {
+  const initial = shortTermCaptureBySession.get(sessionID);
+  const client = initial?.client;
+  const root = initial?.root;
+  const task = initial?.task;
+  if (!initial || !client || !root || !task || initial.inFlight) return;
+  initial.inFlight = true;
+  initial.lastAnswered = true;
+  initial.promise = (async () => {
+    while (true) {
+      const state = shortTermCaptureBySession.get(sessionID);
+      if (!state || state.pending.length === 0) return;
+      const batch = [...state.pending];
+      const batchKeys = new Set(batch.map((item) => item.key));
+      const batchText = batch.map((item) => item.text).join("\n\n");
+      const result = await captureShortTermFindings(client, root, sessionID, task, batchText, () => {
+        // A wipe or another session taking over the file removes or replaces
+        // this state; the batch belongs to the old task and must not write.
+        const current = shortTermCaptureBySession.get(sessionID);
+        return current === state && !shortTermCaptureSealed(current);
+      });
+      state.lastAnswered = result.answered;
+      if (!result.answered) return;
+      for (const key of batchKeys) {
+        state.captured.add(key);
+        state.pendingKeys.delete(key);
+      }
+      state.pending = state.pending.filter((item) => !batchKeys.has(item.key));
+    }
+  })()
+    .catch(() => {
+      // Best-effort cache: a failed pass leaves the reasoning pending.
+      const state = shortTermCaptureBySession.get(sessionID);
+      if (state) state.lastAnswered = false;
+    })
+    .finally(() => {
+      const current = shortTermCaptureBySession.get(sessionID);
+      if (!current) return;
+      current.inFlight = false;
+      current.promise = null;
+    });
+}
+
+export async function flushShortTermCapture(sessionID: string): Promise<void> {
+  // A reminder may arrive while a background pass is running. Wait for it,
+  // then process anything queued after it, stopping if the endpoint fails so
+  // an outage never turns into a retry loop inside one tool call.
+  for (let round = 0; round < 3; round += 1) {
+    let state = shortTermCaptureBySession.get(sessionID);
+    if (!state) return;
+    if (state.inFlight) {
+      await state.promise?.catch(() => undefined);
+      continue;
+    }
+    if (state.pending.length === 0) return;
+    await runShortTermCapture(sessionID);
+    state = shortTermCaptureBySession.get(sessionID);
+    if (!state || state.lastAnswered === false || state.pending.length === 0) return;
+  }
+}
+
+export function scheduleShortTermCapture(
+  client: EmbeddingClient | undefined,
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+  messages: any[],
+): void {
+  if (!client || !root || messages.length === 0) return;
+  let state = shortTermCaptureBySession.get(sessionID);
+  if (!state) {
+    state = { captured: new Set(), pending: [], pendingKeys: new Set(), inFlight: false, promise: null };
+    shortTermCaptureBySession.set(sessionID, state);
+  }
+  state.client = client;
+  state.root = root;
+  state.task = task;
+  const promptKey = latestUserPromptKey(messages);
+  if (state.completedPromptKey && promptKey && state.completedPromptKey !== promptKey) {
+    state.completedPromptKey = undefined;
+  }
+  state.promptKey = promptKey;
+  // The task was wiped during this prompt. The remaining responses and tool
+  // continuations must not recreate findings from scratch; a new user prompt
+  // clears the seal above.
+  if (promptKey && state.completedPromptKey === promptKey) return;
+  for (const message of messages) {
+    const text = reasoningOfMessage(message).trim();
+    if (!text) continue;
+    // A reasoning block can live outside `content`, so the history key alone
+    // would collapse every reasoning-only assistant turn into one key. Mix in
+    // the text's hash so each distinct thought is captured once.
+    const key = `${historyMessageKey(message)}:${hashText(text)}`;
+    if (state.captured.has(key) || state.pendingKeys.has(key)) continue;
+    state.pending.push({ key, text });
+    state.pendingKeys.add(key);
+  }
+  if (state.pending.length > SHORT_TERM_CAPTURE_MAX_PENDING) {
+    const overflow = state.pending.splice(0, state.pending.length - SHORT_TERM_CAPTURE_MAX_PENDING);
+    for (const item of overflow) {
+      state.pendingKeys.delete(item.key);
+      state.captured.add(item.key);
+    }
+  }
+  void runShortTermCapture(sessionID);
+}
+
+export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
+  const statusLabel = (status: ShortTermGoalStatus): string =>
+    status === "in-progress" ? "in progress" : status;
+  const lines = ["[Short-term task memory] File: .ai/SHORTTERM.md"];
+  if (snapshot.goals.length === 0) {
+    lines.push("Plan: no approved plan recorded yet. After the user approves a plan, record its goals with cardinal_plan.");
+  } else {
+    lines.push("Plan and progress:");
+    snapshot.goals.forEach((goal, index) => {
+      const note = goal.note ? ` — ${goal.note}` : "";
+      lines.push(`${index + 1}. [${statusLabel(goal.status)}] ${goal.text}${note}`);
+    });
+    lines.push(
+      "Update a goal with cardinal_progress as soon as its status changes; when every goal is done the memory is cleared automatically.",
+    );
+  }
+  if (snapshot.findings.length === 0) {
+    lines.push("Findings: none recorded yet.");
+  } else {
+    lines.push("Findings:");
+    for (const finding of snapshot.findings) lines.push(`- ${finding}`);
+  }
+  lines.push("Durable project-wide knowledge belongs in .ai/LONGTERM.md, not in this temporary cache.");
+  return lines.join("\n");
+}
+
 // ============ SEMANTIC CODE/DOCS SEARCH ============
 // The semantic_search tool answers "where is this concept handled?" without the
 // agent walking directories or reading whole files. The project is chunked by
@@ -3686,7 +4346,7 @@ export function isSearchableFile(name: string): boolean {
   const lower = name.toLowerCase();
   // The memory files have their own retrieval path; if a user-memory location
   // happens to sit inside the project, search must not duplicate it.
-  if (name === "LONGTERM.md" || name === USER_CARDINAL_FILENAME) return false;
+  if (name === "LONGTERM.md" || name === SHORT_TERM_FILENAME || name === USER_CARDINAL_FILENAME) return false;
   if (SEARCH_SKIP_FILES.has(name)) return false;
   // Never index credential material: semantic search must not become a path
   // around the shell guardrail's "do not leak environment keys" rule.
