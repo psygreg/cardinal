@@ -387,7 +387,21 @@ function fitSystemOneRequest(
 export const COMPACT_KEEP_RECENT = 40;
 
 // Trigger only when the history is meaningfully longer than the keep window.
+// This is the standard trigger, checked on the first model call of a user
+// request. Tool continuations use COMPACT_MIDTURN_MIN_MESSAGES instead, so an
+// ordinary productive turn can finish before its first compaction. The host
+// rebuilds the full list from the session store on every call, so once a turn
+// crosses the higher trigger it is still compacted per call to keep the input
+// bounded; the threshold lowers the number of compactions, not their per-call
+// need in a very long turn.
 export const COMPACT_MIN_MESSAGES = 48;
+
+// Trigger for a mid-turn compaction (a tool continuation, not a new prompt).
+// The turn's edit/write and cardinal tool calls stay verbatim until the next
+// user request, so delaying the fold costs little and avoids dropping the
+// file context the model is still using. A turn that stays below this many
+// messages is never compacted between its first and last tool call.
+export const COMPACT_MIDTURN_MIN_MESSAGES = 80;
 
 // Bound on how many older messages are kept verbatim for relevance, so a long
 // session cannot preserve its whole tail and defeat the compaction. The cosine
@@ -4103,6 +4117,100 @@ export function resultIdsOf(msg: any): Set<string> {
   return ids;
 }
 
+// Every tool call declared by a message, in either the OpenAI-style
+// `tool_calls` field or the content-part representation.
+export function toolCallsOf(msg: any): any[] {
+  const calls: any[] = Array.isArray(msg?.tool_calls) ? [...msg.tool_calls] : [];
+  for (const p of Array.isArray(msg?.content) ? msg.content : []) {
+    if (CALL_PART_TYPES.includes(String(p?.type))) calls.push(p);
+  }
+  return calls;
+}
+
+export function toolCallName(call: any): string | undefined {
+  const name = call?.function?.name ?? call?.name;
+  return typeof name === "string" && name ? name : undefined;
+}
+
+// Tool-call IDs from the current turn whose calls and results must survive a
+// mid-turn compaction verbatim. The turn starts at the latest user message:
+// calls from earlier turns are ordinary history and follow the standard
+// preservation/folding rules once the turn that made them has ended.
+export function midTurnToolKeepIds(messages: any[]): Set<string> {
+  const list = messages ?? [];
+  let turnStart = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === "user") {
+      turnStart = i;
+      break;
+    }
+  }
+  const keep = new Set<string>();
+  for (let i = turnStart; i < list.length; i++) {
+    for (const call of toolCallsOf(list[i])) {
+      if (!isMidTurnPreservedTool(toolCallName(call))) continue;
+      const id = call?.id ?? call?.tool_call_id ?? partToolId(call);
+      if (id) keep.add(String(id));
+    }
+  }
+  return keep;
+}
+
+export function messageHasToolId(msg: any, ids: Set<string>): boolean {
+  if (ids.size === 0) return false;
+  for (const id of callIdsOf(msg)) if (ids.has(id)) return true;
+  for (const id of resultIdsOf(msg)) if (ids.has(id)) return true;
+  return false;
+}
+
+// Verbatim copy for a mid-turn preservation: unlike preservedVerbatimCopy it
+// keeps the retained tool calls/results (and their original payloads) while
+// still dropping unrelated tool plumbing and reasoning scratch.
+export function midTurnVerbatimCopy(msg: any, keepIds: Set<string>): any | null {
+  const stripped = withoutToolParts(msg, keepIds);
+  if (!stripped) return null;
+  const parts = Array.isArray(stripped.content) ? stripped.content : null;
+  let content = stripped.content;
+  if (parts) {
+    const kept = parts.filter(
+      (p: any) =>
+        TOOL_PART_TYPES.has(String(p?.type ?? "")) ||
+        !STRUCTURAL_PART_RE.test(String(p?.type ?? "")),
+    );
+    if (kept.length < parts.length) content = kept;
+  }
+  const copy: any = { ...stripped, content };
+  if (Array.isArray(copy.tool_calls) && copy.tool_calls.length === 0) delete copy.tool_calls;
+  return copy;
+}
+
+// Splits the distant past of a compaction into prose (scored, preserved or
+// folded), structural messages (tool plumbing, reasoning, images) and the
+// mid-turn tool calls/results that stay verbatim outside both budgets. The
+// `keepIds` set is computed from the full history, not from the distant slice,
+// so an older turn whose tools happen to be the latest user-facing messages is
+// still treated as history.
+export function partitionCompactionTail(
+  messages: any[],
+  keepIds: Set<string>,
+): { prose: any[]; pinned: any[]; structuralCount: number } {
+  const prose: any[] = [];
+  const pinned: any[] = [];
+  let structuralCount = 0;
+  for (const msg of messages ?? []) {
+    if (messageHasToolId(msg, keepIds)) {
+      const copy = midTurnVerbatimCopy(msg, keepIds);
+      if (copy) {
+        pinned.push(copy);
+        continue;
+      }
+    }
+    if (isStructuralMessage(msg)) structuralCount += 1;
+    else prose.push(msg);
+  }
+  return { prose, pinned, structuralCount };
+}
+
 // Returns the message without the tool parts whose ids are not in `keepIds`, or
 // null when that would leave it empty. Returns the same object when nothing changes.
 export function withoutToolParts(msg: any, keepIds: Set<string>): any | null {
@@ -4230,10 +4338,9 @@ export function dropOrphanToolParts(messages: any[]): any[] {
 export function usedToolNames(messages: any[]): Set<string> {
   const used = new Set<string>();
   for (const msg of messages ?? []) {
-    const calls = msg?.tool_calls ?? (Array.isArray(msg?.content) ? msg.content.filter((p: any) => p?.type === "tool_use" || p?.type === "tool-call") : []);
-    for (const call of calls) {
-      const name = call?.function?.name ?? call?.name;
-      if (typeof name === "string" && name) used.add(name);
+    for (const call of toolCallsOf(msg)) {
+      const name = toolCallName(call);
+      if (name) used.add(name);
     }
   }
   return used;
@@ -4600,6 +4707,27 @@ export function restoreToolExposure(
   console.log(`[System One Tools]: Restored all ${Object.keys(tools).length} tools for this user request.`);
 }
 export const EDIT_TOOLS = new Set(["edit", "write"]);
+
+// Tool calls kept verbatim across a mid-turn compaction. Editing/writing is
+// the model's only way to change the workspace, and the cardinal_* tools carry
+// plans, progress and durable facts that must not be folded away while the
+// turn that wrote them is still running. Other tool calls (reads, searches,
+// shell commands) remain raw material and follow the normal keep window.
+export const MID_TURN_KEEP_TOOLS = new Set<string>([
+  ...EDIT_TOOLS,
+  MEMORY_TOOL,
+  MEMORY_FORGET_TOOL,
+  USER_MEMORY_TOOL,
+  USER_MEMORY_FORGET_TOOL,
+  SHORT_TERM_REMINDER_TOOL,
+  SHORT_TERM_PLAN_TOOL,
+  SHORT_TERM_PROGRESS_TOOL,
+]);
+
+export function isMidTurnPreservedTool(name: string | undefined): boolean {
+  if (!name) return false;
+  return MID_TURN_KEEP_TOOLS.has(name) || name.startsWith("cardinal_");
+}
 
 export const TS_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 

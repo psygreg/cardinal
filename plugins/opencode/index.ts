@@ -16,6 +16,7 @@ import {
   COMPACT_FOLD_BATCH_MIN,
   COMPACT_KEEP_RECENT,
   COMPACT_MAX_PRESERVED,
+  COMPACT_MIDTURN_MIN_MESSAGES,
   COMPACT_MIN_MESSAGES,
   CONFIDENCE_TOOL,
   EDIT_TOOLS,
@@ -73,7 +74,9 @@ import {
   loopResultDetail,
   loopResultKey,
   mergeHistoryBlock,
+  midTurnToolKeepIds,
   nextConfidenceStage,
+  partitionCompactionTail,
   planConfidenceStageCall,
   planToolExposure,
   preservedVerbatimCopy,
@@ -533,7 +536,8 @@ export default Plugin.define({
       // are computed once here. Compaction is deliberately NOT gated on this
       // flag: OpenCode V2 rebuilds `event.messages` from the session store for
       // every model call, so a compacted list produced on the first call is
-      // not carried into tool continuations.
+      // not carried into tool continuations. The flag only selects the
+      // compaction trigger (standard on a new request, a higher one mid-turn).
       let isNewUserRequest = false;
       if (promptKey && (!decisionCache || decisionCache.promptKey !== promptKey)) {
         decisionCache = createRequestDecisionCache(promptKey);
@@ -649,10 +653,20 @@ export default Plugin.define({
       // Every model call is checked, not only the first call of a user request:
       // the V2 host rebuilds the message list from the session store for each
       // call, so tool continuations would otherwise receive the full long
-      // history again. A tiny local model uses its own window-sized trigger and
-      // keep window. The shared score cache and incremental fold state still
-      // prevent re-embedding or re-folding an already-processed message.
-      const compactMinMessages = tinyPlan?.minMessages ?? COMPACT_MIN_MESSAGES;
+      // history again. A new prompt uses the standard trigger; a tool
+      // continuation waits for the higher mid-turn trigger, so an ordinary
+      // productive turn can finish before its first compaction. A very long
+      // turn still compacts per call once it crosses that trigger, because the
+      // host rebuilds the full history each time; the higher threshold just
+      // reduces how often the turn pays for a compaction. A tiny local model
+      // uses its own window-sized trigger and keep window. The shared score
+      // cache and incremental fold state still prevent re-embedding or
+      // re-folding an already-processed message.
+      const compactMinMessages = tinyPlan
+        ? tinyPlan.minMessages
+        : isNewUserRequest
+          ? COMPACT_MIN_MESSAGES
+          : COMPACT_MIDTURN_MIN_MESSAGES;
       const compactionEligible = messages.length > compactMinMessages;
       const historyToScore = compactionEligible
         ? messages.slice(0, -(tinyPlan?.keepRecent ?? COMPACT_KEEP_RECENT))
@@ -980,8 +994,17 @@ export default Plugin.define({
         // payload used to be. The turns that interpreted that payload are the
         // conversation, and they are what gets scored; a preserved slot spent
         // on a file read instead of a decision was a slot wasted.
-        const prosePast = distantPast.filter((msg) => !isStructuralMessage(msg));
-        const structuralCount = distantPast.length - prosePast.length;
+        //
+        // Exception, mid-turn only: the current turn's edit/write and
+        // cardinal_* calls and results stay verbatim, outside the keep window
+        // and outside the preservation cap, until the next user request. Those
+        // payloads are the working context of the turn in progress; folding
+        // them in the middle of the work would leave the model without the
+        // content it just wrote. A new prompt ends the turn, so they follow
+        // the standard rules from then on.
+        const midTurnKeep = isNewUserRequest ? new Set<string>() : midTurnToolKeepIds(messages);
+        const { prose: prosePast, pinned: pinnedToolMessages, structuralCount } =
+          partitionCompactionTail(distantPast, midTurnKeep);
 
         const scored: Array<{ msg: any; score: number | null }> = prosePast.map((msg) => ({
           msg,
@@ -1147,10 +1170,16 @@ export default Plugin.define({
           });
         }
 
-        event.messages = dropOrphanToolParts([...compacted, ...preservedMessages, ...recentPast]);
+        event.messages = dropOrphanToolParts([
+          ...compacted,
+          ...preservedMessages,
+          ...pinnedToolMessages,
+          ...recentPast,
+        ]);
         console.log(
           `[${tinyPlan ? "Tiny Enhancer" : "System One"}]: History compacted to ${event.messages.length} turns ` +
-            `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${fold.lines.length} long-term facts` +
+            `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${pinnedToolMessages.length} current-turn ` +
+            `tool messages + ${fold.lines.length} long-term facts` +
             `${foldAnswered ? `, ${newLines.length} newly folded` : ""}; ` +
             `${structuralCount} structural discarded without scoring; ${fold.pending.length} messages buffered for the next fold).`
         );

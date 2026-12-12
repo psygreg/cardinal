@@ -182,14 +182,19 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   classify, and a classifier failure leaves the conversation without a note.
 - **Embedding-driven history compaction**: every model call is checked, not
   only the first call of a user request, because the V2 host rebuilds the
-  message list from the session store for each call. The most recent 40
+  message list from the session store for each call. A new prompt compacts
+  above 48 messages; a tool continuation waits for 80, so an ordinary
+  productive turn can finish before its first compaction (a very long turn is
+  still compacted per call once it crosses that trigger). The most recent 40
   messages stay verbatim (a local tiny model sizes the window to its real
-  context instead), the active user request
-  is pinned even when a long tool chain pushes it past that window, the older
-  prose closest to the current request is preserved (bounded), and the rest is
-  folded into a compact structured digest. Structural messages (tool
-  calls/results, reasoning) past the keep window are discarded instead of
-  scored. Folding is incremental so per-request cost stays roughly flat as the
+  context instead), the active user request is pinned even when a long tool
+  chain pushes it past that window, and the current turn's `edit`/`write` and
+  `cardinal_*` calls and results stay verbatim outside both the keep window and
+  the preservation cap until the next prompt. The older prose closest to the
+  current request is preserved (bounded), and the rest is folded into a compact
+  structured digest. Structural messages (tool calls/results, reasoning) past
+  the keep window are discarded instead of scored, except for that current-turn
+  pin. Folding is incremental so per-request cost stays roughly flat as the
   session grows.
 - **Tiny local-model enhancer** (top-level `tinyEnhancer`, default `true`):
   active only when the main model is served from a loopback/LAN endpoint.
@@ -197,10 +202,10 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   embeddings model (lexical fallback, then a guarded typed decision fallback),
   injects a compact task contract on the prompt's first call and a reminder on
   tool continuations, compacts history on every model call with a keep window
-  scaled to the model's real context, and extractively compresses long
-  web/search/shell outputs against the user's request. `read`/`edit` payloads
-  are never compressed. Remote main models are never touched; failures leave
-  the session unchanged.
+  scaled to the model's real context (the same current-turn edit/write/cardinal
+  pin applies), and extractively compresses long web/search/shell outputs
+  against the user's request. `read`/`edit` payloads are never compressed.
+  Remote main models are never touched; failures leave the session unchanged.
 - **Embedding-driven tool exposure**: tools are ranked by embedding their name
   and description against the prompt (top-k long-tail tools kept). The common
   core (read/search/edit/shell/task, plus `execute`/`search`/`skill`/`question`)
