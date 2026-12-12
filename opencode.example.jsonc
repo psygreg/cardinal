@@ -61,7 +61,9 @@
     //   workflowTask   true (default) classifies the conversation's opening
     //                  request as Information, Work or Multi-step job and
     //                  injects the matching workflow instructions on every
-    //                  model call; false disables the feature.
+    //                  model call; the tool is offered only on the first model
+    //                  call of that request and hidden after the first tool
+    //                  call or follow-up prompt; false disables the feature.
     //
     // embeddings block:
     //   provider       set to "opencode-go" for Go's embeddings endpoint

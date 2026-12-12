@@ -535,8 +535,7 @@ export function latestUserMessage(messages: any[]): any | undefined {
   }
 }
 
-export function latestUserPromptKey(messages: any[]): string {
-  const message = latestUserMessage(messages);
+export function promptMessageKey(message: any): string {
   if (!message) return "";
   if (typeof message.id === "string" && message.id) return `id:${message.id}`;
   try {
@@ -544,6 +543,34 @@ export function latestUserPromptKey(messages: any[]): string {
   } catch {
     return `content:${contentToText(message.content)}`;
   }
+}
+
+export function latestUserPromptKey(messages: any[]): string {
+  return promptMessageKey(latestUserMessage(messages));
+}
+
+// Index of the prompt that started the current turn. The prompt hook records
+// the real user prompt, while the transcript can also carry synthetic user-role
+// messages (task wakeups, shell completions) after it. Looking up the recorded
+// key keeps those synthetic notices from replacing the prompt in compaction's
+// active-user pin. Sessions without a recorded key fall back to the latest user
+// message, which is also the only choice before the hook has run. A recorded
+// key with no matching message returns -1: the prompt may already be inside
+// the keep window, and pinning an older user message in its place would
+// duplicate the previous turn's request.
+export function currentUserPromptIndex(messages: any[], promptKey = ""): number {
+  const list = messages ?? [];
+  if (promptKey) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const message = list[i];
+      if (message?.role === "user" && promptMessageKey(message) === promptKey) return i;
+    }
+    return -1;
+  }
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === "user") return i;
+  }
+  return -1;
 }
 
 // Asks a yes/no question to a System One endpoint (the local runtimes' System One
@@ -4052,12 +4079,15 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
   );
 }
 
-// Injected on the opening turn until the agent calls the task-type tool. It
-// names the one-sentence summary requirement so the classifier does not receive
-// the raw opening prompt (which may be a long document or code paste).
+// Injected only on the first model call of the opening request. It names the
+// one-sentence summary requirement so the classifier does not receive the raw
+// opening prompt (which may be a long document or code paste), and asks for the
+// call before any other tool because the tool is hidden as soon as the agent
+// starts working.
 export function buildWorkflowTaskRequestNote(): string {
   return (
     `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
+    `Call it now, before any other tool; it is only available on this first model call of the opening request. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );
 }
@@ -4133,18 +4163,16 @@ export function toolCallName(call: any): string | undefined {
 }
 
 // Tool-call IDs from the current turn whose calls and results must survive a
-// mid-turn compaction verbatim. The turn starts at the latest user message:
-// calls from earlier turns are ordinary history and follow the standard
+// mid-turn compaction verbatim. The turn starts at the recorded real prompt:
+// a later synthetic user-role message must not shrink the window, or the
+// edit/write and cardinal calls made before that notice would be folded away.
+// Calls from earlier turns are ordinary history and follow the standard
 // preservation/folding rules once the turn that made them has ended.
-export function midTurnToolKeepIds(messages: any[]): Set<string> {
+export function midTurnToolKeepIds(messages: any[], promptKey = ""): Set<string> {
   const list = messages ?? [];
-  let turnStart = 0;
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i]?.role === "user") {
-      turnStart = i;
-      break;
-    }
-  }
+  // A recorded prompt that is no longer present (an older compacted session)
+  // pins every still-visible call instead of anchoring on a synthetic notice.
+  const turnStart = Math.max(0, currentUserPromptIndex(list, promptKey));
   const keep = new Set<string>();
   for (let i = turnStart; i < list.length; i++) {
     for (const call of toolCallsOf(list[i])) {
@@ -4190,14 +4218,26 @@ export function midTurnVerbatimCopy(msg: any, keepIds: Set<string>): any | null 
 // `keepIds` set is computed from the full history, not from the distant slice,
 // so an older turn whose tools happen to be the latest user-facing messages is
 // still treated as history.
+//
+// The current prompt is removed first and returned separately. Compaction must
+// never fold or discard the request that started the work, even when a long
+// turn pushed it past the keep window and a later synthetic user-role message
+// is the newest user entry. Without a recorded prompt key the latest user
+// message is the fallback anchor, preserving the older behavior.
 export function partitionCompactionTail(
   messages: any[],
   keepIds: Set<string>,
-): { prose: any[]; pinned: any[]; structuralCount: number } {
+  activePromptKey = "",
+): { prose: any[]; pinned: any[]; prompt: any | null; structuralCount: number } {
+  const list = messages ?? [];
+  const promptIndex = currentUserPromptIndex(list, activePromptKey);
+  const prompt = promptIndex >= 0 ? preservedVerbatimCopy(list[promptIndex]) : null;
   const prose: any[] = [];
   const pinned: any[] = [];
   let structuralCount = 0;
-  for (const msg of messages ?? []) {
+  for (let i = 0; i < list.length; i++) {
+    if (i === promptIndex) continue;
+    const msg = list[i];
     if (messageHasToolId(msg, keepIds)) {
       const copy = midTurnVerbatimCopy(msg, keepIds);
       if (copy) {
@@ -4208,7 +4248,7 @@ export function partitionCompactionTail(
     if (isStructuralMessage(msg)) structuralCount += 1;
     else prose.push(msg);
   }
-  return { prose, pinned, structuralCount };
+  return { prose, pinned, prompt, structuralCount };
 }
 
 // Returns the message without the tool parts whose ids are not in `keepIds`, or

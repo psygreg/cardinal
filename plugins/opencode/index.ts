@@ -455,6 +455,14 @@ export default Plugin.define({
     const workflowTaskTypeBySession = new Map<string, WorkflowTaskType>();
     const workflowTaskRequestBySession = new Map<string, { promptKey: string; text: string }>();
     const workflowTaskAttemptedBySession = new Map<string, string>();
+    // Real user prompts, tracked by the session "prompt" hook. A context
+    // transcript can carry synthetic user-role messages (task wakeups and
+    // similar) that inflate the user count without starting a new request, so
+    // the opening-request notes use the prompt message id instead. The map is
+    // the latest prompt; the opening one is kept separately so a follow-up
+    // prompt closes the opening window for good.
+    const activePromptBySession = new Map<string, string>();
+    const openingPromptBySession = new Map<string, string>();
 
     // Tiny local-model enhancer state. `tinyModelBySession` is set on every
     // model call once the gate has confirmed a loopback/LAN endpoint; it also
@@ -485,6 +493,23 @@ export default Plugin.define({
     const loopWarnedBySession = new Map<string, string>();
     const loopWarnedAtBySession = new Map<string, number>();
     const loopWarningsBySession = new Map<string, string>();
+
+    // ==========================================
+    // HOOK 0: USER PROMPT (OPENING-REQUEST BOUNDARY)
+    // Runs once when a real user prompt is admitted. Synthetic user-role
+    // messages never reach this hook, so it is the authoritative boundary for
+    // "the opening request" and for closing it on the next user prompt.
+    // ==========================================
+    await ctx.session.hook("prompt", (event) => {
+      const promptKey = `id:${event.messageID}`;
+      activePromptBySession.set(event.sessionID, promptKey);
+      if (!openingPromptBySession.has(event.sessionID)) {
+        openingPromptBySession.set(event.sessionID, promptKey);
+      } else if (openingPromptBySession.get(event.sessionID) !== promptKey) {
+        workflowTaskRequestBySession.delete(event.sessionID);
+        projectNoteBySession.delete(event.sessionID);
+      }
+    });
 
     // ==========================================
     // HOOK 1: CONTEXT (COMPACTION + PARAMETERS + SUGGESTION)
@@ -545,6 +570,13 @@ export default Plugin.define({
         isNewUserRequest = true;
       }
       if (!decisionCache) decisionCache = createRequestDecisionCache(promptKey);
+      // Synthetic user-role messages (task wakeups, shell completions) change
+      // the latest user key mid-turn even though the real prompt has not
+      // changed. The prompt hook is authoritative for the request boundary, so
+      // those calls keep the mid-turn compaction trigger and tool pinning.
+      const activePromptKey = activePromptBySession.get(event.sessionID) ?? "";
+      const syntheticContinuation = Boolean(activePromptKey && promptKey && promptKey !== activePromptKey);
+      const startsUserRequest = isNewUserRequest && !syntheticContinuation;
 
       // History scores point at the session-wide cache, so verdicts survive past
       // this user request and only unscored messages are sent to the embeddings
@@ -655,16 +687,18 @@ export default Plugin.define({
       // call, so tool continuations would otherwise receive the full long
       // history again. A new prompt uses the standard trigger; a tool
       // continuation waits for the higher mid-turn trigger, so an ordinary
-      // productive turn can finish before its first compaction. A very long
-      // turn still compacts per call once it crosses that trigger, because the
-      // host rebuilds the full history each time; the higher threshold just
-      // reduces how often the turn pays for a compaction. A tiny local model
-      // uses its own window-sized trigger and keep window. The shared score
-      // cache and incremental fold state still prevent re-embedding or
-      // re-folding an already-processed message.
+      // productive turn can finish before its first compaction. A synthetic
+      // user-role message mid-turn is still a continuation, not a new prompt,
+      // and keeps the higher trigger. A very long turn still compacts per call
+      // once it crosses that trigger, because the host rebuilds the full
+      // history each time; the higher threshold just reduces how often the turn
+      // pays for a compaction. A tiny local model uses its own window-sized
+      // trigger and keep window. The shared score cache and incremental fold
+      // state still prevent re-embedding or re-folding an already-processed
+      // message.
       const compactMinMessages = tinyPlan
         ? tinyPlan.minMessages
-        : isNewUserRequest
+        : startsUserRequest
           ? COMPACT_MIN_MESSAGES
           : COMPACT_MIDTURN_MIN_MESSAGES;
       const compactionEligible = messages.length > compactMinMessages;
@@ -1001,10 +1035,15 @@ export default Plugin.define({
         // payloads are the working context of the turn in progress; folding
         // them in the middle of the work would leave the model without the
         // content it just wrote. A new prompt ends the turn, so they follow
-        // the standard rules from then on.
-        const midTurnKeep = isNewUserRequest ? new Set<string>() : midTurnToolKeepIds(messages);
-        const { prose: prosePast, pinned: pinnedToolMessages, structuralCount } =
-          partitionCompactionTail(distantPast, midTurnKeep);
+        // the standard rules from then on. Synthetic user-role messages do not
+        // end the turn; the recorded prompt key keeps the whole turn in scope.
+        const midTurnKeep = startsUserRequest ? new Set<string>() : midTurnToolKeepIds(messages, activePromptKey);
+        const {
+          prose: prosePast,
+          pinned: pinnedToolMessages,
+          prompt: activePromptMessage,
+          structuralCount,
+        } = partitionCompactionTail(distantPast, midTurnKeep, activePromptKey);
 
         const scored: Array<{ msg: any; score: number | null }> = prosePast.map((msg) => ({
           msg,
@@ -1017,15 +1056,10 @@ export default Plugin.define({
         // discarded tail and the model would keep only recent tool plumbing.
         // It is normally already inside the keep window, in which case there is
         // nothing to pin; once it crosses the boundary it stays verbatim and is
-        // never folded. Add it before the ranking so it does not consume a
-        // relevance slot.
-        let activeUserIdx = -1;
-        for (let i = prosePast.length - 1; i >= 0; i--) {
-          if (prosePast[i]?.role === "user") {
-            activeUserIdx = i;
-            break;
-          }
-        }
+        // never folded. Partitioning removes it before scoring, so it cannot
+        // consume a relevance slot, and it is matched by the prompt-hook key
+        // rather than by user role so a later synthetic notice cannot take its
+        // place.
 
         // Keep the highest-relevance older prose messages verbatim, bounded so
         // a long session cannot preserve its whole tail. A null score
@@ -1035,9 +1069,8 @@ export default Plugin.define({
           .map((s, i) => ({ ...s, i, s: s.score ?? 1 }))
           .sort((a, b) => b.s - a.s);
         const preservedIdx = new Set<number>();
-        if (activeUserIdx >= 0) preservedIdx.add(activeUserIdx);
         for (const r of ranked) {
-          if (preservedIdx.size >= maxPreserved + (activeUserIdx >= 0 ? 1 : 0)) break;
+          if (preservedIdx.size >= maxPreserved) break;
           if (preservedIdx.has(r.i)) continue;
           if (r.s > HISTORY_RELEVANCE_MIN_SCORE) preservedIdx.add(r.i);
         }
@@ -1172,14 +1205,15 @@ export default Plugin.define({
 
         event.messages = dropOrphanToolParts([
           ...compacted,
+          ...(activePromptMessage ? [activePromptMessage] : []),
           ...preservedMessages,
           ...pinnedToolMessages,
           ...recentPast,
         ]);
         console.log(
           `[${tinyPlan ? "Tiny Enhancer" : "System One"}]: History compacted to ${event.messages.length} turns ` +
-            `(${recentPast.length} recent + ${preservedMessages.length} preserved + ${pinnedToolMessages.length} current-turn ` +
-            `tool messages + ${fold.lines.length} long-term facts` +
+            `(${recentPast.length} recent + ${preservedMessages.length + (activePromptMessage ? 1 : 0)} preserved + ` +
+            `${pinnedToolMessages.length} current-turn tool messages + ${fold.lines.length} long-term facts` +
             `${foldAnswered ? `, ${newLines.length} newly folded` : ""}; ` +
             `${structuralCount} structural discarded without scoring; ${fold.pending.length} messages buffered for the next fold).`
         );
@@ -1226,31 +1260,34 @@ export default Plugin.define({
 
       // ---- SUB-ROUTINE B2d: WORKFLOW TASK TYPE ----
       // One classification per conversation. The opening prompt receives a
-      // one-turn note asking the agent to summarize the request and call the
+      // one-call nudge asking the agent to summarize the request and call the
       // task-type tool; once classified, the same instruction set rides every
-      // model call of the session, including all follow-up prompts. The opening
-      // note is suppressed for subagent sessions, whose prompt is already scoped
-      // by their parent, and it disappears as soon as the request is classified,
-      // fails, or the conversation moves on.
+      // model call of the session, including all follow-up prompts. The nudge
+      // and the tool itself are available only while the transcript carries no
+      // assistant or tool messages: the first model call offers both, and the
+      // first tool continuation (or a later follow-up prompt) closes the window.
+      // A classification requested after the agent has already started working
+      // no longer describes the opening request. The prompt hook still owns the
+      // opening/follow-up boundary, so synthetic user-role messages cannot close
+      // the window early.
+      const openingPromptKey = openingPromptBySession.get(event.sessionID);
+      const onOpeningPrompt = Boolean(
+        openingPromptKey && activePromptBySession.get(event.sessionID) === openingPromptKey,
+      );
+      const hasAssistantOrTool = messages.some((m) => m?.role === "assistant" || m?.role === "tool");
       if (config.workflowTask) {
         const workflowType = workflowTaskTypeBySession.get(event.sessionID);
         if (workflowType) {
           event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
-        } else {
+        } else if (onOpeningPrompt && openingPromptKey) {
           const workflowRequest = workflowTaskRequestBySession.get(event.sessionID);
           if (workflowRequest) {
-            const userCount = messages.filter((m) => m?.role === "user").length;
-            if (workflowRequest.promptKey !== promptKey || userCount > 1) {
+            if (workflowRequest.promptKey !== openingPromptKey || hasAssistantOrTool) {
               workflowTaskRequestBySession.delete(event.sessionID);
             } else if (!workflowTaskAttemptedBySession.has(event.sessionID)) {
               event.system.push({ type: "text", text: workflowRequest.text });
             }
-          } else if (
-            promptKey &&
-            !workflowTaskAttemptedBySession.has(event.sessionID) &&
-            messages.filter((m) => m?.role === "user").length === 1 &&
-            !messages.some((m) => m?.role === "assistant" || m?.role === "tool")
-          ) {
+          } else if (!workflowTaskAttemptedBySession.has(event.sessionID) && !hasAssistantOrTool) {
             let primaryAgent = false;
             try {
               const info = await ctx.agent.get({ agentID: event.agent });
@@ -1260,10 +1297,10 @@ export default Plugin.define({
             }
             if (primaryAgent) {
               const text = buildWorkflowTaskRequestNote();
-              workflowTaskRequestBySession.set(event.sessionID, { promptKey, text });
+              workflowTaskRequestBySession.set(event.sessionID, { promptKey: openingPromptKey, text });
               event.system.push({ type: "text", text });
             } else {
-              workflowTaskAttemptedBySession.set(event.sessionID, promptKey);
+              workflowTaskAttemptedBySession.set(event.sessionID, openingPromptKey);
             }
           }
         }
@@ -1291,7 +1328,7 @@ export default Plugin.define({
       // ---- SUB-ROUTINE B3: PROJECT ORIENTATION NUDGE (AGENTS.md / .ai / semantic search) ----
       // The opening turn's model calls carry the note (its content cannot
       // change between continuations of the same prompt); the entry is dropped
-      // the moment the conversation leaves that prompt, so later prompts never
+      // when the prompt hook reports a follow-up prompt, so later prompts never
       // see it again. Creation happens on the first model call of a session
       // whose transcript carries no assistant output yet — a subagent session
       // starts mid-task with its own prompt, so the note is only written for
@@ -1301,15 +1338,15 @@ export default Plugin.define({
       const projectNoteWanted = config.agentDocs !== "off" || semanticSearchNote;
       const projectNoteState = projectNoteBySession.get(event.sessionID);
       if (projectNoteState) {
-        const userCount = messages.filter((m) => m?.role === "user").length;
-        if (projectNoteState.promptKey !== promptKey || userCount > 1) {
+        if (!onOpeningPrompt || projectNoteState.promptKey !== openingPromptKey) {
           projectNoteBySession.delete(event.sessionID);
         } else if (projectNoteState.text) {
           event.system.push({ type: "text", text: projectNoteState.text });
         }
       } else if (
         projectNoteWanted &&
-        promptKey &&
+        onOpeningPrompt &&
+        openingPromptKey &&
         !messages.some((m) => m?.role === "assistant" || m?.role === "tool")
       ) {
         let primaryAgent = false;
@@ -1327,7 +1364,7 @@ export default Plugin.define({
             agentDocs: config.agentDocs !== "off",
             semanticSearch: semanticSearchNote,
           });
-          projectNoteBySession.set(event.sessionID, { promptKey, text });
+          projectNoteBySession.set(event.sessionID, { promptKey: openingPromptKey, text });
           if (text) event.system.push({ type: "text", text });
         }
       }
@@ -1369,6 +1406,22 @@ export default Plugin.define({
           scores: decisionCache.toolSemanticScores ?? new Map(),
           failed: decisionCache.toolSemanticFailed,
         });
+      }
+
+      // The task-type tool is only exposed while its one-call offer stands.
+      // Hiding it (rather than only rejecting a later call) keeps a follow-up
+      // or tool continuation from inviting the model to classify work already
+      // underway. The execute handler repeats the check for direct calls.
+      const taskTypeRequest = workflowTaskRequestBySession.get(event.sessionID);
+      const taskTypeToolVisible =
+        Boolean(config.workflowTask) &&
+        onOpeningPrompt &&
+        Boolean(openingPromptKey) &&
+        taskTypeRequest?.promptKey === openingPromptKey &&
+        !workflowTaskTypeBySession.has(event.sessionID) &&
+        !workflowTaskAttemptedBySession.has(event.sessionID);
+      if (!taskTypeToolVisible && event.tools) {
+        delete event.tools[TASK_TYPE_TOOL];
       }
     });
 
@@ -1558,7 +1611,7 @@ export default Plugin.define({
         editor.add({
           name: TASK_TYPE_TOOL,
           description:
-            "Classify this conversation's workflow type from a one-sentence summary of the user's request, passed in the required `summary` parameter (not `thought`; `thought` belongs to the confidence-check tool). Call it once on the opening request, before starting work. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again on later prompts.",
+            "Classify this conversation's workflow type from a one-sentence summary of the user's request, passed in the required `summary` parameter (not `thought`; `thought` belongs to the confidence-check tool). Only exposed on the first model call of the opening request: call it before starting work. It is hidden after the first tool call or follow-up prompt. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again later.",
           input: {
             type: "object",
             properties: {
@@ -1589,10 +1642,13 @@ export default Plugin.define({
             const existing = workflowTaskTypeBySession.get(sessionID);
             if (existing) return { content: buildWorkflowTaskAlreadyClassifiedResult(existing) };
 
+            const openingPromptKey = openingPromptBySession.get(sessionID);
+            const onOpeningPrompt =
+              Boolean(openingPromptKey) && activePromptBySession.get(sessionID) === openingPromptKey;
             const request = workflowTaskRequestBySession.get(sessionID);
-            if (!request) {
+            if (!onOpeningPrompt || !request || request.promptKey !== openingPromptKey) {
               return {
-                content: `[${TASK_TYPE_TOOL}] This is not the opening request of the conversation, so the workflow type cannot be set now. Continue with your current approach.`,
+                content: `[${TASK_TYPE_TOOL}] The workflow type can only be set on the first model call of the conversation's opening request. The classification window has closed, so continue with your current approach.`,
               };
             }
 
