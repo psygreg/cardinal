@@ -3646,15 +3646,34 @@ export const SHORT_TERM_HEADER = `# SHORTTERM
 `;
 export const SHORT_TERM_MAX_GOALS = 24;
 export const SHORT_TERM_MAX_GOAL_CHARS = 300;
-export const SHORT_TERM_MAX_FINDINGS = 24;
+// The cache accumulates the task's findings instead of rotating a small window.
+// The character budget is the real bound: a long multi-step job keeps the root
+// causes, decisions and constraints it established, while the on-demand
+// reminder still fits a small model's context. The count is only a safety
+// valve for pathologically short entries.
+export const SHORT_TERM_MAX_FINDINGS = 120;
 export const SHORT_TERM_MAX_FINDING_CHARS = 500;
-// Captured findings are short, self-contained claims, so paraphrases of the same
-// claim usually land well above this score while unrelated technical facts stay
-// far below it. The exact-text and token-containment checks still run first; the
-// embedding pass only catches restatements those miss.
-export const SHORT_TERM_DUPLICATE_SIMILARITY = 0.65;
+export const SHORT_TERM_FINDINGS_MAX_CHARS = 12_000;
+// One reasoning batch must not flood the cache. The most finding-shaped
+// sentences are kept; the embedding duplicate gate runs afterwards.
+export const SHORT_TERM_MAX_FINDINGS_PER_PASS = 12;
+// Findings are meant to accumulate, so near-duplicate suppression is tuned to
+// catch restatements without erasing distinct observations that merely share a
+// topic or sentence shape. The lexical check uses Jaccard overlap; the
+// embedding check only suppresses near-identical meaning. Captured findings are
+// short, self-contained claims, so a paraphrase usually lands well above this
+// score while two different technical facts stay far below it.
+export const SHORT_TERM_DUPLICATE_TOKEN_OVERLAP = 0.9;
+export const SHORT_TERM_DUPLICATE_SIMILARITY = 0.94;
 export const SHORT_TERM_CAPTURE_MAX_PENDING = 24;
 export const SHORT_TERM_CAPTURE_MAX_CHARS = 12_000;
+// One capture pass sees a slice of the queue instead of the whole backlog. A
+// joined batch is truncated to its newest text, so draining every queued
+// message at once silently dropped the older reasoning in a busy session.
+// Slices stay under the character cap and the per-pass finding cap, and only
+// the messages actually consumed are retired from the queue.
+export const SHORT_TERM_CAPTURE_BATCH_MESSAGES = 4;
+export const SHORT_TERM_CAPTURE_BATCH_CHARS = 8_000;
 
 export type ShortTermGoalStatus = "pending" | "in-progress" | "done" | "blocked";
 
@@ -3722,6 +3741,25 @@ function cleanShortTermLine(value: string, maxChars: number): string {
     .slice(0, maxChars);
 }
 
+// Findings accumulate for the whole task. The budget is character-based so
+// short findings pack densely while pathological long ones cannot grow the file
+// without bound; only when the budget is exceeded are the oldest entries
+// dropped. The fixed 24-line window this replaces rotated the entire cache
+// after a few reasoning batches, losing the root cause the task started from.
+function trimShortTermFindings(findings: string[]): string[] {
+  const kept: string[] = [];
+  let chars = 0;
+  for (let index = findings.length - 1; index >= 0; index -= 1) {
+    const finding = findings[index];
+    if (!finding) continue;
+    const cost = finding.length + 2;
+    if (kept.length >= SHORT_TERM_MAX_FINDINGS || chars + cost > SHORT_TERM_FINDINGS_MAX_CHARS) break;
+    kept.unshift(finding);
+    chars += cost;
+  }
+  return kept;
+}
+
 function parseShortTermSnapshot(text: string): ShortTermSnapshot {
   const owner = SHORT_TERM_OWNER_RE.exec(text);
   const taskText = owner?.[2];
@@ -3757,7 +3795,7 @@ function parseShortTermSnapshot(text: string): ShortTermSnapshot {
     sessionID: owner?.[1],
     task,
     goals: goals.slice(0, SHORT_TERM_MAX_GOALS),
-    findings: findings.slice(-SHORT_TERM_MAX_FINDINGS),
+    findings: trimShortTermFindings(findings),
   };
 }
 
@@ -3969,13 +4007,52 @@ export async function updateShortTermProgress(
   }
 }
 
+// Short-term findings accumulate, so duplicate control must be conservative:
+// two findings that share a sentence template but name different components are
+// not duplicates. Overlap is measured as Jaccard similarity over the prepared
+// token sets, and differing numeric details always mean different observations —
+// the durable-memory detector's one-sided containment check discarded distinct
+// findings that merely reused the same phrasing.
+function shortTermFactsRedundant(candidate: PreparedMemoryFact, reference: PreparedMemoryFact): boolean {
+  if (!candidate.key || !reference.key) return false;
+  if (candidate.key === reference.key) return true;
+  if (
+    (candidate.key.length >= MEMORY_DUPLICATE_MIN_CHARS && reference.key.includes(candidate.key)) ||
+    (reference.key.length >= MEMORY_DUPLICATE_MIN_CHARS && candidate.key.includes(reference.key))
+  ) {
+    return true;
+  }
+  if (candidate.tokens.size < MEMORY_DUPLICATE_MIN_TOKENS || reference.tokens.size < MEMORY_DUPLICATE_MIN_TOKENS) {
+    return false;
+  }
+  // Numeric details (versions, ports, counts, line numbers) are what often
+  // distinguishes two findings, and the durable tokenizer drops short numeric
+  // tokens. If the numbers differ, the observations are different.
+  const candidateNumbers = memoryComparableText(candidate.text).match(/\b\d[\w.]*\b/g)?.join(" ") ?? "";
+  const referenceNumbers = memoryComparableText(reference.text).match(/\b\d[\w.]*\b/g)?.join(" ") ?? "";
+  if (candidateNumbers && referenceNumbers && candidateNumbers !== referenceNumbers) return false;
+  let shared = 0;
+  for (const token of candidate.tokens) if (reference.tokens.has(token)) shared++;
+  // Jaccard, not containment: findings that share a sentence template but name
+  // different components ("the november queue retries ..." vs "the juliet queue
+  // retries ...") stay distinct, while a pure reordering of the same words is
+  // still recognized as a restatement.
+  const union = candidate.tokens.size + reference.tokens.size - shared;
+  return union > 0 && shared / union >= SHORT_TERM_DUPLICATE_TOKEN_OVERLAP;
+}
+
+// The thought cache holds findings, not safety-critical facts: a duplicate is
+// cosmetic, while a stalled capture loses knowledge the agent already
+// established. So an embeddings outage falls back to the deterministic lexical
+// result instead of holding the batch back. (The durable project/user memory
+// keeps its fail-closed gate; only this ephemeral cache fails open.)
 async function filterDuplicateShortTermFacts(
   client: EmbeddingClient,
   candidates: PreparedMemoryFact[],
   references: PreparedMemoryFact[],
 ): Promise<{ kept: PreparedMemoryFact[]; answered: boolean }> {
   const lexical = candidates.filter(
-    (candidate) => !references.some((reference) => preparedMemoryFactsRedundant(candidate, reference)),
+    (candidate) => !references.some((reference) => shortTermFactsRedundant(candidate, reference)),
   );
   if (lexical.length === 0) return { kept: [], answered: true };
   // One new finding with nothing stored needs no request. A larger first batch
@@ -3993,14 +4070,12 @@ async function filterDuplicateShortTermFacts(
       },
     );
   } catch {
-    // Embeddings unavailable: keep the stored summary stable rather than risk
-    // writing a near-duplicate. The caller retries the same batch later.
-    return { kept: [], answered: false };
+    return { kept: lexical, answered: true };
   }
   const candidateVectors = vectors.slice(0, lexical.length);
   const referenceVectors = vectors.slice(lexical.length);
   if (candidateVectors.some((vector) => !vector) || referenceVectors.some((vector) => !vector)) {
-    return { kept: [], answered: false };
+    return { kept: lexical, answered: true };
   }
 
   const kept: PreparedMemoryFact[] = [];
@@ -4030,7 +4105,7 @@ export async function appendShortTermFindings(
   for (const value of factsInput) {
     const text = cleanShortTermLine(memoryFactText(String(value ?? "")), SHORT_TERM_MAX_FINDING_CHARS);
     if (text.length < 16 || isMemoryFactJunk(text) || MEMORY_SECRET_CANDIDATE_RE.test(text)) continue;
-    if (!candidates.some((candidate) => preparedMemoryFactsRedundant(candidate, prepareMemoryFact(text)))) {
+    if (!candidates.some((candidate) => shortTermFactsRedundant(prepareMemoryFact(text), candidate))) {
       candidates.push(prepareMemoryFact(text));
     }
   }
@@ -4049,7 +4124,10 @@ export async function appendShortTermFindings(
       if (filtered.kept.length === 0) return { written: 0, answered: filtered.answered };
       const next: ShortTermSnapshot = {
         ...snapshot,
-        findings: [...snapshot.findings, ...filtered.kept.map((fact) => fact.text)].slice(-SHORT_TERM_MAX_FINDINGS),
+        findings: trimShortTermFindings([
+          ...snapshot.findings,
+          ...filtered.kept.map((fact) => fact.text),
+        ]),
       };
       await writeShortTermSnapshot(root, next);
       return { written: filtered.kept.length, answered: true };
@@ -4059,9 +4137,83 @@ export async function appendShortTermFindings(
   }
 }
 
-// Summarize the agent's reasoning with the same embedding digest the session
-// fold uses. The digest's bucket labels are stripped before storage, so a
-// finding appears once and the duplicate gate compares fact text to fact text.
+// A short-term finding is a self-contained observation, root cause, decision or
+// constraint the agent established. Unlike durable project memory, the thought
+// cache is allowed to hold session state: "I found ..." and "The culprit is
+// ..." are exactly what the next step needs. Only shapes that cannot be a
+// finding (future action narration, status updates, questions, command output,
+// code) are rejected.
+const SHORT_TERM_FUTURE_INTENT_RE =
+  /\b(?:i'll|i will|i'm going to|i am going to|let me|let's|let us|we'll|we will|next i|then i|now let)\b/i;
+const SHORT_TERM_STATUS_RE =
+  /\b(?:staged|uncommitted|not committed|all tests pass|tests pass|the build passes|build passes|cargo check passes|type check passes)\b|^(?:done|fixed|implemented|updated|added|removed|renamed|patched|confirmed|verified|restored|staged|completed|finished|almost there|just one)\b/i;
+const SHORT_TERM_FINDING_CUE_RE =
+  /\b(?:root cause|because|since|therefore|so that|caused by|causes?|fails?|error|bug|issue|fix|patch|decided|decision|chose|instead of|must|should|requires?|depends? on|contract|schema|api|defaults?|missing|breaks?|evicts?|truncat\w*|caps?)\b/i;
+const SHORT_TERM_IMPERATIVE_RE =
+  /^(?:run|execute|check|read|open|inspect|verify|test|build|install|call|try|look|search|grep|list|show|print|write|edit|apply|commit|stage|revert|delete|remove)\b/i;
+
+function shortTermFindingNoiseReason(value: string): string | null {
+  const text = stripMemoryMarkup(value).replace(/^(?:(?:[-*+]|\d+[.)])\s+)+/, "").trim();
+  if (!text || text.length < 24) return "too short";
+  if (text.length > SHORT_TERM_MAX_FINDING_CHARS * 2) return "too long";
+  if (MEMORY_SECRET_CANDIDATE_RE.test(text)) return "credential";
+  if (SHORT_TERM_FUTURE_INTENT_RE.test(text)) return "future intent";
+  if (SHORT_TERM_STATUS_RE.test(text)) return "status update";
+  if (/\?\s*$/.test(text)) return "question";
+  if (SHORT_TERM_IMPERATIVE_RE.test(text) && !/\b(?:because|since|so that|otherwise)\b/i.test(text)) {
+    return "instruction";
+  }
+  if (MEMORY_SESSION_OUTPUT_RE.test(text)) return "command or log output";
+  if (MEMORY_SESSION_HARDWARE_RE.test(text)) return "environment dump";
+  if (MEMORY_SESSION_PATH_START_RE.test(text)) return "path fragment";
+  if (/^\w[\w.-]*\s*(?:=|\+=|:=)/.test(text)) return "code assignment";
+  if (MEMORY_SESSION_CODE_RE.test(text)) return "code fragment";
+  if (MEMORY_SESSION_SHELL_RE.test(text)) return "shell fragment";
+  if (/[,;:]\s*$/.test(text)) return "sentence fragment";
+  if (!MEMORY_SESSION_VERB_RE.test(text) && !MEMORY_SESSION_IMPERATIVE_RE.test(text)) {
+    if (!/[.!?]\s*$/.test(text) || text.split(/\s+/).length < 6) return "not a sentence";
+  }
+  return null;
+}
+
+// Rank within one batch: causes, decisions and constraints first, then concrete
+// references (paths, identifiers, numbers), then well-sized middle sentences.
+function shortTermFindingPriority(text: string): number {
+  let score = 0;
+  if (SHORT_TERM_FINDING_CUE_RE.test(text)) score += 3;
+  if (/[\w./-]+\.(?:ts|tsx|js|py|md|json|jsonc|sh|go|rs)\b|\b\d[\d.]*\b|[`"'][^`"']{3,}[`"']/.test(text)) {
+    score += 2;
+  }
+  if (text.length >= 60 && text.length <= 320) score += 1;
+  return score;
+}
+
+// Flat selection for the thought cache. The compaction digest deliberately
+// emits at most one line per bucket; reusing it here meant a reasoning batch
+// with several independent findings could only ever contribute a couple of
+// lines no matter how much it established. This keeps every distinct
+// finding-shaped sentence up to the per-pass cap and lets the embedding
+// duplicate gate run afterwards.
+export function selectShortTermFindingLines(reasoningText: string): string[] {
+  const seen = new Set<string>();
+  const candidates: Array<{ text: string; priority: number }> = [];
+  for (const raw of splitMemorySentences(reasoningText)) {
+    const text = cleanShortTermLine(memoryFactText(raw), SHORT_TERM_MAX_FINDING_CHARS);
+    if (!text || shortTermFindingNoiseReason(text)) continue;
+    const key = normalizeMemoryLine(text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ text, priority: shortTermFindingPriority(text) });
+  }
+  return candidates
+    .sort((left, right) => right.priority - left.priority)
+    .slice(0, SHORT_TERM_MAX_FINDINGS_PER_PASS)
+    .map((candidate) => candidate.text);
+}
+
+// Extract the findings a reasoning block established. Unlike the durable-memory
+// gate, this keeps first-person observations and root-cause statements; the
+// embedding duplicate filter in appendShortTermFindings decides what is new.
 export async function captureShortTermFindings(
   client: EmbeddingClient,
   root: string | undefined,
@@ -4071,37 +4223,11 @@ export async function captureShortTermFindings(
   shouldWrite?: () => boolean,
 ): Promise<{ written: number; answered: boolean }> {
   if (!client || !root || !reasoningText.trim()) return { written: 0, answered: false };
-  let digest: { lines: string[]; cacheable: boolean };
-  try {
-    // Keep the newest reasoning when a batch exceeds the cap: the latest
-    // findings are what the next step depends on, and the pending buffer
-    // already drops its oldest messages at SHORT_TERM_CAPTURE_MAX_PENDING.
-    digest = await buildHistoryDigest(
-      client,
-      reasoningText.length > SHORT_TERM_CAPTURE_MAX_CHARS
-        ? reasoningText.slice(-SHORT_TERM_CAPTURE_MAX_CHARS)
-        : reasoningText,
-    );
-  } catch {
-    return { written: 0, answered: false };
-  }
-  if (!digest.cacheable) return { written: 0, answered: false };
-  // The digest classifies any sentence its buckets recognize, including
-  // reasoning narration ("Let me check the next file") and status updates.
-  // A thought cache holds findings, not the stream of consciousness that
-  // produced them, so the same narration and secret guards used by long-term
-  // memory run before anything reaches the file.
-  const facts = digest.lines
-    .map(memoryFactText)
-    .filter((fact) => {
-      const text = cleanShortTermLine(fact, SHORT_TERM_MAX_FINDING_CHARS);
-      return (
-        text.length >= 16 &&
-        !isMemoryFactJunk(text) &&
-        !sessionBoundMemoryReason(text) &&
-        !MEMORY_SECRET_CANDIDATE_RE.test(text)
-      );
-    });
+  const facts = selectShortTermFindingLines(
+    reasoningText.length > SHORT_TERM_CAPTURE_MAX_CHARS
+      ? reasoningText.slice(-SHORT_TERM_CAPTURE_MAX_CHARS)
+      : reasoningText,
+  );
   if (facts.length === 0) return { written: 0, answered: true };
   return appendShortTermFindings(client, root, sessionID, task, facts, shouldWrite);
 }
@@ -4159,7 +4285,15 @@ async function runShortTermCapture(sessionID: string): Promise<void> {
     while (true) {
       const state = shortTermCaptureBySession.get(sessionID);
       if (!state || state.pending.length === 0) return;
-      const batch = [...state.pending];
+      const batch: typeof state.pending = [];
+      let batchChars = 0;
+      for (const item of state.pending) {
+        if (batch.length >= SHORT_TERM_CAPTURE_BATCH_MESSAGES) break;
+        if (batch.length > 0 && batchChars + item.text.length > SHORT_TERM_CAPTURE_BATCH_CHARS) break;
+        batch.push(item);
+        batchChars += item.text.length + 2;
+      }
+      if (batch.length === 0) return;
       const batchKeys = new Set(batch.map((item) => item.key));
       const batchText = batch.map((item) => item.text).join("\n\n");
       const result = await captureShortTermFindings(client, root, sessionID, task, batchText, () => {

@@ -217,9 +217,10 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
   Work or Multi-step-job conversation keeps a temporary `.ai/SHORTTERM.md`
-  thought cache for the current task. The embeddings model distills facts and
-  findings from the agent's reasoning blocks, and repeated observations are
-  filtered by embedding similarity before they are written. A reminder note
+  thought cache for the current task. Findings are extracted from the agent's
+  reasoning blocks and accumulate for the whole task up to a 12,000-character
+  budget (oldest dropped first), with restatements filtered lexically and by
+  embedding similarity so distinct findings survive. A reminder note
   rides every model call of an eligible task, so the agent revisits the cache
   through `cardinal_reminder`, records the approved plan with `cardinal_plan`,
   and tracks goal status with `cardinal_progress`. Completing every goal, or a
