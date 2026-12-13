@@ -1611,14 +1611,14 @@ export default Plugin.define({
         editor.add({
           name: TASK_TYPE_TOOL,
           description:
-            "Classify this conversation's workflow type from a one-sentence summary of the user's request, passed in the required `summary` parameter (not `thought`; `thought` belongs to the confidence-check tool). Only exposed on the first model call of the opening request: call it before starting work. It is hidden after the first tool call or follow-up prompt. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again later.",
+            "Classify this conversation's workflow type from a one-sentence summary of the user's request, passed in the required `summary` parameter (not `thought`; `thought` belongs to the confidence-check tool). Keep every distinct requirement or deliverable the request names in the summary; a compressed goal hides the multiple steps that make a task Multi-step job. Only exposed on the first model call of the opening request: call it before starting work. It is hidden after the first tool call or follow-up prompt. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again later.",
           input: {
             type: "object",
             properties: {
               summary: {
                 type: "string",
                 description:
-                  "One or two sentences describing what the user asks you to do. Summarize the request; do not paste the raw prompt.",
+                  "One or two sentences describing what the user asks you to do, including every distinct requirement, deliverable or phase the request names. Summarize the request; do not paste the raw prompt.",
               },
               // `thought` is not part of the contract, but models keep sending
               // it here because the confidence-check tool uses that key. It is

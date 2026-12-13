@@ -1178,6 +1178,13 @@ export const SHELL_COMMAND_MAX_CHARS = 2_000;
 // turn the classifier state into a second copy of the conversation.
 export const WORKFLOW_TASK_SUMMARY_MAX_CHARS = 1_200;
 
+// Near-tie policy: the failure that matters is a multi-step job routed to the
+// Work instructions, where the agent plans nothing and loops on a task that has
+// no single next action. A plain Work task routed to Multi-step job only plans
+// before acting, which still completes. So when the classifier lands on Work
+// while Multi-step job is within this probability margin, Multi-step job wins.
+export const WORKFLOW_MULTI_STEP_MARGIN = 0.15;
+
 export type WorkflowTaskType = "information" | "work" | "multi-step";
 
 export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
@@ -4015,6 +4022,19 @@ function workflowTaskTypeFromProbabilities(
   return best;
 }
 
+// Probability attached to one workflow type, regardless of whether the backend
+// spelled the label `multi_step`, `multi-step` or `multi step`.
+function workflowTaskProbability(
+  probabilities: Record<string, number> | undefined,
+  type: WorkflowTaskType,
+): number {
+  let value = 0;
+  for (const [key, probability] of Object.entries(probabilities ?? {})) {
+    if (normalizeWorkflowTaskType(key) === type) value = Math.max(value, probability);
+  }
+  return value;
+}
+
 export function workflowTaskPrompt(summary: string): {
   state: string;
   questions: Record<string, SystemOneQuestion>;
@@ -4034,9 +4054,9 @@ export function workflowTaskPrompt(summary: string): {
           information:
             "The user asks for information or research from the web, documents, images or other sources, including explanations, summaries and comparisons. The agent only gathers and presents it; no edits, creation or other changes are required.",
           work:
-            "The user asks for a direct, few-step task the agent must perform, such as editing or creating one piece of code, one document, one image or video, or interacting with MCP servers. Examples of work: create a README file, add a README section, write a blog post, fix a typo, rename a variable, add a settings toggle, make one logo.",
+            "A direct, small, self-contained task with one clear goal that needs no plan: a single file or artifact, or a single focused edit. Examples: create a README file, add a README section, update one documentation page, write a blog post, fix a typo, rename a variable, add a settings toggle, add one unit test, make one logo.",
           multi_step:
-            "The user asks for a more complex job like Work that involves several dependent steps, multiple phases or careful planning and deeper verification. Examples of multi-step: refactor the auth module, update all callers, add tests and verify the API; audit the codebase, implement fixes and run the full suite; build a CI/CD pipeline with staging, monitoring and rollback.",
+            "A larger job that needs a plan before acting: several dependent steps or requirements, more than one file or area touched, a new module or subsystem with several behaviors, or exploration plus implementation plus verification. Examples: refactor the auth module and update its callers; add tests and verify the API; audit the codebase, implement fixes and run the full suite; build a CI/CD pipeline with staging and rollback. If the request lists multiple requirements or deliverables, or needs more than about three actions, it is Multi-step even when the output is a single file.",
         },
       },
     },
@@ -4054,10 +4074,23 @@ export async function classifyWorkflowTask(
     const answers = await ask(state, questions);
     const answer = answers?.taskType;
     if (!answer) return null;
-    const type =
+    let type =
       normalizeWorkflowTaskType(answer.choice) ??
       workflowTaskTypeFromProbabilities(answer.probabilities);
     if (!type) return null;
+    // Prefer the planning workflow on an ambiguous Work/Multi-step split (see
+    // WORKFLOW_MULTI_STEP_MARGIN). The argmax already chose Multi-step job when
+    // it was ahead, so this only moves a close Work verdict; a backend that
+    // returns no Multi-step probability keeps its choice unchanged.
+    const workProbability = workflowTaskProbability(answer.probabilities, "work");
+    const multiStepProbability = workflowTaskProbability(answer.probabilities, "multi-step");
+    if (
+      type === "work" &&
+      multiStepProbability > 0 &&
+      workProbability - multiStepProbability < WORKFLOW_MULTI_STEP_MARGIN
+    ) {
+      type = "multi-step";
+    }
     const probabilities = Object.values(answer.probabilities ?? {});
     return {
       type,
@@ -4087,6 +4120,7 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
 export function buildWorkflowTaskRequestNote(): string {
   return (
     `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
+    `Keep every distinct requirement or deliverable the request names; do not compress a list of requirements into one generic goal, because that detail decides between a Work and a Multi-step job task. ` +
     `Call it now, before any other tool; it is only available on this first model call of the opening request. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );
