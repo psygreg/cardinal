@@ -42,10 +42,16 @@ import {
   TOOL_EXPOSURE_TOOL,
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
+  applyConfidenceFinalAnswer,
   assessConfidence,
-  buildConfidenceNextStep,
+  buildConfidenceFinalKeepGoingNote,
+  buildConfidenceFinalLimitNote,
+  buildConfidenceFinalStopNote,
   buildConfidenceStageNote,
   buildLoopWarning,
+  confidenceCheckLimit,
+  confidenceNextNote,
+  createConfidenceRequestState,
   describeConfidenceAssessment,
   buildSkillSuggestionBlock,
   buildShortTermMemoryNote,
@@ -55,7 +61,6 @@ import {
   buildWorkflowTaskToolResult,
   classifyWorkflowTask,
   clipChars,
-  CONFIDENCE_MAX_CHECKS_PER_REQUEST,
   contentToText,
   createDangerScoreCache,
   createRequestDecisionCache,
@@ -66,6 +71,7 @@ import {
   findLoopCandidate,
   findSyntaxErrors,
   historyMessageKey,
+  isConfidenceFinalGateQuestion,
   isFoldBlock,
   isStructuralMessage,
   latestUserMessage,
@@ -78,13 +84,15 @@ import {
   loopResultKey,
   mergeHistoryBlock,
   midTurnToolKeepIds,
-  nextConfidenceStage,
+  parseConfidenceFinalGateAnswer,
   partitionCompactionTail,
   planConfidenceStageCall,
   planToolExposure,
   preservedVerbatimCopy,
   proseOfMessage,
   recentProseContext,
+  recordConfidenceResult,
+  requiredConfidenceStage,
   restoreToolExposure,
   shortTermMemoryEligible,
   scoreCommandDanger,
@@ -101,7 +109,8 @@ import {
   resolveBurstConfig,
 } from "./burst";
 import type {
-  ConfidenceWorkKind,
+  ConfidenceRequestState,
+  ConfidenceVerdict,
   HistoryFoldState,
   LoopCall,
   RequestDecisionCache,
@@ -269,20 +278,29 @@ function buildProjectNote(found: AgentDocsFound, options: ProjectNoteOptions): s
   return parts.join("\n\n");
 }
 
-// Per-request confidence state. The tool must complete plan, draft and final in
-// order; `lastByKind` keeps each verdict so a repeated stage is answered
-// locally instead of spending another classifier request.
-interface ConfidenceRequestState {
-  promptKey: string;
-  count: number;
-  completed: Set<ConfidenceWorkKind>;
-  lastByKind: Map<ConfidenceWorkKind, string>;
+// The platform's question tool returns either a plain string or a content
+// array; append the gate note to whichever shape the host produced without
+// replacing the answer the model needs to read.
+function appendToolResultNote(result: any, note: string): any {
+  if (typeof result === "string") return `${result}\n\n${note}`;
+  if (!result || typeof result !== "object" || !("content" in result)) return result;
+  const content = (result as any).content;
+  if (typeof content === "string") return { ...result, content: `${content}\n\n${note}` };
+  if (Array.isArray(content)) {
+    const parts = [...content];
+    const last = parts[parts.length - 1];
+    if (last && typeof last === "object" && typeof last.text === "string") {
+      parts[parts.length - 1] = { ...last, text: `${last.text}\n\n${note}` };
+    } else {
+      parts.push({ type: "text", text: note });
+    }
+    return { ...result, content: parts };
+  }
+  return result;
 }
 
-function createConfidenceRequestState(promptKey: string): ConfidenceRequestState {
-  return { promptKey, count: 0, completed: new Set(), lastByKind: new Map() };
-}
-
+// Per-request confidence state and the final gate live in decision.ts; the
+// plugin keeps one state object per session and applies the gate answer here.
 export default Plugin.define({
   id: "cardinal",
 
@@ -597,9 +615,17 @@ export default Plugin.define({
       const userMessage = latestUserMessage(messages);
       const userPrompt0 = contentToText(userMessage?.content);
       if (userPrompt0.trim()) latestUserPromptBySession.set(event.sessionID, userPrompt0);
+      // The prompt hook is the authoritative request boundary. Synthetic
+      // user-role messages (task wakeups, shell completions) change the latest
+      // message key mid-turn; keying the confidence state on that key would
+      // reset the plan/draft sequence — and, worse, the final gate — in the
+      // middle of a request. The recorded prompt key only changes on a real
+      // user prompt, so it is preferred whenever the hook has run.
+      const activePromptKey = activePromptBySession.get(event.sessionID) ?? "";
+      const confidenceKey = activePromptKey || promptKey;
       let confidenceState = confidenceStateBySession.get(event.sessionID);
-      if (!confidenceState || confidenceState.promptKey !== promptKey) {
-        confidenceState = createConfidenceRequestState(promptKey);
+      if (!confidenceState || confidenceState.promptKey !== confidenceKey) {
+        confidenceState = createConfidenceRequestState(confidenceKey);
         confidenceStateBySession.set(event.sessionID, confidenceState);
       }
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
@@ -621,7 +647,6 @@ export default Plugin.define({
       // the latest user key mid-turn even though the real prompt has not
       // changed. The prompt hook is authoritative for the request boundary, so
       // those calls keep the mid-turn compaction trigger and tool pinning.
-      const activePromptKey = activePromptBySession.get(event.sessionID) ?? "";
       const syntheticContinuation = Boolean(activePromptKey && promptKey && promptKey !== activePromptKey);
       const startsUserRequest = isNewUserRequest && !syntheticContinuation;
 
@@ -1270,8 +1295,15 @@ export default Plugin.define({
       // The confidence tool is a required sequence (plan, draft, final). The
       // pending stage's note rides on every model call of the request, so a
       // tool continuation cannot bury it the way a first-call-only nudge can.
-      const confidenceStage = nextConfidenceStage(confidenceState.completed);
-      if (confidenceStage !== "complete") {
+      // After two failed final checks the note becomes the user gate instead:
+      // the model must ask whether to continue or stop, and a stopped request
+      // is reminded to summarize rather than keep polishing.
+      const confidenceStage = requiredConfidenceStage(confidenceState);
+      if (confidenceState.finalGate === "awaiting-user") {
+        event.system.push({ type: "text", text: buildConfidenceFinalLimitNote() });
+      } else if (confidenceState.finalGate === "stopped") {
+        event.system.push({ type: "text", text: buildConfidenceFinalStopNote() });
+      } else if (confidenceStage !== "complete") {
         event.system.push({ type: "text", text: buildConfidenceStageNote(confidenceStage) });
       }
 
@@ -1570,7 +1602,7 @@ export default Plugin.define({
       editor.add({
         name: CONFIDENCE_TOOL,
         description:
-          "Ask System One to grade your current work against the user's request. The check is a required three-stage sequence: call it with kind=\"plan\" and your intended approach in thought before you start work, kind=\"draft\" and your partial result in thought before finalizing it, and kind=\"final\" and the exact result in thought before you deliver it. Out-of-order calls return the stage you must check first. Returns separate completion and quality percentages, the evidence used, and a verdict. CONTINUE means the plan, draft or work is good enough to proceed; VERIFY means revise or check unsupported claims before continuing; COMPLETE means a final result is supported; RESTART means discard this line of thought and solve the problem again more directly. One actual check runs per stage and repeated calls return the stored verdict, so the tool cannot become a polling loop.",
+          "Ask System One to grade your current work against the user's request. The check is a required three-stage sequence: call it with kind=\"plan\" and your intended approach in thought before you start work, kind=\"draft\" and your partial result in thought before finalizing it, and kind=\"final\" and the exact result in thought before you deliver it. Out-of-order calls return the stage you must check first. Returns separate completion and quality percentages, the evidence used, and a verdict. CONTINUE means the plan, draft or work is good enough to proceed; VERIFY means revise or check unsupported claims before continuing; COMPLETE means a final result is supported; RESTART means discard this line of thought and solve the problem again more directly. One actual check runs per plan or draft stage and repeated calls return the stored verdict, so the tool cannot become a polling loop. A final result may be re-checked after it is revised; identical text keeps its verdict. After two failed final checks the tool stops checking and tells you to ask the user whether to continue with two more attempts or stop and summarize.",
         input: {
           type: "object",
           properties: {
@@ -1617,28 +1649,41 @@ export default Plugin.define({
 
           let existing = confidenceStateBySession.get(sessionID);
           if (!existing) {
-            existing = createConfidenceRequestState("");
+            // Only reachable if the context hook has not run for this session;
+            // reuse the recorded prompt boundary so the next hook does not
+            // mistake this request for a new one.
+            existing = createConfidenceRequestState(activePromptBySession.get(sessionID) ?? "");
             confidenceStateBySession.set(sessionID, existing);
           }
           const state = existing;
 
-          const stageCall = planConfidenceStageCall(state.completed, input?.kind, state.lastByKind);
+          const stageCall = planConfidenceStageCall(state, input?.kind, thought);
           if (stageCall.action === "reply") return { content: `${aliasNote}${stageCall.content}` };
           const kind = stageCall.kind;
-          if (state.count >= CONFIDENCE_MAX_CHECKS_PER_REQUEST) {
-            // Fail open: a bookkeeping limit must never strand the request.
-            state.completed.add(kind);
+          const checkLimit = confidenceCheckLimit(state);
+          if (state.count >= checkLimit) {
+            // Fail open: a bookkeeping limit must never strand the request. A
+            // final result stays deliverable; plan and draft simply advance.
+            recordConfidenceResult(state, kind, thought, "unavailable");
             return {
-              content: `${aliasNote}Confidence check limit (${CONFIDENCE_MAX_CHECKS_PER_REQUEST}) reached for this request. Continue with your current approach.\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
+              content: `${aliasNote}Confidence check limit (${checkLimit}) reached for this request. Continue with your current approach.\n${confidenceNextNote(state)}`,
             };
           }
           state.count++;
 
-          const finish = (content: string): { content: string } => {
-            state.completed.add(kind);
+          const finish = (
+            content: string,
+            verdict: ConfidenceVerdict | "unavailable",
+          ): { content: string } => {
             state.lastByKind.set(kind, content);
+            recordConfidenceResult(state, kind, thought, verdict);
+            if (kind === "final" && state.finalGate === "awaiting-user") {
+              console.log(
+                `[System One Tool]: final gate opened for session ${sessionID} after ${state.finalFails} failed final checks.`,
+              );
+            }
             return {
-              content: `${aliasNote}${content}\n\n${buildConfidenceNextStep(nextConfidenceStage(state.completed))}`,
+              content: `${aliasNote}${content}\n\n${confidenceNextNote(state)}`,
             };
           };
 
@@ -1661,7 +1706,7 @@ export default Plugin.define({
             }
             const assessment = await assessConfidence(config, thought, task, kind, askSystemOneQueued);
             if (!assessment) {
-              return finish("System One confidence check unavailable. Continue with your current approach.");
+              return finish("System One confidence check unavailable. Continue with your current approach.", "unavailable");
             }
             const completion =
               assessment.completion === null
@@ -1675,14 +1720,52 @@ export default Plugin.define({
             console.log(
               `[System One Tool]: ${kind} completion ${completion}, quality ${quality}, overall ${overall}, verdict ${assessment.verdict}.`,
             );
-            return finish(describeConfidenceAssessment(assessment));
+            return finish(describeConfidenceAssessment(assessment), assessment.verdict);
           } catch (error: any) {
             return finish(
               `System One confidence check failed (${error.message}). Continue with your current approach.`,
+              "unavailable",
             );
           }
         },
       });
+    });
+
+    // ==========================================
+    // HOOK: FINAL CONFIDENCE GATE ANSWER
+    // After two failed final checks the confidence tool tells the model to put
+    // a keep-going/stop choice to the user through the platform `question`
+    // tool. The answer is applied on the tool result, so the gate opens or
+    // closes in the same turn instead of waiting for the next prompt.
+    // ==========================================
+    await ctx.tool.hook("execute.after", async (event: any) => {
+      const input = event.input ?? event.args ?? {};
+      if (!isConfidenceFinalGateQuestion(event.tool, input)) return;
+      const sessionID = String(event.sessionID ?? event.state?.sessionID ?? "");
+      const state = sessionID ? confidenceStateBySession.get(sessionID) : undefined;
+      if (!state || state.finalGate !== "awaiting-user") return;
+      const output = event.state?.output ?? event.output ?? event.result;
+      if (event.status !== "completed") {
+        // A dismissed or failed gate question must not leave the request parked
+        // waiting for an answer that will never arrive; stopping is recoverable
+        // with a new prompt.
+        applyConfidenceFinalAnswer(state, "stop");
+        console.log(`[System One Tool]: final gate dismissed for session ${sessionID}; stopping.`);
+        return;
+      }
+      const answer = parseConfidenceFinalGateAnswer(output);
+      // A dismissed or unreadable answer stops: a new prompt can always resume,
+      // while guessing "keep going" would restart the loop the gate exists to
+      // stop.
+      applyConfidenceFinalAnswer(state, answer ?? "stop");
+      console.log(
+        `[System One Tool]: final gate answered "${answer ?? "unreadable"}" for session ${sessionID}.`,
+      );
+      const note =
+        answer === "keep-going"
+          ? buildConfidenceFinalKeepGoingNote()
+          : buildConfidenceFinalStopNote();
+      event.result = appendToolResultNote(output, note);
     });
 
     // ==========================================

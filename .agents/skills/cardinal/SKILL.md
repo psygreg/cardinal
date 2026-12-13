@@ -169,12 +169,18 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   `systemone_check_confidence` sequence and injects the pending stage on
   **every model call** of the request, not only the first: `kind="plan"`
   before starting work, `kind="draft"` on the partial result before
-  finalizing, and `kind="final"` on the exact deliverable. Each stage runs at
-  most one actual check; repeating an earlier stage returns its stored
-  verdict, an out-of-order call is answered locally with the stage that must
-  come first, and a successful stage advances the sequence, so the tool
-  cannot become a polling loop. Typed `choice` questions grade coverage
-  (complete/partial/missing) and quality (sound/weak/flawed for plans;
+  finalizing, and `kind="final"` on the exact deliverable. Each plan and draft
+  stage runs at most one actual check; repeating an earlier stage returns its
+  stored verdict, an out-of-order call is answered locally with the stage that
+  must come first, and a successful stage advances the sequence, so the tool
+  cannot become a polling loop. A final result may be revised and checked
+  again, but identical text keeps its verdict. After two failed final checks
+  the tool stops checking and asks the user, through the `question` tool,
+  whether to keep going (two more attempts) or stop and summarize; a stop
+  refuses further checks and the model reports what was accomplished and
+  what remains. Plans and drafts are not final deliveries and never open the
+  gate; their check behavior is unchanged. Typed `choice` questions grade
+  coverage (complete/partial/missing) and quality (sound/weak/flawed for plans;
   strong/usable/weak for drafts and finals), while `noul` questions add
   concrete-detail, verification and circularity signals grounded in the
   user's request. The result separates completion from quality and returns

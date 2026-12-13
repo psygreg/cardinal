@@ -1172,8 +1172,15 @@ export const CONFIDENCE_DRAFT_THRESHOLD = 0.5;
 export const CONFIDENCE_FINAL_THRESHOLD = 0.55;
 // The confidence tool is a nudge, not a polling service. The request runs
 // through plan, draft and final in order, with at most one actual check per
-// stage; repeats return the stored verdict without another model request.
-export const CONFIDENCE_MAX_CHECKS_PER_REQUEST = 3;
+// plan/draft stage; repeats return the stored verdict without another model
+// request. A final result is the only stage that may be checked again after a
+// revision, because delivering it is the goal: two failed final checks open a
+// user gate instead of letting the model revise and re-check forever. Each
+// keep-going answer grants exactly two more final attempts and raises the
+// per-request ceiling with them.
+export const CONFIDENCE_FINAL_FAIL_LIMIT = 2;
+export const CONFIDENCE_FINAL_ATTEMPTS_PER_GRANT = 2;
+export const CONFIDENCE_MAX_CHECKS_PER_REQUEST = 2 + CONFIDENCE_FINAL_FAIL_LIMIT;
 export const CONFIDENCE_TASK_MAX_CHARS = 1_200;
 export const CONFIDENCE_WORK_MAX_CHARS = 2_800;
 export const SHELL_COMMAND_MAX_CHARS = 2_000;
@@ -3530,12 +3537,70 @@ export interface ConfidenceAssessment {
 // if an older session already stored a later check.
 export type ConfidenceStage = ConfidenceWorkKind | "complete";
 
+// The final item is a deliverable, not an intermediate step, so it is the one
+// stage that can be revised and checked again. After a fail limit the gate
+// parks the request on a user decision instead of spending classifier requests
+// on an output the user may not want revised at all.
+export type ConfidenceFinalGate = "open" | "awaiting-user" | "stopped";
+export type ConfidenceFinalAnswer = "keep-going" | "stop";
+
+export interface ConfidenceRequestState {
+  promptKey: string;
+  count: number;
+  completed: Set<ConfidenceWorkKind>;
+  lastByKind: Map<ConfidenceWorkKind, string>;
+  finalGate: ConfidenceFinalGate;
+  finalAccepted: boolean;
+  finalFails: number;
+  finalWorkKey: string;
+  grantedChecks: number;
+}
+
+export function createConfidenceRequestState(promptKey: string): ConfidenceRequestState {
+  return {
+    promptKey,
+    count: 0,
+    completed: new Set(),
+    lastByKind: new Map(),
+    finalGate: "open",
+    finalAccepted: false,
+    finalFails: 0,
+    finalWorkKey: "",
+    grantedChecks: 0,
+  };
+}
+
 export function nextConfidenceStage(completed: Iterable<ConfidenceWorkKind>): ConfidenceStage {
   const done = new Set(completed);
   if (done.has("final")) return "complete";
   if (done.has("draft")) return "final";
   if (done.has("plan")) return "draft";
   return "plan";
+}
+
+// The enforceable stage differs from the linear sequence once a final check has
+// run: a checked but unaccepted final stays required, so the model cannot skip
+// to "complete" on a VERIFY. A stopped request closes every stage: the model
+// should summarize what exists, not keep checking it.
+export function requiredConfidenceStage(state: ConfidenceRequestState): ConfidenceStage {
+  if (state.finalGate === "stopped") return "complete";
+  const stage = nextConfidenceStage(state.completed);
+  if (stage === "complete" && !state.finalAccepted) return "final";
+  return stage;
+}
+
+// The per-request check ceiling grows only with attempts the user explicitly
+// approved, so every granted round can actually run while an accidental loop
+// still cannot spend requests past it.
+export function confidenceCheckLimit(state: ConfidenceRequestState): number {
+  return CONFIDENCE_MAX_CHECKS_PER_REQUEST + state.grantedChecks;
+}
+
+// Compares final submissions by their visible content: formatting-only changes
+// (whitespace, line wrapping) are the same deliverable and must not earn a new
+// classifier request.
+function confidenceWorkKey(thought: string): string {
+  return thought.replace(/\s+/g, " ").trim();
 }
 
 // The note is injected on every model call while a stage is pending, not only
@@ -3549,6 +3614,42 @@ export function buildConfidenceStageNote(stage: ConfidenceWorkKind): string {
     case "final":
       return `[Confidence check - final] Before you deliver the final answer, call the ${CONFIDENCE_TOOL} tool with kind="final" and the exact result you intend to deliver in the "thought" argument. Do not present it as final until the check returns; follow its verdict.`;
   }
+}
+
+// The gate notes are deliberately explicit about the two options and their
+// exact labels, because the answer is read back from the platform `question`
+// tool's result to open or close the gate.
+export function buildConfidenceFinalLimitNote(): string {
+  return (
+    `[Confidence check - final limit] The final result has failed ${CONFIDENCE_FINAL_FAIL_LIMIT} confidence checks. Do not deliver it and do not keep revising silently. ` +
+    "Ask the user how to proceed by calling the `question` tool once, exactly like this:\n" +
+    '{"questions":[{"header":"Confidence check","question":"The final result did not pass the confidence check twice. How should I proceed?",' +
+    '"options":[{"label":"Keep going","description":"Revise the result and check it again, with two more final attempts."},' +
+    '{"label":"Stop and summarize","description":"Stop here; summarize what was accomplished and what issues remain."}]}]}\n' +
+    "Use those two labels verbatim and no other options. Wait for the answer, then follow it. " +
+    "If the `question` tool is unavailable, end your turn and put the same question and the same two options to the user in plain text instead of delivering the result."
+  );
+}
+
+export function buildConfidenceFinalKeepGoingNote(): string {
+  return (
+    "[Confidence check] The user chose to keep going. Revise the final result to address what the failed check flagged, then call " +
+    `${CONFIDENCE_TOOL} with kind="final" and the revised exact result. ` +
+    `${CONFIDENCE_FINAL_ATTEMPTS_PER_GRANT} more final attempts are available before the user is asked again.`
+  );
+}
+
+export function buildConfidenceFinalStopNote(): string {
+  return (
+    `[Confidence check] The user chose to stop after ${CONFIDENCE_FINAL_FAIL_LIMIT} failed final checks. Do not call the confidence tool again for this request and do not keep iterating. ` +
+    "Finish now with a concise summary of what was accomplished, what the check flagged, and which issues remain, so the user can steer with another prompt or finish the work themselves."
+  );
+}
+
+export function confidenceNextNote(state: ConfidenceRequestState): string {
+  if (state.finalGate === "awaiting-user") return buildConfidenceFinalLimitNote();
+  if (state.finalGate === "stopped") return buildConfidenceFinalStopNote();
+  return buildConfidenceNextStep(requiredConfidenceStage(state));
 }
 
 export function buildConfidenceNextStep(stage: ConfidenceStage): string {
@@ -3570,19 +3671,24 @@ export function buildConfidenceStageCorrection(expected: ConfidenceWorkKind): st
 
 // Decides whether a confidence tool call should spend a model request or be
 // answered locally. Missing kind defaults to the required stage; an unparsable
-// kind is treated the same way. A call for an already-checked stage returns the
-// stored verdict, and an out-of-order call returns the stage that must come
-// first instead of silently skipping ahead.
+// kind is treated the same way. A call for an already-checked plan or draft
+// returns the stored verdict, and an out-of-order call returns the stage that
+// must come first instead of silently skipping ahead. A final call is checked
+// again only when the submitted text changed, and only while the user gate is
+// open; two identical submissions never spend two classifier requests.
 export type ConfidenceStageCall =
   | { action: "check"; kind: ConfidenceWorkKind }
   | { action: "reply"; content: string };
 
 export function planConfidenceStageCall(
-  completed: Iterable<ConfidenceWorkKind>,
+  state: ConfidenceRequestState,
   requested: unknown,
-  cached: ReadonlyMap<ConfidenceWorkKind, string>,
+  thought: string,
 ): ConfidenceStageCall {
-  const expected = nextConfidenceStage(completed);
+  if (state.finalGate === "stopped") {
+    return { action: "reply", content: buildConfidenceFinalStopNote() };
+  }
+  const expected = requiredConfidenceStage(state);
   if (expected === "complete") {
     return {
       action: "reply",
@@ -3595,15 +3701,228 @@ export function planConfidenceStageCall(
       ? requestedKind
       : expected;
   if (kind !== expected) {
+    // While the gate waits on the user, the pending ask matters more than the
+    // stage it belongs to; answering with the correction alone would send the
+    // model on a detour before it asks.
+    if (state.finalGate === "awaiting-user" && expected === "final") {
+      return { action: "reply", content: buildConfidenceFinalLimitNote() };
+    }
     const correction = buildConfidenceStageCorrection(expected);
-    const previous = cached.get(kind);
+    const previous = state.lastByKind.get(kind);
     return { action: "reply", content: previous ? `${previous}\n\n${correction}` : correction };
   }
-  const previous = cached.get(kind);
-  if (previous) {
-    return { action: "reply", content: `${previous}\n\nThis ${kind} check is already complete; do not repeat it.` };
+  if (state.finalGate === "awaiting-user") {
+    return { action: "reply", content: buildConfidenceFinalLimitNote() };
+  }
+  const previous = state.lastByKind.get(kind);
+  const checkedBefore =
+    kind === "final" ? state.finalWorkKey !== "" || previous !== undefined : previous !== undefined;
+  if (checkedBefore) {
+    if (kind === "final" && confidenceWorkKey(thought) !== state.finalWorkKey) {
+      return { action: "check", kind };
+    }
+    const repeat =
+      kind === "final"
+        ? "This final result was already checked and is unchanged; revise it before checking again. An identical submission keeps the same verdict."
+        : `This ${kind} check is already complete; do not repeat it.`;
+    const summary = previous ?? "This final result was already checked.";
+    return { action: "reply", content: `${summary}\n\n${repeat}` };
   }
   return { action: "check", kind };
+}
+
+// Records one completed classifier pass. Plan and draft keep their one-shot
+// behavior; only a final result can fail into the user gate. An unavailable
+// classifier fails open: the request must not be stranded by an outage, so the
+// final is treated as deliverable.
+export function recordConfidenceResult(
+  state: ConfidenceRequestState,
+  kind: ConfidenceWorkKind,
+  thought: string,
+  verdict: ConfidenceVerdict | "unavailable",
+): void {
+  state.completed.add(kind);
+  if (kind !== "final") return;
+  state.finalWorkKey = confidenceWorkKey(thought);
+  if (verdict === "unavailable" || verdict === "COMPLETE" || verdict === "CONTINUE") {
+    state.finalAccepted = true;
+    state.finalGate = "open";
+    return;
+  }
+  state.finalFails += 1;
+  if (state.finalFails >= CONFIDENCE_FINAL_FAIL_LIMIT) state.finalGate = "awaiting-user";
+}
+
+export function applyConfidenceFinalAnswer(
+  state: ConfidenceRequestState,
+  answer: ConfidenceFinalAnswer,
+): boolean {
+  if (state.finalGate !== "awaiting-user") return false;
+  if (answer === "keep-going") {
+    state.finalGate = "open";
+    state.finalFails = 0;
+    state.grantedChecks += CONFIDENCE_FINAL_ATTEMPTS_PER_GRANT;
+  } else {
+    state.finalGate = "stopped";
+  }
+  return true;
+}
+
+function isQuestionToolName(name: string): boolean {
+  const base = name.includes("__") ? name.slice(name.lastIndexOf("__") + 2) : name;
+  const normalized = base.toLowerCase();
+  return (
+    normalized === "question" ||
+    normalized === "ask_question" ||
+    normalized === "ask_user_question" ||
+    normalized === "askuserquestion" ||
+    normalized === "askquestion"
+  );
+}
+
+function questionOptionLabels(input: any): string[] {
+  const questions = Array.isArray(input?.questions) ? input.questions : [input];
+  const labels: string[] = [];
+  for (const question of questions) {
+    const options = question?.options ?? question?.choices;
+    if (!Array.isArray(options)) continue;
+    for (const option of options) {
+      if (typeof option === "string") labels.push(option);
+      else if (option && typeof option === "object") {
+        labels.push(String(option.label ?? option.value ?? option.text ?? ""));
+      }
+    }
+  }
+  return labels;
+}
+
+// Only a question that offers both gate choices is treated as the gate answer;
+// unrelated questions the agent asks during the same request are left alone.
+export function isConfidenceFinalGateQuestion(tool: unknown, input: unknown): boolean {
+  if (!isQuestionToolName(String(tool ?? ""))) return false;
+  const labels = questionOptionLabels(input).map((label) => label.toLowerCase());
+  return labels.some((label) => label.includes("keep going")) &&
+    labels.some((label) => label.includes("stop"));
+}
+
+// The AI SDK wraps a tool result in a ToolOutput object, and the question tool
+// returns the chosen labels as `Question.Answer` arrays, sometimes nested one
+// level per question. The wrappers (`structured`, `output`, `result`,
+// `value`, `type`+`value`) are unwrapped, and only the `answers` field — or an
+// answer-shaped array — is treated as the chosen values. Rendered content is
+// deliberately not read here: it may repeat every option label, and quoting a
+// menu must never be mistaken for a choice.
+function collectConfidenceAnswers(value: any, depth: number, out: string[]): void {
+  if (depth > 6 || value == null) return;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text) out.push(text);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectConfidenceAnswers(item, depth + 1, out);
+    return;
+  }
+  if (typeof value !== "object") return;
+  if ("answers" in value && value.answers != null) {
+    const answers = value.answers;
+    if (answers && typeof answers === "object" && !Array.isArray(answers)) {
+      // The V2 host keeps the answers as a map from question id to chosen
+      // label(s), so the map's values are the answers.
+      for (const answer of Object.values(answers)) collectConfidenceAnswers(answer, depth + 1, out);
+    } else {
+      collectConfidenceAnswers(answers, depth + 1, out);
+    }
+    return;
+  }
+  for (const key of ["structured", "output", "result", "value"]) {
+    if (value[key] != null) {
+      collectConfidenceAnswers(value[key], depth + 1, out);
+      return;
+    }
+  }
+}
+
+function structuredConfidenceAnswers(result: any): string | null {
+  const parts: string[] = [];
+  collectConfidenceAnswers(result, 0, parts);
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+function confidenceResultText(value: any, depth = 0): string {
+  if (depth > 5 || value == null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => confidenceResultText(item, depth + 1))
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (typeof value === "object") {
+    const parts: string[] = [];
+    for (const key of ["content", "output", "structured", "result", "value"]) {
+      if (key in value) {
+        const text = confidenceResultText((value as any)[key], depth + 1);
+        if (text) parts.push(text);
+      }
+    }
+    if (parts.length > 0) return parts.join("\n");
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "";
+    }
+  }
+  return String(value);
+}
+
+// "Keep going" and "Stop and summarize" each say what to do, but a menu or a
+// transcript that repeats both is not an answer. Only a fragment carrying one
+// direction counts, and an ambiguous one returns null so the caller applies
+// the safe default (stop) instead of guessing.
+function confidenceAnswerSignal(text: string): ConfidenceFinalAnswer | null {
+  const normalized = text.toLowerCase().replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+  if (/dismiss|cancel/.test(normalized)) return "stop";
+  const stop = /stop|summar/.test(normalized);
+  const keep = /keep going|continue|more attempt|another round/.test(normalized);
+  if (stop && !keep) return "stop";
+  if (keep && !stop) return "keep-going";
+  return null;
+}
+
+// A chosen option label is short; the question and option descriptions are not.
+const CONFIDENCE_ANSWER_MAX_CHARS = 60;
+
+export function parseConfidenceFinalGateAnswer(result: unknown): ConfidenceFinalAnswer | null {
+  const structured = structuredConfidenceAnswers(result);
+  const structuredSignal = structured ? confidenceAnswerSignal(structured) : null;
+  if (structuredSignal) return structuredSignal;
+  const rendered = confidenceResultText(result);
+  if (!rendered) return null;
+  // The rendered fallback of a really answered question carries the chosen
+  // values as `label = "value"` or `label="value"`. A boolean value marks its
+  // label as the choice; a short text value is the choice itself. Long values
+  // are the question or option descriptions, not an answer, and reading them
+  // would let a question that merely says "should I stop?" decide the gate.
+  const chosen: string[] = [];
+  const collect = (label: string, value: string) => {
+    const text = value.trim();
+    if (!text) return;
+    if (/^(?:true|yes|1|selected|chosen)$/i.test(text)) {
+      if (label.trim()) chosen.push(label.trim());
+    } else if (text.length <= CONFIDENCE_ANSWER_MAX_CHARS) chosen.push(text);
+  };
+  for (const match of rendered.matchAll(/"([^"]+)"\s*=\s*"([^"]*)"/g)) {
+    collect(match[1] ?? "", match[2] ?? "");
+  }
+  if (chosen.length === 0) {
+    // Older renders omit the quotes around the key: `answer = "Keep going"`.
+    for (const match of rendered.matchAll(/([A-Za-z][\w ]{0,40}?)\s*=\s*"([^"]*)"/g)) {
+      collect(match[1] ?? "", match[2] ?? "");
+    }
+  }
+  return confidenceAnswerSignal(chosen.length > 0 ? chosen.join("\n") : rendered);
 }
 
 const CONFIDENCE_KIND_LABELS: Record<ConfidenceWorkKind, string> = {
