@@ -107,15 +107,13 @@ import {
   appendUserMemoryFacts,
   applySemanticToolExposure,
   buildHistoryDigest,
-  clearShortTermMemory,
+  captureShortTermPlanFromThought,
   createEmbeddingClient,
   ensureProjectMemoryFile,
   ensureShortTermMemory,
   flushShortTermCapture,
   formatShortTermMemory,
   scheduleShortTermCapture,
-  shortTermCaptureCompleted,
-  shortTermMemorySealed,
   updateShortTermProgress,
   writeShortTermPlan,
   ensureUserMemoryFile,
@@ -1311,7 +1309,7 @@ export default Plugin.define({
       // The reminder rides every model call of such a task so the cache is
       // consulted before extending the work, while reasoning blocks feed it in
       // the background. The file is only created inside an opted-in .ai/ dir.
-      if (config.embeddings?.shortTerm && !shortTermCaptureCompleted(event.sessionID, promptKey)) {
+      if (config.embeddings?.shortTerm) {
         const shortTermTask = workflowTaskTypeBySession.get(event.sessionID);
         if (shortTermTask && shortTermMemoryEligible(shortTermTask) && embeddings) {
           const shortTermRoot = ctx.location?.directory;
@@ -1559,8 +1557,23 @@ export default Plugin.define({
             };
           };
 
+          const shortTermTask = workflowTaskTypeBySession.get(sessionID);
+
           try {
             const task = latestUserPromptBySession.get(sessionID) ?? "";
+            // The confidence check is where the model states its approach even
+            // when it never calls cardinal_plan. Capture the plan check's
+            // thought so the task memory is populated from the first plan
+            // check; a later cardinal_plan call still replaces it with the
+            // user-approved goals.
+            if (
+              config.embeddings?.shortTerm &&
+              kind === "plan" &&
+              shortTermTask &&
+              shortTermMemoryEligible(shortTermTask)
+            ) {
+              await captureShortTermPlanFromThought(ctx.location?.directory, sessionID, shortTermTask, thought);
+            }
             const assessment = await assessConfidence(config, thought, task, kind, askSystemOneQueued);
             if (!assessment) {
               return finish("System One confidence check unavailable. Continue with your current approach.");
@@ -1577,20 +1590,6 @@ export default Plugin.define({
             console.log(
               `[System One Tool]: ${kind} completion ${completion}, quality ${quality}, overall ${overall}, verdict ${assessment.verdict}.`,
             );
-            // The short-term memory is per task, not per session. A final
-            // confidence check that confirms completion is the clearest
-            // signal that the task is done, so the thought cache is wiped
-            // before the next request starts with a clean slate.
-            if (
-              kind === "final" &&
-              assessment.verdict === "COMPLETE" &&
-              config.embeddings?.shortTerm
-            ) {
-              const shortTermTask = workflowTaskTypeBySession.get(sessionID);
-              if (shortTermTask && shortTermMemoryEligible(shortTermTask)) {
-                await clearShortTermMemory(ctx.location?.directory, sessionID);
-              }
-            }
             return finish(describeConfidenceAssessment(assessment));
           } catch (error: any) {
             return finish(
@@ -2008,8 +2007,8 @@ export default Plugin.define({
     // ==========================================
     // The per-task thought cache. Reasoning blocks are summarized into the
     // Findings section in the background; these tools expose the read side and
-    // the explicit write side (approved plan and goal status). The cache only
-    // applies to work and multi-step tasks and is wiped once every goal is done.
+    // the explicit write side (plan and goal status). The cache only applies to
+    // work and multi-step tasks and accumulates for the whole task.
     if (config.embeddings?.shortTerm) {
       const shortTermTaskOf = (sessionID: string): WorkflowTaskType | undefined =>
         workflowTaskTypeBySession.get(sessionID);
@@ -2018,7 +2017,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_REMINDER_TOOL,
           description:
-            "Read the short-term task memory (.ai/SHORTTERM.md), the thought cache holding the current task's approved plan and the deduplicated facts captured from your reasoning. Use it at the start of a work or multi-step task and whenever you need to revisit what you already established, instead of re-reading the same files or rediscovering the same findings. Pending reasoning is summarized before the answer is returned. The file is wiped once the task is complete; durable project knowledge belongs in .ai/LONGTERM.md (cardinal_remember).",
+            "Read the short-term task memory (.ai/SHORTTERM.md), the thought cache holding the current task's plan, goal progress, the decisions the user made and the deduplicated facts captured from your reasoning and question answers. Use it at the start of a work or multi-step task and whenever you need to revisit what you already established, instead of re-reading the same files or rediscovering the same findings. Pending reasoning is summarized before the answer is returned. The cache accumulates for the whole task; durable project knowledge belongs in .ai/LONGTERM.md (cardinal_remember).",
           input: {
             type: "object",
             properties: {},
@@ -2033,11 +2032,6 @@ export default Plugin.define({
             if (!task || !shortTermMemoryEligible(task)) {
               return {
                 content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory applies to work and multi-step tasks only.`,
-              };
-            }
-            if (shortTermMemorySealed(sessionID)) {
-              return {
-                content: `[${SHORT_TERM_REMINDER_TOOL}] This task was completed and its short-term memory was wiped. The cache reopens on the next user prompt; use .ai/LONGTERM.md (cardinal_remember) for durable knowledge.`,
               };
             }
             const ensured = await ensureShortTermMemory(root, sessionID, task);
@@ -2058,7 +2052,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PLAN_TOOL,
           description:
-            "Record the approved plan of action for the current work or multi-step task in the short-term memory (.ai/SHORTTERM.md). Call it only after the user approves the plan; pass every goal as a short, self-contained step. A new call replaces the previous plan, so include all goals again when the plan changes. Track status with cardinal_progress; when every goal is done the memory is cleared automatically.",
+            "Record the approved plan of action for the current work or multi-step task in the short-term memory (.ai/SHORTTERM.md). The plan submitted to the confidence check is captured automatically; call this after the user approves or changes it to replace that draft with the final goals. Pass every goal as a short, self-contained step; a new call replaces the previous plan, so include all goals again when the plan changes. Track status with cardinal_progress; the plan and findings persist for the whole task.",
           input: {
             type: "object",
             properties: {
@@ -2082,11 +2076,6 @@ export default Plugin.define({
                 content: `[${SHORT_TERM_PLAN_TOOL}] Short-term planning applies to work and multi-step tasks only.`,
               };
             }
-            if (shortTermMemorySealed(sessionID)) {
-              return {
-                content: `[${SHORT_TERM_PLAN_TOOL}] This task was completed and its short-term memory was wiped. Record a new plan on the next user prompt; use .ai/LONGTERM.md (cardinal_remember) for durable knowledge.`,
-              };
-            }
             const snapshot = await writeShortTermPlan(root, sessionID, task, input?.goals);
             if (!snapshot) {
               return {
@@ -2102,7 +2091,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PROGRESS_TOOL,
           description:
-            "Update the status of one goal in the current task's short-term memory (.ai/SHORTTERM.md). Pass the goal text (or its 1-based number) and a status: pending, in-progress, done, or blocked. Add a short note when it carries a decision or a finding the next steps depend on. Call it as soon as a goal changes state, not at the end of the task. When every goal is done the memory is wiped automatically.",
+            "Update the status of one goal in the current task's short-term memory (.ai/SHORTTERM.md). Pass the goal text (or its 1-based number) and a status: pending, in-progress, done, or blocked. Add a short note when it carries a decision or a finding the next steps depend on. Call it as soon as a goal changes state, not at the end of the task; the plan and findings persist for the whole task.",
           input: {
             type: "object",
             properties: {
@@ -2134,11 +2123,6 @@ export default Plugin.define({
                 content: `[${SHORT_TERM_PROGRESS_TOOL}] Short-term progress tracking applies to work and multi-step tasks only.`,
               };
             }
-            if (shortTermMemorySealed(sessionID)) {
-              return {
-                content: `[${SHORT_TERM_PROGRESS_TOOL}] This task was completed and its short-term memory was wiped. Progress tracking reopens on the next user prompt.`,
-              };
-            }
             const result = await updateShortTermProgress(
               root,
               sessionID,
@@ -2156,11 +2140,6 @@ export default Plugin.define({
                 : "\nNo plan is recorded yet; call cardinal_plan with the approved goals first.";
               return {
                 content: `[${SHORT_TERM_PROGRESS_TOOL}] No goal matched "${String(input?.goal ?? "")}".${listed}`,
-              };
-            }
-            if (result.cleared) {
-              return {
-                content: `[${SHORT_TERM_PROGRESS_TOOL}] Goal updated and every goal is now done; the short-term memory was wiped. Save durable knowledge with cardinal_remember.`,
               };
             }
             return { content: formatShortTermMemory(result.snapshot) };

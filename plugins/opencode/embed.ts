@@ -28,7 +28,6 @@ import {
   historyMessageKey,
   isFoldBlock,
   isStructuralMessage,
-  latestUserPromptKey,
   proseOfMessage,
   reasoningOfMessage,
 } from "./decision";
@@ -3629,9 +3628,10 @@ export function scheduleUserMemoryCapture(
 // ============ SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ============
 // The per-task thought cache. Unlike LONGTERM.md, which keeps durable
 // project-wide facts across sessions, this file belongs to one Work or
-// Multi-step job task: it holds the approved plan, each goal's status and the
-// findings distilled from the agent's own reasoning blocks. It is deliberately
-// short-lived and is cleared when the task completes.
+// Multi-step job task: it holds the plan, each goal's status, the decisions the
+// user made and the findings distilled from the agent's own reasoning blocks. It
+// accumulates for the whole task and is replaced only when a different session
+// takes ownership of the file.
 //
 // The embeddings model is used in two places: the digest pass selects the
 // sentences worth keeping from a batch of reasoning, and the duplicate gate
@@ -3642,7 +3642,7 @@ export function scheduleUserMemoryCapture(
 export const SHORT_TERM_FILENAME = "SHORTTERM.md";
 export const SHORT_TERM_HEADER = `# SHORTTERM
 
-<!-- Short-term task memory read and written by Cardinal. It holds the approved plan, goal progress and findings for the current task; the file is cleared when the task completes. Durable project knowledge belongs in .ai/LONGTERM.md instead. -->
+<!-- Short-term task memory read and written by Cardinal. It holds the plan, goal progress, user decisions and findings for the current task; it accumulates until a different session takes ownership. Durable project knowledge belongs in .ai/LONGTERM.md instead. -->
 `;
 export const SHORT_TERM_MAX_GOALS = 24;
 export const SHORT_TERM_MAX_GOAL_CHARS = 300;
@@ -3651,12 +3651,22 @@ export const SHORT_TERM_MAX_GOAL_CHARS = 300;
 // causes, decisions and constraints it established, while the on-demand
 // reminder still fits a small model's context. The count is only a safety
 // valve for pathologically short entries.
-export const SHORT_TERM_MAX_FINDINGS = 120;
+//
+// The budget must comfortably exceed one capture pass. At the old
+// 12,000-character budget a modest 12-finding pass (findings are capped at 500
+// characters) filled half the cache, and two or three passes pushed the
+// findings the task started from out of the file: a 500-character finding costs
+// 502 characters, so the file held only 23 lines before the oldest were
+// dropped. 64,000 characters holds over 120 such findings, which is several
+// full passes even at the per-pass cap.
+export const SHORT_TERM_MAX_FINDINGS = 240;
 export const SHORT_TERM_MAX_FINDING_CHARS = 500;
-export const SHORT_TERM_FINDINGS_MAX_CHARS = 12_000;
+export const SHORT_TERM_FINDINGS_MAX_CHARS = 64_000;
 // One reasoning batch must not flood the cache. The most finding-shaped
-// sentences are kept; the embedding duplicate gate runs afterwards.
-export const SHORT_TERM_MAX_FINDINGS_PER_PASS = 12;
+// sentences are kept; the embedding duplicate gate runs afterwards. The cap is
+// generous enough that a rich reasoning block keeps its root causes and
+// constraints, not just the dozen sentences with the strongest cue words.
+export const SHORT_TERM_MAX_FINDINGS_PER_PASS = 24;
 // Findings are meant to accumulate, so near-duplicate suppression is tuned to
 // catch restatements without erasing distinct observations that merely share a
 // topic or sentence shape. The lexical check uses Jaccard overlap; the
@@ -3665,7 +3675,7 @@ export const SHORT_TERM_MAX_FINDINGS_PER_PASS = 12;
 // score while two different technical facts stay far below it.
 export const SHORT_TERM_DUPLICATE_TOKEN_OVERLAP = 0.9;
 export const SHORT_TERM_DUPLICATE_SIMILARITY = 0.94;
-export const SHORT_TERM_CAPTURE_MAX_PENDING = 24;
+export const SHORT_TERM_CAPTURE_MAX_PENDING = 96;
 export const SHORT_TERM_CAPTURE_MAX_CHARS = 12_000;
 // One capture pass sees a slice of the queue instead of the whole backlog. A
 // joined batch is truncated to its newest text, so draining every queued
@@ -3689,15 +3699,22 @@ export interface ShortTermSnapshot {
   task?: WorkflowTaskType;
   goals: ShortTermGoal[];
   findings: string[];
+  // True while the plan was captured automatically from a confidence check and
+  // has not yet been approved (cardinal_plan) or tracked (cardinal_progress).
+  // A later automatic capture may replace such a draft, but never an approved
+  // plan.
+  planDraft?: boolean;
+  // False when the file still carries a header written by an older plugin
+  // version; the next ensure rewrites it so the agent reads current guidance.
+  headerCurrent?: boolean;
 }
 
 export interface ShortTermUpdateResult {
   snapshot: ShortTermSnapshot;
   found: boolean;
-  cleared: boolean;
 }
 
-const SHORT_TERM_OWNER_RE = /<!--\s*cardinal-short-term:\s*session=(\S+)\s+task=(\S+)\s*-->/i;
+const SHORT_TERM_OWNER_RE = /<!--\s*cardinal-short-term:\s*session=(\S+)\s+task=(\S+)(?:\s+plan=(\S+))?\s*-->/i;
 const SHORT_TERM_GOAL_RE = /^\s*[-*]\s+\[([ xX~!])\]\s+(.+?)\s*$/;
 const SHORT_TERM_GOAL_NOTE_RE = /^(.*?)\s+\(note:\s*(.*)\)$/;
 
@@ -3744,8 +3761,9 @@ function cleanShortTermLine(value: string, maxChars: number): string {
 // Findings accumulate for the whole task. The budget is character-based so
 // short findings pack densely while pathological long ones cannot grow the file
 // without bound; only when the budget is exceeded are the oldest entries
-// dropped. The fixed 24-line window this replaces rotated the entire cache
-// after a few reasoning batches, losing the root cause the task started from.
+// dropped. The previous 12,000-character budget this replaces held only a few
+// dozen findings, so a few reasoning batches rotated the entire cache and lost
+// the root cause the task started from.
 function trimShortTermFindings(findings: string[]): string[] {
   const kept: string[] = [];
   let chars = 0;
@@ -3796,20 +3814,23 @@ function parseShortTermSnapshot(text: string): ShortTermSnapshot {
     task,
     goals: goals.slice(0, SHORT_TERM_MAX_GOALS),
     findings: trimShortTermFindings(findings),
+    planDraft: owner?.[3] === "draft",
+    headerCurrent: text.startsWith(SHORT_TERM_HEADER.trimEnd()),
   };
 }
 
 function renderShortTermSnapshot(snapshot: ShortTermSnapshot): string {
   const lines = [SHORT_TERM_HEADER.trimEnd(), ""];
   if (snapshot.sessionID && snapshot.task) {
-    lines.push(`<!-- cardinal-short-term: session=${snapshot.sessionID} task=${snapshot.task} -->`, "");
+    const plan = snapshot.planDraft ? " plan=draft" : "";
+    lines.push(`<!-- cardinal-short-term: session=${snapshot.sessionID} task=${snapshot.task}${plan} -->`, "");
   }
   lines.push("## Plan", "");
   for (const goal of snapshot.goals) {
     const note = goal.note ? ` (note: ${goal.note})` : "";
     lines.push(`- [${shortTermMarkerOfStatus(goal.status)}] ${goal.text}${note}`);
   }
-  if (snapshot.goals.length === 0) lines.push("<!-- No approved plan recorded yet. -->");
+  if (snapshot.goals.length === 0) lines.push("<!-- No plan recorded yet. -->");
   lines.push("", "## Findings", "");
   for (const finding of snapshot.findings) lines.push(`- ${finding}`);
   if (snapshot.findings.length === 0) lines.push("<!-- No findings recorded yet. -->");
@@ -3844,10 +3865,26 @@ async function ensureShortTermMemoryLocked(
 ): Promise<ShortTermSnapshot | undefined> {
   const existing = await readShortTermMemory(root);
   if (!existing) return undefined;
-  if (existing.exists && existing.sessionID === sessionID && existing.task === task) return existing;
-  if (existing.sessionID && (existing.sessionID !== sessionID || existing.task !== task)) {
-    // Another conversation or task kind owns the stale cache: drop its capture
-    // buffer together with the file so old reasoning cannot leak into this task.
+  if (existing.exists && existing.sessionID === sessionID) {
+    if (existing.task === task) {
+      if (existing.headerCurrent) return existing;
+      // Only the header and owner marker are refreshed; the plan and findings
+      // are the task's knowledge and must survive the migration.
+      const refreshed: ShortTermSnapshot = { ...existing, headerCurrent: true };
+      await writeShortTermSnapshot(root, refreshed);
+      return refreshed;
+    }
+    // The task kind can change during a job (a work task is upgraded to
+    // multi-step when the request turns out to span several steps). That is
+    // still the same task, so the plan and findings must survive the upgrade;
+    // replacing the whole file here was wiping the cache mid-job.
+    const upgraded: ShortTermSnapshot = { ...existing, task, headerCurrent: true };
+    await writeShortTermSnapshot(root, upgraded);
+    return upgraded;
+  }
+  if (existing.sessionID) {
+    // Another conversation owns the stale cache: drop its capture buffer and
+    // findings together so old reasoning cannot leak into this task.
     shortTermCaptureBySession.delete(existing.sessionID);
   }
   const fresh: ShortTermSnapshot = { exists: true, sessionID, task, goals: [], findings: [] };
@@ -3870,40 +3907,9 @@ export async function ensureShortTermMemory(
   }
 }
 
-// Drops the session's queued reasoning without letting the next model call
-// re-discover it. The keys move to `captured` because they belong to the task
-// that was just completed, and the current prompt is sealed: reasoning that the
-// agent produces while wrapping up cannot refill a cache that was just wiped.
-// A later user prompt opens capture again.
-function discardShortTermPending(sessionID: string | undefined): void {
-  if (!sessionID) return;
-  const state = shortTermCaptureBySession.get(sessionID);
-  if (!state) return;
-  for (const item of state.pending) state.captured.add(item.key);
-  state.pending = [];
-  state.pendingKeys.clear();
-  state.completedPromptKey = state.promptKey;
-}
-
-// Truncates the cache to its header. Keeping the file (rather than unlinking
-// it) preserves the repository's opt-in and avoids a missing-file warning; the
-// memory itself is gone, which is what "wiped" means here.
-export async function clearShortTermMemory(root: string | undefined, sessionID?: string): Promise<boolean> {
-  if (!root) return false;
-  try {
-    return await queueMemoryWrite(shortTermFileOf(root), async () => {
-      const existing = await readShortTermMemory(root);
-      if (!existing) return false;
-      if (sessionID && existing.sessionID && existing.sessionID !== sessionID) return false;
-      const { writeFile } = await import("node:fs/promises");
-      await writeFile(shortTermFileOf(root), SHORT_TERM_HEADER, "utf8");
-      discardShortTermPending(sessionID ?? existing.sessionID);
-      return true;
-    });
-  } catch {
-    return false;
-  }
-}
+// The cache now belongs to the task, not to the prompt: it is intentionally not
+// wiped on completion, so its knowledge survives every confidence check and
+// tool continuation until another session takes ownership of the file.
 
 export function normalizeShortTermGoals(input: unknown): string[] {
   const raw = Array.isArray(input)
@@ -3935,14 +3941,12 @@ export async function writeShortTermPlan(
   if (goals.length === 0) return undefined;
   try {
     return await queueMemoryWrite(shortTermFileOf(root), async () => {
-      // The completion wipe may have run after the tool checked the seal but
-      // before this queued write acquired the file. Re-check inside the queue.
-      if (shortTermMemorySealed(sessionID)) return undefined;
       const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
       if (!snapshot) return undefined;
       const next: ShortTermSnapshot = {
         ...snapshot,
         goals: goals.map((text) => ({ text, status: "pending" as const })),
+        planDraft: false,
       };
       await writeShortTermSnapshot(root, next);
       return next;
@@ -3950,6 +3954,81 @@ export async function writeShortTermPlan(
   } catch {
     return undefined;
   }
+}
+
+// The confidence tool's plan check is the moment the agent first commits to an
+// approach, and its `thought` is the only structured plan the plugin reliably
+// sees. Recording it here means the task memory works even when the model never
+// calls `cardinal_plan`; an explicit later call still replaces this draft with
+// the user-approved goals. Numbered or bulleted lines are split into goals;
+// otherwise sentences (or a single line) become the goals. An approved plan and
+// any recorded progress or notes are never overwritten by this capture.
+export async function captureShortTermPlanFromThought(
+  root: string | undefined,
+  sessionID: string,
+  task: WorkflowTaskType,
+  thought: unknown,
+): Promise<ShortTermSnapshot | undefined> {
+  if (!root) return undefined;
+  const goals = normalizeShortTermGoals(shortTermPlanGoals(String(thought ?? "")));
+  if (goals.length === 0) return undefined;
+  try {
+    return await queueMemoryWrite(shortTermFileOf(root), async () => {
+      const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
+      if (!snapshot) return undefined;
+      if (
+        snapshot.goals.length > 0 &&
+        (!snapshot.planDraft ||
+          snapshot.goals.some((goal) => goal.status !== "pending" || Boolean(goal.note)))
+      ) {
+        return snapshot;
+      }
+      const next: ShortTermSnapshot = {
+        ...snapshot,
+        goals: goals.map((text) => ({ text, status: "pending" as const })),
+        planDraft: true,
+      };
+      await writeShortTermSnapshot(root, next);
+      return next;
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function shortTermPlanGoals(text: string): string[] {
+  const source = text.replace(/\r\n/g, "\n").trim();
+  if (!source) return [];
+  const numbered = [...source.matchAll(/(?:^|[\s;:])(?:\((\d{1,2})\)|(\d{1,2})[.)])\s+/g)];
+  const pieces: string[] = [];
+  if (numbered.length > 0) {
+    numbered.forEach((match, index) => {
+      const start = (match.index ?? 0) + match[0].length;
+      const end = index + 1 < numbered.length ? (numbered[index + 1].index ?? source.length) : source.length;
+      pieces.push(source.slice(start, end));
+    });
+  } else {
+    const lines = source.split("\n").map((line) => line.trim()).filter(Boolean);
+    if (lines.length > 1) {
+      pieces.push(...lines);
+    } else if ((source.match(/;\s+/g)?.length ?? 0) > 0) {
+      pieces.push(...source.split(/;\s+/));
+    } else {
+      pieces.push(...source.split(/(?<=[.!?])\s+/));
+    }
+  }
+  return pieces
+    .map((piece) =>
+      piece
+        .replace(/^\s*(?:[-*\u2022]|\d{1,2}[.)])\s+/, "")
+        .replace(/^\s*(?:step\s+\d{1,2}\s*[:.)-]\s*)/i, "")
+        .replace(/^\s*(?:plan|approach|steps?)\s*[:\-]\s*/i, "")
+        .replace(/^\s*(?:first|then|next|finally|after that)\s*[,:]\s*/i, "")
+        .replace(/^\s*(?:i\s+(?:will|should|need to|am going to)|let me|we\s+(?:will|should|need to))\s+/i, "")
+        .replace(/[;:,]\s*$/, "")
+        .trim(),
+    )
+    .filter(Boolean);
 }
 
 function findShortTermGoal(goals: ShortTermGoal[], reference: string): number {
@@ -3979,12 +4058,11 @@ export async function updateShortTermProgress(
   if (!status) return undefined;
   try {
     return await queueMemoryWrite(shortTermFileOf(root), async () => {
-      if (shortTermMemorySealed(sessionID)) return undefined;
       const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
       if (!snapshot) return undefined;
       const index = findShortTermGoal(snapshot.goals, String(goalReference ?? "").trim());
       if (index < 0) {
-        return { snapshot, found: false, cleared: false };
+        return { snapshot, found: false };
       }
       const note = noteInput === undefined ? undefined : cleanShortTermLine(String(noteInput), SHORT_TERM_MAX_FINDING_CHARS);
       const goals = snapshot.goals.map((goal, goalIndex) =>
@@ -3992,15 +4070,9 @@ export async function updateShortTermProgress(
           ? { ...goal, status, note: note === undefined ? goal.note : note || undefined }
           : goal,
       );
-      const updated: ShortTermSnapshot = { ...snapshot, goals };
-      if (goals.every((goal) => goal.status === "done")) {
-        const { writeFile } = await import("node:fs/promises");
-        await writeFile(shortTermFileOf(root), SHORT_TERM_HEADER, "utf8");
-        discardShortTermPending(sessionID);
-        return { snapshot: updated, found: true, cleared: true };
-      }
+      const updated: ShortTermSnapshot = { ...snapshot, goals, planDraft: false };
       await writeShortTermSnapshot(root, updated);
-      return { snapshot: updated, found: true, cleared: false };
+      return { snapshot: updated, found: true };
     });
   } catch {
     return undefined;
@@ -4242,33 +4314,10 @@ export interface ShortTermCaptureState {
   root?: string;
   task?: WorkflowTaskType;
   lastAnswered?: boolean;
-  // Latest user prompt seen by the scheduler, and the prompt whose task was
-  // already completed. Capture stays sealed after a wipe until a new prompt.
-  promptKey?: string;
-  completedPromptKey?: string;
+  decisionPromise?: Promise<void> | null;
 }
 
 export const shortTermCaptureBySession = new Map<string, ShortTermCaptureState>();
-
-function shortTermCaptureSealed(state: ShortTermCaptureState | undefined): boolean {
-  return Boolean(state?.promptKey && state.completedPromptKey === state.promptKey);
-}
-
-// True when the cache for this session was completed during the current user
-// prompt. The context hook uses it to stop recreating and advertising a file
-// that the task just wiped, until a new prompt starts a new task.
-export function shortTermCaptureCompleted(sessionID: string, promptKey: string | undefined): boolean {
-  if (!sessionID || !promptKey) return false;
-  return shortTermCaptureBySession.get(sessionID)?.completedPromptKey === promptKey;
-}
-
-// True while the current prompt's task is completed and its cache is wiped.
-// The short-term tools consult it so a late reminder/plan/progress call cannot
-// recreate the file; the next prompt clears the seal in the scheduler.
-export function shortTermMemorySealed(sessionID: string): boolean {
-  if (!sessionID) return false;
-  return shortTermCaptureSealed(shortTermCaptureBySession.get(sessionID));
-}
 
 // Drains every queued batch, not just the one that was in flight when the
 // reminder asked. Reasoning that arrived during the first batch is summarized
@@ -4297,10 +4346,9 @@ async function runShortTermCapture(sessionID: string): Promise<void> {
       const batchKeys = new Set(batch.map((item) => item.key));
       const batchText = batch.map((item) => item.text).join("\n\n");
       const result = await captureShortTermFindings(client, root, sessionID, task, batchText, () => {
-        // A wipe or another session taking over the file removes or replaces
-        // this state; the batch belongs to the old task and must not write.
-        const current = shortTermCaptureBySession.get(sessionID);
-        return current === state && !shortTermCaptureSealed(current);
+        // Another session taking over the file removes this state; the batch
+        // belongs to the old task and must not write.
+        return shortTermCaptureBySession.get(sessionID) === state;
       });
       state.lastAnswered = result.answered;
       if (!result.answered) return;
@@ -4331,6 +4379,11 @@ export async function flushShortTermCapture(sessionID: string): Promise<void> {
   for (let round = 0; round < 3; round += 1) {
     let state = shortTermCaptureBySession.get(sessionID);
     if (!state) return;
+    if (state.decisionPromise) {
+      await state.decisionPromise.catch(() => undefined);
+      state = shortTermCaptureBySession.get(sessionID);
+      if (!state) return;
+    }
     if (state.inFlight) {
       await state.promise?.catch(() => undefined);
       continue;
@@ -4340,6 +4393,280 @@ export async function flushShortTermCapture(sessionID: string): Promise<void> {
     state = shortTermCaptureBySession.get(sessionID);
     if (!state || state.lastAnswered === false || state.pending.length === 0) return;
   }
+}
+
+// The platform's `question` tool is how the agent asks the user to choose
+// between approaches. Its answers are decisions, not generic chat history:
+// losing them forces the agent to ask again or guess. The tool call part keeps
+// the question input and, after the answer arrives, the chosen values in its
+// metadata. Both shapes are read, plus the rendered output as a fallback.
+interface ShortTermQuestionDecision {
+  label: string;
+  answer: string;
+}
+
+interface ShortTermQuestionCall {
+  questions: any[];
+  direct?: any;
+}
+
+function questionToolInput(part: any): any {
+  return part?.state?.input ?? part?.input ?? part?.args;
+}
+
+function questionAnswerText(value: any): string {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) {
+    return value.map(questionAnswerText).filter(Boolean).join("; ");
+  }
+  if (value && typeof value === "object") {
+    return questionAnswerText(value.answer ?? value.value ?? value.label ?? value.text ?? "");
+  }
+  return "";
+}
+
+function questionResultValue(part: any): any {
+  if (!part) return undefined;
+  return part?.state?.output ?? part?.output ?? part?.result?.value ?? part?.result;
+}
+
+function unwrapQuestionValue(value: any): any {
+  let current = value;
+  for (let depth = 0; depth < 4; depth++) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) break;
+    // The AI SDK shape wraps a tool's actual result in a ToolOutput object.
+    // The answers live in `structured` or in the rendered `content` parts.
+    if ("structured" in current && current.structured != null) {
+      current = current.structured;
+      continue;
+    }
+    if ("result" in current && current.result != null) {
+      current = current.result;
+      continue;
+    }
+    if ("type" in current && "value" in current) {
+      current = current.value;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
+function questionResultAnswers(part: any): any {
+  const value = unwrapQuestionValue(questionResultValue(part));
+  if (value && typeof value === "object" && !Array.isArray(value) && "answers" in value) return value.answers;
+  if (
+    Array.isArray(value) &&
+    value.every((item: any) => typeof item === "string" || Array.isArray(item))
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function questionResultText(part: any): string {
+  if (part?.state?.content !== undefined) return contentToText(part.state.content);
+  const raw = questionResultValue(part);
+
+  // ToolOutput keeps rendered text in `content` even when `structured` carries
+  // the answer map, so the rendered fallback is read before unwrapping.
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    if (raw.content !== undefined) {
+      const text = contentToText(raw.content);
+      if (text) return text;
+    }
+    if (raw.structured && typeof raw.structured === "object" && !Array.isArray(raw.structured)) {
+      const content = (raw.structured as any).content;
+      const text = contentToText(content);
+      if (text) return text;
+      try {
+        return JSON.stringify(raw.structured);
+      } catch {
+        return "";
+      }
+    }
+  }
+
+  const value = unwrapQuestionValue(raw);
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return contentToText(value);
+  if (value && typeof value === "object") {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return "";
+    }
+  }
+  return contentToText(value);
+}
+
+function questionAnswersFromOutput(text: string): Map<string, string> {
+  const answers = new Map<string, string>();
+  for (const match of text.matchAll(/"([^"]+)"\s*=\s*"([^"]*)"/g)) {
+    const label = normalizeMemoryLine(match[1] ?? "");
+    const answer = String(match[2] ?? "").trim();
+    if (label && answer) answers.set(label, answer);
+  }
+  return answers;
+}
+
+function partIdentifier(part: any): string | undefined {
+  const value = part?.toolCallId ?? part?.id ?? part?.callID ?? part?.tool_call_id;
+  return typeof value === "string" ? value : undefined;
+}
+
+function partToolName(part: any): string {
+  const value = part?.toolName ?? part?.name ?? part?.tool ?? "";
+  return typeof value === "string" ? value : "";
+}
+
+function isQuestionToolName(name: string): boolean {
+  const base = name.includes("__") ? name.slice(name.lastIndexOf("__") + 2) : name;
+  return (
+    base === "question" ||
+    base === "ask_question" ||
+    base === "ask_user_question" ||
+    base === "askuserquestion"
+  );
+}
+
+// The request transcript is a list of model messages: the question tool call
+// (type `tool-call`, name `question`) and its result (type `tool-result`) are
+// separate content parts joined by call id. The legacy session shape instead
+// keeps one `parts` entry with the answers in `state.metadata`. Both are read,
+// and the rendered output text is the last resort.
+function collectShortTermQuestionCalls(messages: any[]): ShortTermQuestionCall[] {
+  const results = new Map<string, any>();
+  const ordered: Array<{ id?: string; call?: ShortTermQuestionCall; result?: any }> = [];
+
+  const partsOf = (message: any): any[] => {
+    const parts: any[] = [];
+    if (Array.isArray(message?.content)) parts.push(...message.content);
+    if (Array.isArray(message?.parts)) parts.push(...message.parts);
+    return parts;
+  };
+
+  for (const message of messages) {
+    for (const part of partsOf(message)) {
+      const type = String(part?.type ?? "");
+      const name = partToolName(part);
+      const id = partIdentifier(part);
+      if (type === "tool-call" && isQuestionToolName(name)) {
+        const call: ShortTermQuestionCall = {
+          questions: Array.isArray(part?.input?.questions) ? part.input.questions : [],
+        };
+        ordered.push({ id, call });
+        continue;
+      }
+      if (type === "tool-result" && isQuestionToolName(name)) {
+        if (id) results.set(id, part);
+        ordered.push({ id, result: part });
+        continue;
+      }
+      // V1 session part: one entry carries the input and the answer metadata.
+      if (type === "tool" && isQuestionToolName(name)) {
+        const input = questionToolInput(part);
+        const call: ShortTermQuestionCall = {
+          questions: Array.isArray(input?.questions) ? input.questions : [],
+          direct: part,
+        };
+        ordered.push({ call });
+      }
+    }
+  }
+
+  const consumed = new Set<string>();
+  const resolved: ShortTermQuestionCall[] = [];
+  for (const entry of ordered) {
+    if (entry.call) {
+      if (entry.id && results.has(entry.id)) {
+        entry.call.direct = results.get(entry.id);
+        consumed.add(entry.id);
+      }
+      resolved.push(entry.call);
+      continue;
+    }
+    if (entry.result && entry.id && !consumed.has(entry.id)) {
+      resolved.push({ questions: [], direct: entry.result });
+      consumed.add(entry.id);
+    }
+  }
+  return resolved;
+}
+
+function shortTermQuestionDecisions(messages: any[]): string[] {
+  const decisions: ShortTermQuestionDecision[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, answer: string): void => {
+    const cleanLabel = cleanShortTermLine(label, 240);
+    const cleanAnswer = cleanShortTermLine(answer, 240);
+    const line = cleanShortTermLine(
+      `User decision - ${cleanLabel} Chosen: ${cleanAnswer}.`,
+      SHORT_TERM_MAX_FINDING_CHARS,
+    );
+    const key = normalizeMemoryLine(line);
+    if (!cleanLabel || !cleanAnswer || !key || seen.has(key)) return;
+    seen.add(key);
+    decisions.push({ label: cleanLabel, answer: cleanAnswer });
+  };
+
+  for (const call of collectShortTermQuestionCalls(messages)) {
+    const direct = call.direct;
+    const metadata = direct?.state?.metadata ?? direct?.metadata ?? {};
+    const rawAnswers =
+      metadata?.answers ??
+      direct?.state?.answers ??
+      direct?.answers ??
+      questionResultAnswers(direct);
+    const outputAnswers = questionAnswersFromOutput(questionResultText(direct));
+
+    if (call.questions.length > 0) {
+      call.questions.forEach((question: any, index: number) => {
+        const questionText = String(question?.question ?? question?.text ?? "").trim();
+        const header = String(question?.header ?? "").trim();
+        const label = header && questionText ? `${header}: ${questionText}` : header || questionText;
+        let answer = "";
+        if (Array.isArray(rawAnswers)) {
+          answer = questionAnswerText(rawAnswers[index]);
+        } else if (rawAnswers && typeof rawAnswers === "object") {
+          answer = questionAnswerText(rawAnswers[questionText] ?? rawAnswers[label]);
+        }
+        if (!answer) answer = outputAnswers.get(normalizeMemoryLine(questionText)) ?? "";
+        if (!answer) answer = outputAnswers.get(normalizeMemoryLine(label)) ?? "";
+        if (!answer && header) {
+          const wanted = normalizeMemoryLine(header);
+          for (const [key, value] of outputAnswers) {
+            if (wanted && key.includes(wanted)) {
+              answer = value;
+              break;
+            }
+          }
+        }
+        if (answer) add(label, answer);
+      });
+      continue;
+    }
+
+    // Older or normalized records may keep only the answer map, without the
+    // original question array. Preserve those pairs too.
+    if (Array.isArray(rawAnswers)) {
+      rawAnswers.forEach((value: any, index: number) => {
+        const answer = questionAnswerText(value);
+        if (answer) add(`Question ${index + 1}`, answer);
+      });
+    } else if (rawAnswers && typeof rawAnswers === "object") {
+      for (const [question, value] of Object.entries(rawAnswers)) {
+        const answer = questionAnswerText(value);
+        if (answer) add(question, answer);
+      }
+    }
+    for (const [question, answer] of outputAnswers) add(question, answer);
+  }
+
+  return decisions.map(
+    (decision) => `User decision - ${decision.label} Chosen: ${decision.answer}.`,
+  );
 }
 
 export function scheduleShortTermCapture(
@@ -4358,15 +4685,45 @@ export function scheduleShortTermCapture(
   state.client = client;
   state.root = root;
   state.task = task;
-  const promptKey = latestUserPromptKey(messages);
-  if (state.completedPromptKey && promptKey && state.completedPromptKey !== promptKey) {
-    state.completedPromptKey = undefined;
+
+  // User answers are not reasoning: they are stable facts for the task and are
+  // appended directly, without the classifier and without waiting for the next
+  // reasoning batch. They are recorded as soon as the answered question appears.
+  const decisionLines = shortTermQuestionDecisions(messages);
+  const freshDecisions = decisionLines.filter(
+    (line) => !state!.captured.has(`decision:${normalizeMemoryLine(line)}`),
+  );
+  if (freshDecisions.length > 0) {
+    const decisionKeys = freshDecisions.map((line) => `decision:${normalizeMemoryLine(line)}`);
+    for (const key of decisionKeys) state.captured.add(key);
+    // Chain onto any earlier append so the file is written in order, and keep
+    // the promise on the state so cardinal_reminder can wait for it before
+    // reading. Without that wait a decision answered moments ago could be
+    // missing from the reminder that is supposed to recall it.
+    const previous = state.decisionPromise ?? Promise.resolve();
+    state.decisionPromise = previous
+      .catch(() => undefined)
+      .then(async () => {
+        const result = await appendShortTermFindings(
+          client,
+          root,
+          sessionID,
+          task,
+          freshDecisions,
+          () => shortTermCaptureBySession.get(sessionID) === state,
+        );
+        if (result.answered) return;
+        const current = shortTermCaptureBySession.get(sessionID);
+        if (!current) return;
+        for (const key of decisionKeys) current.captured.delete(key);
+      })
+      .catch(() => {
+        const current = shortTermCaptureBySession.get(sessionID);
+        if (!current) return;
+        for (const key of decisionKeys) current.captured.delete(key);
+      });
   }
-  state.promptKey = promptKey;
-  // The task was wiped during this prompt. The remaining responses and tool
-  // continuations must not recreate findings from scratch; a new user prompt
-  // clears the seal above.
-  if (promptKey && state.completedPromptKey === promptKey) return;
+
   for (const message of messages) {
     const text = reasoningOfMessage(message).trim();
     if (!text) continue;
@@ -4393,7 +4750,9 @@ export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
     status === "in-progress" ? "in progress" : status;
   const lines = ["[Short-term task memory] File: .ai/SHORTTERM.md"];
   if (snapshot.goals.length === 0) {
-    lines.push("Plan: no approved plan recorded yet. After the user approves a plan, record its goals with cardinal_plan.");
+    lines.push(
+      "Plan: no plan recorded yet. The plan you submit to the confidence check is captured automatically; after the user approves or changes it, call cardinal_plan with the final goals.",
+    );
   } else {
     lines.push("Plan and progress:");
     snapshot.goals.forEach((goal, index) => {
@@ -4401,7 +4760,7 @@ export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
       lines.push(`${index + 1}. [${statusLabel(goal.status)}] ${goal.text}${note}`);
     });
     lines.push(
-      "Update a goal with cardinal_progress as soon as its status changes; when every goal is done the memory is cleared automatically.",
+      "Update a goal with cardinal_progress as soon as its status changes; the plan and findings persist for the whole task.",
     );
   }
   if (snapshot.findings.length === 0) {
@@ -4410,7 +4769,7 @@ export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
     lines.push("Findings:");
     for (const finding of snapshot.findings) lines.push(`- ${finding}`);
   }
-  lines.push("Durable project-wide knowledge belongs in .ai/LONGTERM.md, not in this temporary cache.");
+  lines.push("Durable project-wide knowledge belongs in .ai/LONGTERM.md, not in this task cache.");
   return lines.join("\n");
 }
 

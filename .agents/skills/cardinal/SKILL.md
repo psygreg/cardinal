@@ -216,16 +216,18 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   compared with each skill description and the closest matches are suggested.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
-  Work or Multi-step-job conversation keeps a temporary `.ai/SHORTTERM.md`
-  thought cache for the current task. Findings are extracted from the agent's
-  reasoning blocks and accumulate for the whole task up to a 12,000-character
-  budget (oldest dropped first), with restatements filtered lexically and by
-  embedding similarity so distinct findings survive. A reminder note
-  rides every model call of an eligible task, so the agent revisits the cache
-  through `cardinal_reminder`, records the approved plan with `cardinal_plan`,
-  and tracks goal status with `cardinal_progress`. Completing every goal, or a
-  `final` confidence check returning `COMPLETE`, wipes the file. Durable
-  project knowledge belongs in `.ai/LONGTERM.md` instead.
+  Work or Multi-step-job conversation keeps a `.ai/SHORTTERM.md` thought cache
+  for the current task. Findings are extracted from the agent's reasoning
+  blocks and accumulate for the whole task up to a 64,000-character budget
+  (oldest dropped first only when exceeded), with restatements filtered
+  lexically and by embedding similarity so distinct findings survive. Answers
+  to the agent's `question` tool are stored as user decisions, and the plan
+  submitted to the confidence check is captured automatically; the agent
+  revisits the cache through `cardinal_reminder`, replaces the captured plan
+  with `cardinal_plan` after approval, and tracks goal status with
+  `cardinal_progress`. The cache persists for the whole session instead of
+  being wiped on completion. Durable project knowledge belongs in
+  `.ai/LONGTERM.md` instead.
 - **Long-term project memory** (with embeddings): in a repository with a
   `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable
   facts are stored there as embedded Markdown chunks. A background pass extracts
