@@ -21,11 +21,13 @@
 - **Classifier context-window safety**: every System One request (state plus questions) is fitted to the decision model's context window. The window is read from `decision.contextWindow` when set, otherwise discovered once from `<baseURL>/models` on local/LAN endpoints, with a conservative fallback. Decision models generate no completion text, so only a small protocol margin is reserved and the state gets all the room the questions do not need; sets are split by the 4-question cap and by serialized request size, and an oversized state or question is truncated instead of overflowing the model
 
 ### Requirements
-Most capabilities need an OpenAI-compatible text embeddings endpoint (`POST <embeddings.baseURL>/embeddings`, `{ model, input }`): llama.cpp, Ollama, LM Studio and OpenCode Go all serve that shape. The embeddings model drives tool retrieval, history compaction, skill suggestions, long-term memory, short-term task memory, semantic search and loop detection.
+Most capabilities need an OpenAI-compatible text embeddings endpoint (`POST <embeddings.baseURL>/embeddings`, `{ model, input }`): llama.cpp, Ollama, LM Studio, OpenCode Go and OpenRouter all serve that shape. The embeddings model drives tool retrieval, history compaction, skill suggestions, long-term memory, short-term task memory, semantic search and loop detection.
 
-The System One decision model at `<baseURL>/systemone` is still required, but it is only asked narrow questions: the shell guardrail, the staged confidence tool, and one workflow classification per conversation. The guardrail first runs a local command analyzer: provably safe development traffic never reaches the model, a command with a concrete dangerous shape is confirmed by the `noul` block question plus the typed `choice` risk question, and an unknown command is escalated only when it carries a concrete structural risk marker (credential/device paths, uploads, privilege, system control, deletion, history rewrites). Read-only traversal and searches are allowed outside the workspace unless they name credentials or devices, and words inside search patterns or ordinary arguments are never treated as risk markers. The confidence check grounds typed coverage and quality questions in the user's current request, falling back to one legacy circularity question only when the backend cannot answer typed `choice`, and the report separates completion from quality so a long but weak result cannot look ready. The workflow check asks one `choice` question over a one-sentence summary of the opening request and returns the Information, Work or Multi-step job instruction set for the rest of the conversation. The summary must keep every distinct requirement, and a Work verdict within 0.15 of Multi-step job is promoted to Multi-step job so a large request cannot be stranded without a plan. Every classifier request is fitted to the model's context window before it is sent (see `decision.contextWindow` below), so a small local model is never sent a prompt larger than it can hold.
+The System One decision model at `<baseURL>/systemone` (OpenRouter serves the same typed questions at its `/api/alpha/decisions` route) is still required, but it is only asked narrow questions: the shell guardrail, the staged confidence tool, and one workflow classification per conversation. The guardrail first runs a local command analyzer: provably safe development traffic never reaches the model, a command with a concrete dangerous shape is confirmed by the `noul` block question plus the typed `choice` risk question, and an unknown command is escalated only when it carries a concrete structural risk marker (credential/device paths, uploads, privilege, system control, deletion, history rewrites). Read-only traversal and searches are allowed outside the workspace unless they name credentials or devices, and words inside search patterns or ordinary arguments are never treated as risk markers. The confidence check grounds typed coverage and quality questions in the user's current request, falling back to one legacy circularity question only when the backend cannot answer typed `choice`, and the report separates completion from quality so a long but weak result cannot look ready. The workflow check asks one `choice` question over a one-sentence summary of the opening request and returns the Information, Work or Multi-step job instruction set for the rest of the conversation. The summary must keep every distinct requirement, and a Work verdict within 0.15 of Multi-step job is promoted to Multi-step job so a large request cannot be stranded without a plan. Every classifier request is fitted to the model's context window before it is sent (see `decision.contextWindow` below), so a small local model is never sent a prompt larger than it can hold.
 
 OpenCode Go is opt-in for both models. Select `decision.provider: "opencode-go"` for the decision model and/or `embeddings.provider: "opencode-go"` for embeddings. Leave the model unset (or use `"auto"` / `"cheapest"`) and the plugin reads the live Go catalog and picks the cheapest advertised model of that kind; an explicit model ID always wins. Current Go IDs include `jev-1.14`, `gemini-decision-1` and `gpt-6-luna-decision` for decisions, and `qwen3-embedding-8b`, `text-embedding-3-small` and `gemini-embedding-2` for embeddings. Go needs no separate API key — the plugin reads the credential of the account signed in through the OpenCode integration, and usage is billed to that account's Go subscription. A configured `apiKey` still takes precedence. The preset is never selected automatically, so existing configurations are unaffected.
+
+OpenRouter works the same way and is also opt-in. Select `decision.provider: "openrouter"` and/or `embeddings.provider: "openrouter"`, leave `model` unset (or use `"auto"` / `"cheapest"`), and the plugin queries OpenRouter's live decisions catalog (`GET /api/v1/models?output_modalities=decisions`) and embeddings catalog (`GET /api/v1/embeddings/models`) for the cheapest advertised model of that kind. Prices are normalized to USD per million input tokens. When several models tie at the lowest price, the plugin prefers a canonical ID over a `~latest` alias, then the better decision benchmark, then the larger context window. Free `:free` variants are skipped for automatic selection because OpenRouter limits them to 50–1000 requests per day, which cannot sustain an embedding-heavy plugin or a safety classifier; pin a free model explicitly in `model` to use it. The decision calls go to OpenRouter's Decisions API (`POST https://openrouter.ai/api/alpha/decisions`), which takes the same `{ model, state, questions }` envelope and returns the same typed `answers` map as OpenCode Go, and the embeddings calls go to its OpenAI-compatible `/api/v1/embeddings` endpoint. Authentication uses `decision.apiKey` / `embeddings.apiKey` when set, otherwise `OPENROUTER_API_KEY` from the environment, otherwise the OpenRouter credential already stored by OpenCode. The preset is never selected automatically.
 
 To run decision and embeddings models locally, the plugin was tuned for [nomic-embed-text-v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) for embeddings and [Julia-1](https://huggingface.co/ggml-org/Julia-1-GGUF) for decisions, so it's easily viable on modest hardware. We recommend you use these models, or similar ones.
 
@@ -77,11 +79,13 @@ The safety-critical decision model is configured in the `decision` block:
 - `provider` selects the default endpoint (`llamacpp`, `ollama`, `lmstudio`,
   `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`, or `custom`).
   `custom` requires `baseURL`.
-- `model` is the decision-model ID. On OpenCode Go it may be omitted (or set to
-  `"auto"` / `"cheapest"`) to use the cheapest advertised decision model.
+- `model` is the decision-model ID. On OpenCode Go or OpenRouter it may be
+  omitted (or set to `"auto"` / `"cheapest"`) to use the cheapest advertised
+  decision model from that provider's live catalog.
 - `baseURL`, `fallbackModel`, `apiKey` and `contextWindow` live in the same
   block. `apiKey` supports `{env:NAME}`; OpenCode Go can omit it to use the
-  signed-in account.
+  signed-in account, and OpenRouter can omit it to use `OPENROUTER_API_KEY` or
+  the OpenRouter credential stored by OpenCode.
 - `contextWindow` is fitted before every request. When omitted, a local/LAN
   endpoint is probed once at `<baseURL>/models` and capped at 2,048 tokens; a
   remote endpoint defaults to 8,192.
@@ -140,14 +144,20 @@ choose the cheapest advertised models from the live catalog:
 }
 ```
 
+The same configuration with `"provider": "openrouter"` uses OpenRouter's
+decisions and embeddings catalogs. Add `"model"` inside either block to pin a
+specific model; otherwise the cheapest one is selected (decision models at
+startup, embeddings on first use).
+
 `embeddings.baseURL` defaults to `http://127.0.0.1:1118/v1`. With
 `embeddings.provider: "opencode-go"` it defaults to
-`https://opencode.ai/inference/go/openai/v1` and falls back to the signed-in
-OpenCode account when `embeddings.apiKey` is absent. For any other endpoint,
-`model` may be omitted to auto-discover the first model served at
+`https://opencode.ai/inference/go/openai/v1`, and with
+`embeddings.provider: "openrouter"` to `https://openrouter.ai/api/v1`; both fall
+back to their own credential when `embeddings.apiKey` is absent. For any other
+endpoint, `model` may be omitted to auto-discover the first model served at
 `<baseURL>/models` (llama.cpp reports the loaded GGUF path there); on OpenCode
-Go, omitting `model` (or using `"auto"` / `"cheapest"`) picks the cheapest
-advertised embeddings model instead. An explicit model ID always wins.
+Go or OpenRouter, omitting `model` (or using `"auto"` / `"cheapest"`) picks the
+cheapest advertised embeddings model instead. An explicit model ID always wins.
 `apiKey` is optional and supports `{env:NAME}`. The endpoint sees every text it
 is asked to embed — prompts, tool descriptions, memory chunks and code chunks —
 so keep it on the local machine when the source must not leave it.
@@ -163,8 +173,8 @@ Feature switches and tuning (defaults in parentheses):
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `provider` | none (generic endpoint) | Set to `opencode-go` to use Go's embeddings surface, the signed-in OpenCode account, and automatic cheapest-model selection. Any other endpoint keeps `baseURL` / `apiKey` as written |
-| `model` | auto | Explicit embeddings model ID. When omitted (or `"auto"` / `"cheapest"`), OpenCode Go resolves the cheapest advertised embeddings model from the live catalog; other endpoints use the first model from `<baseURL>/models` |
+| `provider` | none (generic endpoint) | Set to `opencode-go` or `openrouter` to use that provider's embeddings surface, credential and automatic cheapest-model selection. Any other endpoint keeps `baseURL` / `apiKey` as written |
+| `model` | auto | Explicit embeddings model ID. When omitted (or `"auto"` / `"cheapest"`), OpenCode Go and OpenRouter resolve the cheapest advertised embeddings model from their live catalog; other endpoints use the first model from `<baseURL>/models` |
 | `tools` / `toolExposure` | `auto` when tool retrieval is on, otherwise `all` | `auto` narrows the exposed tool set with embeddings; `all` keeps every schema. Lives in the embeddings block because automatic exposure depends on the embeddings endpoint |
 | `toolRetrieval` | `true` | Semantic top-k tool exposure. When `tools` is unset, configuring embeddings also opts into automatic tool exposure; an explicit `"tools": "all"` still wins |
 | `toolTopK` / `toolMinScore` | `8` / `0.18` | Long-tail tools kept per request, and the cosine floor for a match |

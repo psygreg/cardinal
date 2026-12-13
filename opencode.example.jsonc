@@ -56,8 +56,12 @@
     //                               decision model from the catalog)
     //                    typesafe   https://api.typesafe.ai/v1 (Jev, model like
     //                               "jev-latest")
-    //                    openrouter https://openrouter.ai/api/v1 (model like
-    //                               "typesafe/jev-1.14" or "~typesafe/jev-latest")
+    //                    openrouter https://openrouter.ai/api/v1 (Decisions
+    //                               API at /api/alpha/decisions; model like
+    //                               "typesafe/jev-1.14" or
+    //                               "~typesafe/jev-latest", or omit the model
+    //                               to pick the cheapest advertised decision
+    //                               model)
     //                    vercel    https://ai-gateway.vercel.sh/typesafe/v1
     //                               (model like "typesafe-ai/jev")
     //                    opencode  https://opencode.ai/zen/v1 (OpenCode Zen,
@@ -67,13 +71,16 @@
     //                               OpenCode account, no separate API key,
     //                               billed to the Go subscription)
     //   baseURL        Overrides the preset endpoint.
-    //   model          Decision model ID. Required except on OpenCode Go, where
-    //                  omitting it (or "auto" / "cheapest") selects the cheapest
-    //                  decision model advertised by the live Go catalog.
+    //   model          Decision model ID. Required except on OpenRouter and
+    //                  OpenCode Go, where omitting it (or "auto" / "cheapest")
+    //                  selects the cheapest decision model advertised by the
+    //                  live provider catalog.
     //   fallbackModel  Optional second decision model on the same endpoint/key,
     //                  retried once when the primary rejects requests.
     //   apiKey         Optional Bearer token. Use "{env:NAME}" instead of a
-    //                  literal key. Not required for opencode-go.
+    //                  literal key. Not required for opencode-go, and optional
+    //                  for openrouter when OpenCode already holds its
+    //                  credential or OPENROUTER_API_KEY is exported.
     //   contextWindow  Optional decision context window in tokens. When omitted,
     //                  a local/LAN endpoint is probed once at <baseURL>/models
     //                  and capped at 2048; a remote endpoint defaults to 8192.
@@ -85,14 +92,15 @@
     //                  call or follow-up prompt; false disables the feature.
     //
     // embeddings block:
-    //   provider       set to "opencode-go" for Go's embeddings endpoint
-    //                  (default baseURL
-    //                  https://opencode.ai/inference/go/openai/v1) and the
-    //                  signed-in OpenCode account credential
+    //   provider       set to "opencode-go" or "openrouter" for a hosted
+    //                  embeddings endpoint (default baseURLs
+    //                  https://opencode.ai/inference/go/openai/v1 and
+    //                  https://openrouter.ai/api/v1) and its OpenCode-stored
+    //                  or signed-in credential
     //   baseURL        default http://127.0.0.1:1118/v1
     //   model          embeddings model id; omitted (or "auto" / "cheapest")
-    //                  selects the cheapest Go model on OpenCode Go, and the
-    //                  first model from <baseURL>/models on other endpoints
+    //                  selects the cheapest model on OpenCode Go or OpenRouter,
+    //                  and the first model from <baseURL>/models elsewhere
     //   apiKey         optional, {env:NAME} supported
     //   timeoutMs      per-request timeout (20000)
     //   batchSize      texts per request (4 local, 16 remote)
@@ -249,9 +257,9 @@
     //   }
     // },
 
-    // Decision model through OpenRouter (same OpenRouter API key as the
-    // Decisions API). Model IDs like "typesafe/jev-1.14" or
-    // "~typesafe/jev-latest".
+    // Decision model through OpenRouter's Decisions API. Model IDs like
+    // "typesafe/jev-1.14" or "~typesafe/jev-latest"; omit "model" to use the
+    // cheapest advertised decision model.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {

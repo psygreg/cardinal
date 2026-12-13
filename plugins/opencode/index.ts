@@ -2,11 +2,14 @@ import { Plugin } from "@opencode/plugin";
 
 import {
   createOpenCodeGoTokenProvider,
+  createOpenRouterTokenProvider,
   isAutoModelSelection,
   isLocalHost,
   OPENCODE_GO_DEFAULT_DECISION_MODEL,
+  OPENROUTER_DEFAULT_DECISION_MODEL,
   resolveConfig,
   resolveOpenCodeGoModel,
+  resolveOpenRouterModel,
   SKILL_SUGGEST_MIN_SCORE,
 } from "./provider";
 import type { EmbeddingsConfig } from "./provider";
@@ -314,29 +317,44 @@ export default Plugin.define({
     // The local shell analysis resolves project-relative paths against the
     // workspace the plugin was loaded for.
     config.shellCwd = ctx.location?.directory;
-    // OpenCode Go's decision and embedding models are sold through the OpenCode
-    // account, not a separate API key. Resolve its bearer token from the
-    // signed-in integration only when that provider was explicitly selected;
-    // every other preset is untouched.
-    if (config.provider === "opencode-go") {
-      if (!config.apiKey) {
-        config.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
-      }
+    // OpenCode Go and OpenRouter can both bill through a credential stored by
+    // OpenCode instead of a plugin apiKey. Resolve the bearer token from the
+    // explicitly selected provider only; every other preset is untouched.
+    const decisionProvider =
+      config.provider === "opencode-go"
+        ? {
+            label: "OpenCode Go",
+            resolve: resolveOpenCodeGoModel,
+            fallback: OPENCODE_GO_DEFAULT_DECISION_MODEL,
+            token: () => createOpenCodeGoTokenProvider(ctx),
+          }
+        : config.provider === "openrouter"
+          ? {
+              label: "OpenRouter",
+              resolve: resolveOpenRouterModel,
+              fallback: OPENROUTER_DEFAULT_DECISION_MODEL,
+              token: () => createOpenRouterTokenProvider(ctx),
+            }
+          : undefined;
+    if (decisionProvider) {
+      if (!config.apiKey) config.resolveApiKey = decisionProvider.token();
       if (isAutoModelSelection(config.model)) {
-        const selected = await resolveOpenCodeGoModel("decision", {
+        const selected = await decisionProvider.resolve("decision", {
           apiKey: config.apiKey,
           resolveApiKey: config.resolveApiKey,
           baseURL: config.baseURL,
         });
-        config.model = selected ?? OPENCODE_GO_DEFAULT_DECISION_MODEL;
+        config.model = selected ?? decisionProvider.fallback;
         console.log(
-          `[System One]: OpenCode Go decision model: ${config.model}` +
+          `[System One]: ${decisionProvider.label} decision model: ${config.model}` +
             `${selected ? " (cheapest advertised)" : " (catalog unavailable; default)"}.`,
         );
       }
     }
     if (config.embeddings?.provider === "opencode-go" && !config.embeddings.apiKey) {
       config.embeddings.resolveApiKey = createOpenCodeGoTokenProvider(ctx);
+    } else if (config.embeddings?.provider === "openrouter" && !config.embeddings.apiKey) {
+      config.embeddings.resolveApiKey = createOpenRouterTokenProvider(ctx);
     }
 
     // One concurrency budget for both models. On a laptop both endpoints are

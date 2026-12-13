@@ -12,11 +12,13 @@ import {
   EMBEDDINGS_MAX_INPUT_CHARS,
   EMBEDDINGS_TIMEOUT_MS,
   OPENCODE_GO_DEFAULT_EMBEDDING_MODEL,
+  OPENROUTER_DEFAULT_EMBEDDING_MODEL,
   SEMANTIC_CACHE_TTL_MS,
   isAutoModelSelection,
   isLfm25EmbeddingModel,
   isLocalHost,
   resolveOpenCodeGoModel,
+  resolveOpenRouterModel,
 } from "./provider";
 import type { EmbeddingsConfig, SystemOneConfig } from "./provider";
 import { sharedInferenceGate } from "./runtime";
@@ -1153,17 +1155,28 @@ export function createEmbeddingClient(
     if (Date.now() < discoveryFailedUntil) return undefined;
     if (!modelDiscovery) {
       modelDiscovery = (async () => {
-        if (config.provider === "opencode-go") {
-          const cheapest = await resolveOpenCodeGoModel("embedding", {
-            apiKey: config.apiKey,
-            resolveApiKey: config.resolveApiKey,
-            baseURL: config.baseURL,
-            timeoutMs: config.timeoutMs,
-          });
-          // A catalog outage must not disable embeddings. The known-cheapest Go
-          // model keeps the feature working and is replaced on the next probe
-          // once the catalog answers again.
-          return cheapest ?? OPENCODE_GO_DEFAULT_EMBEDDING_MODEL;
+        if (config.provider === "opencode-go" || config.provider === "openrouter") {
+          const openRouter = config.provider === "openrouter";
+          const cheapest = openRouter
+            ? await resolveOpenRouterModel("embedding", {
+                apiKey: config.apiKey,
+                resolveApiKey: config.resolveApiKey,
+                baseURL: config.baseURL,
+                timeoutMs: config.timeoutMs,
+              })
+            : await resolveOpenCodeGoModel("embedding", {
+                apiKey: config.apiKey,
+                resolveApiKey: config.resolveApiKey,
+                baseURL: config.baseURL,
+                timeoutMs: config.timeoutMs,
+              });
+          // A catalog outage must not disable embeddings. The known-cheapest
+          // model for that provider keeps the feature working; it is pinned for
+          // the process so every cached vector comes from one model.
+          return (
+            cheapest ??
+            (openRouter ? OPENROUTER_DEFAULT_EMBEDDING_MODEL : OPENCODE_GO_DEFAULT_EMBEDDING_MODEL)
+          );
         }
         try {
           const response = await fetch(`${config.baseURL}/models`, {

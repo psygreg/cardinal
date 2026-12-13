@@ -4,7 +4,7 @@
 // budgeting, transcript utilities, compaction mechanics, tool-exposure planning,
 // loop fingerprints and edit-check parsers.
 
-import { isLocalHost, systemOneHeaders } from "./provider";
+import { isLocalHost, systemOneEndpoint, systemOneHeaders } from "./provider";
 import type { SystemOneConfig } from "./provider";
 import { sharedInferenceGate } from "./runtime";
 
@@ -574,9 +574,11 @@ export function currentUserPromptIndex(messages: any[], promptKey = ""): number 
 }
 
 // Asks a yes/no question to a System One endpoint (the local runtimes' System One
-// API, the TypeSafe API, OpenRouter, the Vercel AI Gateway, OpenCode Zen or
-// OpenCode Go — all serve the same shape at <baseURL>/systemone) and returns
-// P(YES) in [0, 1].
+// API, the TypeSafe API, OpenRouter's Decisions API, the Vercel AI Gateway,
+// OpenCode Zen or OpenCode Go). Every provider takes the same { model, state,
+// questions } envelope and returns the same typed `answers` map; only the path
+// differs, so `systemOneEndpoint` resolves it per provider. Returns P(YES) in
+// [0, 1].
 // Returns null when the model gives no usable number. System One models return
 // typed decisions, never text, so every classifier request uses this shape.
 // When the primary model rejects the request (e.g. a limited-time free model
@@ -725,7 +727,7 @@ async function askSystemOneQuestionsBatch(
   const ask = async (model: string): Promise<Record<string, SystemOneAnswer> | null> => {
     const headers = await systemOneHeaders(config);
     const response = await sharedInferenceGate.run("decision", () =>
-      fetch(`${config.baseURL}/systemone`, {
+      fetch(systemOneEndpoint(config), {
         method: "POST",
         headers,
         body: JSON.stringify({ model, state, questions }),

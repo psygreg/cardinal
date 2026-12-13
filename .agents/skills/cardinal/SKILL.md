@@ -1,6 +1,6 @@
 ---
 name: cardinal
-description: Brief on the Cardinal plugin's capabilities and the options that configure its decision and embeddings models (OpenCode Go included)
+description: Brief on the Cardinal plugin's capabilities and the options that configure its decision and embeddings models (OpenCode Go and OpenRouter included)
 ---
 
 # Cardinal plugin
@@ -65,8 +65,9 @@ should use the blocks.
 
 Ask the user before changing their config, preserve unrelated entries and
 comments, and never put a literal secret in this file. Use an `{env:NAME}`
-reference instead, or leave `opencode-go` on the account credential described
-below. Never request, repeat or store a credential in the conversation.
+reference instead, or leave `opencode-go` / `openrouter` on the account
+credential described below. Never request, repeat or store a credential in the
+conversation.
 
 ### Decision model (System One)
 
@@ -74,12 +75,15 @@ below. Never request, repeat or store a credential in the conversation.
   `openrouter`, `vercel`, `opencode`, `opencode-go`, or `custom`. It selects the
   default endpoint; `custom` requires `decision.baseURL`.
 - `decision.model`: the decision model ID. Required for every provider except
-  OpenCode Go.
-- On `decision.provider: "opencode-go"`, omit `decision.model` (or use `"auto"` /
-  `"cheapest"`) to let the plugin query the Go catalog and use the cheapest
-  advertised decision model. An explicit model ID always wins.
+  OpenCode Go and OpenRouter.
+- On `decision.provider: "opencode-go"` or `"openrouter"`, omit `decision.model`
+  (or use `"auto"` / `"cheapest"`) to let the plugin query that provider's
+  catalog and use the cheapest advertised decision model. An explicit model ID
+  always wins.
 - `decision.baseURL`: overrides the preset. OpenCode Go's default is
-  `https://opencode.ai/inference/go/systemone/v1`.
+  `https://opencode.ai/inference/go/systemone/v1`; OpenRouter's is
+  `https://openrouter.ai/api/v1`, and its typed questions go to
+  `https://openrouter.ai/api/alpha/decisions`.
 - `decision.fallbackModel`, `decision.contextWindow`, and `decision.apiKey` are
   optional and live in the same block.
 - `decision.workflowTask` (default `true`) classifies the conversation's
@@ -89,6 +93,11 @@ below. Never request, repeat or store a credential in the conversation.
 - OpenCode Go uses the account signed in through the OpenCode integration; no
   separate key is needed. An explicit `decision.apiKey` (prefer `{env:NAME}`)
   still wins.
+- OpenRouter accepts `decision.apiKey`, then `OPENROUTER_API_KEY` from the
+  environment, then the OpenRouter credential already stored by OpenCode.
+  Omitting `model` selects the cheapest advertised paid decision model from its
+  live catalog; pin a `:free` model explicitly if you want one, but its daily
+  cap also applies.
 
 At the time of writing, OpenCode Go advertises these decision models (input
 price per 1M tokens): `jev-1.14` ($0.042, normally the cheapest),
@@ -97,13 +106,14 @@ availability can change; the automatic selection reads the live catalog.
 
 ### Embeddings model
 
-- `embeddings.provider`: set to `"opencode-go"` to use Go's OpenAI-compatible
-  embeddings endpoint. It defaults to
-  `https://opencode.ai/inference/go/openai/v1` and uses the signed-in OpenCode
-  account when `embeddings.apiKey` is absent.
-- `embeddings.model`: omit it (or use `"auto"` / `"cheapest"`) to query the Go
-  catalog and use the cheapest advertised embeddings model. An explicit model
-  ID always wins.
+- `embeddings.provider`: set to `"opencode-go"` or `"openrouter"` to use that
+  provider's OpenAI-compatible embeddings endpoint. They default to
+  `https://opencode.ai/inference/go/openai/v1` and
+  `https://openrouter.ai/api/v1`, and use their own stored credential when
+  `embeddings.apiKey` is absent.
+- `embeddings.model`: omit it (or use `"auto"` / `"cheapest"`) to query that
+  provider's catalog and use the cheapest advertised embeddings model. An
+  explicit model ID always wins.
 - For any other OpenAI-compatible endpoint, omit `embeddings.provider` and set
   `embeddings.baseURL` (default `http://127.0.0.1:1118/v1`) and optionally
   `embeddings.model` / `embeddings.apiKey`.
@@ -282,7 +292,9 @@ remove schemas from the request.
 
 Never request, repeat or store a credential in the conversation. For OpenCode
 Go, leave the key unset so the plugin uses the account signed in through the
-OpenCode integration. For every other provider, tell the user to put
-`{env:NAME}` in `apiKey` and export `NAME` in the environment that starts
-OpenCode; if they prefer not to share the secret with the agent, let them edit
-the config themselves.
+OpenCode integration. For OpenRouter, either export `OPENROUTER_API_KEY` or set
+`{env:NAME}` inside its `apiKey` (an explicit key wins over the stored
+connection). For every other provider, tell the user to put `{env:NAME}` in
+`apiKey` and export `NAME` in the environment that starts OpenCode; if they
+prefer not to share the secret with the agent, let them edit the config
+themselves.

@@ -14,16 +14,19 @@ export type ProviderPreset =
   | "custom";
 
 // Default base URLs per provider preset. Every preset below serves the same
-// System One request shape (model, state, questions) at <baseURL>/systemone:
-// the local runtimes' System One APIs (llama.cpp's, Ollama's and LM Studio's
-// /v1/systemone endpoints — Ollama 0.35 and LM Studio 0.4.26 onwards), the
-// TypeSafe API (Jev), OpenRouter's System One surface, the Vercel AI Gateway's
-// TypeSafe-compatible surface, OpenCode Zen, and OpenCode Go's Jev endpoint.
-// "custom" (or an omitted preset) needs an explicit baseURL.
+// System One request shape (model, state, questions): the local runtimes' System
+// One APIs (llama.cpp's, Ollama's and LM Studio's /v1/systemone endpoints —
+// Ollama 0.35 and LM Studio 0.4.26 onwards), the TypeSafe API (Jev), the Vercel
+// AI Gateway's TypeSafe-compatible surface, OpenCode Zen and OpenCode Go's Jev
+// endpoint all expose it at <baseURL>/systemone; OpenRouter's Decisions API
+// accepts the same envelope at https://openrouter.ai/api/alpha/decisions while
+// its baseURL stays on the /api/v1 root that also serves catalogs and
+// embeddings (see `systemOneEndpoint`). "custom" (or an omitted preset) needs
+// an explicit baseURL.
 //
-// "opencode-go" is opt-in: it reads the signed-in OpenCode account credential
-// through the plugin context instead of requiring an API key, so it stays
-// disabled unless the user selects that provider on purpose.
+// "opencode-go" and "openrouter" are opt-in: both read a credential stored by
+// OpenCode through the plugin context instead of requiring an API key, so they
+// stay disabled unless the user selects that provider on purpose.
 export const PRESET_BASE_URLS: Record<string, string | undefined> = {
   llamacpp: "http://127.0.0.1:8080/v1",
   ollama: "http://127.0.0.1:11434/v1",
@@ -35,22 +38,53 @@ export const PRESET_BASE_URLS: Record<string, string | undefined> = {
   "opencode-go": "https://opencode.ai/inference/go/systemone/v1",
 };
 
-// OpenCode Go exposes decision and embedding models through different protocol
-// surfaces under the same account. The catalog lists every Go model (with its
-// list price) in OpenAI's list shape, so an omitted model can be resolved to
-// the cheapest model of the requested kind at runtime.
+// OpenRouter serves its model catalogs and OpenAI-compatible embeddings from
+// the same /api/v1 root; its typed-question Decisions API lives under
+// /api/alpha (see `systemOneEndpoint`).
+export const OPENROUTER_API_ROOT = "https://openrouter.ai/api/v1";
+export const OPENROUTER_DECISIONS_PATH = "/api/alpha/decisions";
+
+// OpenCode Go and OpenRouter expose decision and embedding models through
+// different protocol surfaces under the same account. Their catalogs list
+// every model (with its list price) in OpenAI's list shape, so an omitted model
+// can be resolved to the cheapest model of the requested kind at runtime.
 export const OPENCODE_GO_CATALOG_URL = "https://opencode.ai/inference/go/v1/models";
 export const OPENCODE_GO_EMBEDDINGS_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
 export const OPENCODE_GO_DEFAULT_DECISION_MODEL = "jev-1.14";
 export const OPENCODE_GO_DEFAULT_EMBEDDING_MODEL = "qwen3-embedding-8b";
-export const OPENCODE_GO_CATALOG_TIMEOUT_MS = 10_000;
-export type OpenCodeGoModelKind = "decision" | "embedding";
+// OpenRouter's decisions catalog is filtered by output modality; embeddings
+// models have a dedicated list endpoint. Both are public and use the same
+// provider credential as the inference request.
+export const OPENROUTER_DECISIONS_CATALOG_PATH = "/models?output_modalities=decisions";
+export const OPENROUTER_EMBEDDINGS_CATALOG_PATH = "/embeddings/models";
+export const OPENROUTER_DEFAULT_DECISION_MODEL = "perplexity/pplx-decider-flash-v1.2";
+export const OPENROUTER_DEFAULT_EMBEDDING_MODEL = "perplexity/pplx-embed-v1-0.6b";
+export const MODEL_CATALOG_TIMEOUT_MS = 10_000;
+export type CatalogModelKind = "decision" | "embedding";
 
 // Embeddings presets that have a dedicated OpenAI-compatible endpoint. Other
 // providers keep using the generic local default or an explicit baseURL.
 export const EMBEDDINGS_PRESET_BASE_URLS: Partial<Record<ProviderPreset, string>> = {
   "opencode-go": OPENCODE_GO_EMBEDDINGS_BASE_URL,
+  openrouter: OPENROUTER_API_ROOT,
 };
+
+// Every provider serves typed questions at <baseURL>/systemone except
+// OpenRouter, whose Decisions API accepts the identical { model, state,
+// questions } envelope at /api/alpha/decisions. The OpenRouter preset keeps
+// /api/v1 as its baseURL so the same value serves catalogs and embeddings; a
+// baseURL already pointing at /api/alpha or /api/alpha/decisions is accepted
+// as written.
+export function systemOneEndpoint(
+  config: Pick<DecisionConfig, "baseURL" | "provider">,
+): string {
+  const base = String(config.baseURL ?? "").replace(/\/+$/, "");
+  if (config.provider !== "openrouter") return `${base}/systemone`;
+  if (/\/api\/alpha\/decisions$/i.test(base)) return base;
+  if (/\/api\/alpha$/i.test(base)) return `${base}/decisions`;
+  if (/\/api\/v1$/i.test(base)) return `${base.replace(/\/api\/v1$/i, "/api/alpha")}/decisions`;
+  return `${base}/decisions`;
+}
 
 // ---- EMBEDDINGS (optional retrieval features) ----
 // A text embeddings endpoint enables the semantic features: tool retrieval,
@@ -143,19 +177,21 @@ export function isLocalHost(url: string): boolean {
 // narrowing retrieval.
 export interface EmbeddingsConfig {
   // Preset that supplies the default endpoint. "opencode-go" points at Go's
-  // OpenAI-compatible embeddings surface and uses the signed-in OpenCode
-  // account when no apiKey is set.
+  // OpenAI-compatible embeddings surface and "openrouter" at OpenRouter's; each
+  // uses its own stored credential, or the signed-in OpenCode account for Go,
+  // when no apiKey is set.
   provider?: ProviderPreset;
   baseURL: string;
   // Model ID served by the embeddings endpoint. Empty means auto-discovery
   // through GET <baseURL>/models on first use (llama.cpp reports the loaded
-  // GGUF path there); on OpenCode Go it resolves to the cheapest advertised
-  // embeddings model from the Go catalog.
+  // GGUF path there); on OpenCode Go and OpenRouter it resolves to the cheapest
+  // advertised embeddings model from the provider catalog.
   model?: string;
   apiKey?: string;
-  // Resolves the bearer token at request time for OpenCode Go's embedding
-  // models. Attached only when `provider: "opencode-go"` is selected, so no
-  // other provider ever reads the OpenCode account credential.
+  // Resolves the bearer token at request time for providers that use the
+  // signed-in OpenCode account or an OpenCode-stored provider connection
+  // (OpenCode Go and OpenRouter). Attached only when that provider is selected,
+  // so no other provider ever reads another provider's credential.
   resolveApiKey?: () => Promise<string | undefined>;
   timeoutMs?: number;
   // Request batching and per-text bounds. Local endpoints default smaller so a
@@ -206,9 +242,10 @@ export interface DecisionConfig {
   fallbackModel?: string;
   apiKey?: string;
   // Resolves the bearer token at request time for providers that use the
-  // signed-in OpenCode account instead of a configured API key (OpenCode Go).
-  // It is only attached when that provider is explicitly selected, so the
-  // credential lookup is never reached by the default configuration.
+  // signed-in OpenCode account or an OpenCode-stored provider connection
+  // (OpenCode Go and OpenRouter). It is only attached when that provider is
+  // explicitly selected, so the credential lookup is never reached by the
+  // default configuration.
   resolveApiKey?: () => Promise<string | undefined>;
   // Context window of the classifier model, in tokens. When omitted the plugin
   // asks `<baseURL>/models` once for the model's reported context length and
@@ -326,7 +363,8 @@ export function resolveDecisionConfig(
         : undefined;
   const configuredModel = blockModel ?? legacyModel;
   const model = typeof configuredModel === "string" ? configuredModel.trim() : "";
-  const autoModel = provider === "opencode-go" && isAutoModelSelection(model);
+  const autoModel =
+    (provider === "opencode-go" || provider === "openrouter") && isAutoModelSelection(model);
   if (!baseURL || (!model && !autoModel)) return null;
 
   const fallbackModel = pick("fallbackModel");
@@ -359,8 +397,9 @@ export function clampNumber(value: unknown, fallback: number, min: number, max: 
 }
 
 // An omitted model (or the explicit aliases "auto"/"cheapest") asks the plugin
-// to pick the cheapest model the provider advertises. Only OpenCode Go exposes
-// per-model pricing today; every other provider keeps its previous behavior.
+// to pick the cheapest model the provider advertises. OpenCode Go and
+// OpenRouter expose per-model pricing today; every other provider keeps its
+// previous behavior.
 export function isAutoModelSelection(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   if (typeof value !== "string") return false;
@@ -378,7 +417,7 @@ function catalogEntries(data: any): any[] {
         : [];
 }
 
-function catalogModelKind(entry: any): OpenCodeGoModelKind | undefined {
+function catalogModelKind(entry: any): CatalogModelKind | undefined {
   const type = String(entry?.type ?? "").trim().toLowerCase();
   if (type === "decision" || type === "embedding") return type;
   if (entry?.api?.systemone || String(entry?.recommended_api ?? "").toLowerCase() === "systemone") {
@@ -391,31 +430,134 @@ function catalogModelKind(entry: any): OpenCodeGoModelKind | undefined {
 }
 
 // List price per 1M input tokens. Decision and embedding models have no billed
-// output, so the input price is the whole comparison key. Entries without a
-// usable price are not eligible for automatic selection.
+// output, so the input price is the whole comparison key. OpenCode Go reports a
+// per-million price while OpenRouter reports USD per token as a decimal string;
+// both are normalized here. Entries without a usable price are not eligible for
+// automatic selection.
 export function catalogInputPrice(entry: any): number | undefined {
   const text = entry?.cost?.text;
-  const raw =
+  let raw =
     text?.input?.price ??
     (typeof text?.input === "number" ? text.input : undefined) ??
     entry?.cost?.input?.price ??
     entry?.input_price;
+  let scale = 1;
+  if (raw === undefined && entry?.pricing?.prompt !== undefined) {
+    raw = entry.pricing.prompt;
+    scale = 1_000_000;
+  }
   const price = Number(raw);
-  return Number.isFinite(price) && price >= 0 ? price : undefined;
+  return Number.isFinite(price) && price >= 0 ? price * scale : undefined;
 }
 
-export function cheapestCatalogModel(data: any, kind: OpenCodeGoModelKind): string | undefined {
-  let best: { id: string; price: number } | undefined;
+// Fixed per-request list price. A few OpenRouter decision models bill per call
+// instead of (or in addition to) tokens — Parallel's Decisions Fast is $0.001 per
+// request with a $0 token price — so a token-only comparison would treat them as
+// free. Embedding catalogs only price tokens, so this is 0 there.
+export function catalogRequestPrice(entry: any): number {
+  const raw = entry?.pricing?.request ?? entry?.cost?.request ?? entry?.request_price;
+  const price = Number(raw);
+  return Number.isFinite(price) && price > 0 ? price : 0;
+}
+
+// Cost of one call at a reference input size, in USD. Both pricing styles are
+// reduced to this single comparison key: tokens (normalized to USD per million)
+// plus any fixed per-request fee amortized over the reference size.
+export const CATALOG_REFERENCE_TOKENS = 1_000;
+export function catalogCallPrice(entry: any): number | undefined {
+  const prompt = catalogInputPrice(entry);
+  if (prompt === undefined) return undefined;
+  return (prompt * CATALOG_REFERENCE_TOKENS) / 1_000_000 + catalogRequestPrice(entry);
+}
+
+// The endpoint a catalog kind is served on, as listed in each model's
+// `endpoints` array. OpenRouter's decisions catalog also lists extraction-only
+// models, which cannot answer typed questions.
+const CATALOG_KIND_ENDPOINT: Record<CatalogModelKind, string> = {
+  decision: OPENROUTER_DECISIONS_PATH,
+  embedding: "/api/v1/embeddings",
+};
+
+function catalogServesKind(entry: any, kind: CatalogModelKind): boolean {
+  const endpoints = entry?.endpoints;
+  if (!Array.isArray(endpoints) || endpoints.length === 0) return true;
+  const wanted = CATALOG_KIND_ENDPOINT[kind].toLowerCase();
+  return endpoints.some((endpoint: unknown) => {
+    const value = String(endpoint).trim().toLowerCase().replace(/\/+$/, "");
+    return value === wanted || value.endsWith(wanted);
+  });
+}
+
+// Tie-break for equal list prices. OpenRouter advertises several models at the
+// same price, including free variants and "~latest" aliases. Prefer a canonical
+// model over an alias, then the better decision benchmark, then the larger
+// context window. Go prices are distinct in practice, so its previous
+// id-ordered tie-break is preserved unless `preferQuality` is set.
+function catalogQualityRank(entry: any, kind: CatalogModelKind): number[] {
+  const id = String(entry?.id ?? entry?.model ?? entry?.name ?? "").trim();
+  const rawBenchmark =
+    kind === "decision"
+      ? entry?.benchmarks?.artificial_analysis?.decision_index
+      : undefined;
+  const benchmark = rawBenchmark === null || rawBenchmark === undefined ? NaN : Number(rawBenchmark);
+  const rawContext = entry?.context_length;
+  const context = rawContext === null || rawContext === undefined ? NaN : Number(rawContext);
+  return [
+    id.startsWith("~") ? 0 : 1,
+    Number.isFinite(benchmark) ? benchmark : -1,
+    Number.isFinite(context) ? context : 0,
+  ];
+}
+
+function compareRanks(a: number[], b: number[]): number {
+  for (let i = 0; i < a.length; i++) {
+    const difference = a[i] - b[i];
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+export interface CheapestCatalogModelOptions {
+  // The catalog request already filters by kind (OpenRouter's decisions and
+  // embeddings endpoints), so entries without a type field still qualify.
+  assumeKind?: boolean;
+  // Resolve equal-price ties with benchmark/context instead of id order.
+  preferQuality?: boolean;
+  // Skip models that cost nothing at all (no token price and no per-request
+  // fee). OpenRouter's `:free` variants are capped at 50–1000 requests per day,
+  // which cannot sustain embeddings or a safety classifier, so automatic
+  // selection uses the cheapest paid model instead. An explicit model ID still
+  // selects a free variant.
+  paidOnly?: boolean;
+}
+
+export function cheapestCatalogModel(
+  data: any,
+  kind: CatalogModelKind,
+  options: CheapestCatalogModelOptions = {},
+): string | undefined {
+  let best: { id: string; price: number; rank: number[] } | undefined;
   for (const entry of catalogEntries(data)) {
-    if (catalogModelKind(entry) !== kind) continue;
-    const price = catalogInputPrice(entry);
+    if (!options.assumeKind && catalogModelKind(entry) !== kind) continue;
+    if (!catalogServesKind(entry, kind)) continue;
+    const price = catalogCallPrice(entry);
     if (price === undefined) continue;
+    if (options.paidOnly && price === 0) continue;
     const id = String(entry?.id ?? entry?.model ?? entry?.name ?? "").trim();
     if (!id) continue;
-    // Strictly cheaper wins; equal prices are ordered by id so the selection
-    // does not depend on catalog response order.
-    if (!best || price < best.price || (price === best.price && id < best.id)) {
-      best = { id, price };
+    const rank = options.preferQuality ? catalogQualityRank(entry, kind) : [];
+    if (!best) {
+      best = { id, price, rank };
+      continue;
+    }
+    if (price > best.price) continue;
+    if (price < best.price) {
+      best = { id, price, rank };
+      continue;
+    }
+    const quality = compareRanks(rank, best.rank);
+    if (quality > 0 || (quality === 0 && id < best.id)) {
+      best = { id, price, rank };
     }
   }
   return best?.id;
@@ -428,17 +570,46 @@ export function openCodeGoCatalogUrl(baseURL?: string): string {
   return OPENCODE_GO_CATALOG_URL;
 }
 
-// Resolves the cheapest advertised model of a kind from the OpenCode Go
-// catalog. Returns undefined on any catalog failure so the caller can fall back
-// to a known default without disabling the feature.
-export async function resolveOpenCodeGoModel(
-  kind: OpenCodeGoModelKind,
-  options: {
-    apiKey?: string;
-    resolveApiKey?: () => Promise<string | undefined>;
-    baseURL?: string;
-    timeoutMs?: number;
-  } = {},
+// OpenRouter keeps its catalogs and OpenAI-compatible surface on the /api/v1
+// root. A baseURL the user copied from the docs may point at an alpha route
+// instead (`/api/alpha`, `/api/alpha/decisions`, `/api/alpha/extractions`), so
+// that is mapped back to the root before the catalog path is appended. Custom
+// gateways without an `/api/<version>` segment keep the root they were given.
+function openRouterApiRoot(baseURL?: string): string {
+  const root = (
+    baseURL ||
+    PRESET_BASE_URLS.openrouter ||
+    OPENROUTER_API_ROOT
+  ).replace(/\/+$/, "");
+  const known = /^(.*\/api)\/(?:v1|alpha)(?:\/(?:decisions|extractions|embeddings))?$/i.exec(root);
+  return known ? `${known[1]}/v1` : root;
+}
+
+// OpenRouter serves decisions and embeddings from different catalog endpoints
+// (the decisions catalog is filtered by output modality; embeddings have a
+// dedicated list). A custom baseURL (for example a gateway) keeps the same
+// paths under its API root.
+export function openRouterCatalogUrl(
+  kind: CatalogModelKind,
+  baseURL?: string,
+): string {
+  const root = openRouterApiRoot(baseURL);
+  return `${root}${
+    kind === "embedding" ? OPENROUTER_EMBEDDINGS_CATALOG_PATH : OPENROUTER_DECISIONS_CATALOG_PATH
+  }`;
+}
+
+export interface ModelCatalogOptions {
+  apiKey?: string;
+  resolveApiKey?: () => Promise<string | undefined>;
+  baseURL?: string;
+  timeoutMs?: number;
+}
+
+async function resolveCatalogModel(
+  url: string,
+  options: ModelCatalogOptions,
+  select: (data: any) => string | undefined,
 ): Promise<string | undefined> {
   let apiKey = options.apiKey;
   if (!apiKey && options.resolveApiKey) {
@@ -449,18 +620,48 @@ export async function resolveOpenCodeGoModel(
     }
   }
   try {
-    const response = await fetch(openCodeGoCatalogUrl(options.baseURL), {
+    const response = await fetch(url, {
       headers: {
         ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
       },
-      signal: AbortSignal.timeout(options.timeoutMs ?? OPENCODE_GO_CATALOG_TIMEOUT_MS),
+      signal: AbortSignal.timeout(options.timeoutMs ?? MODEL_CATALOG_TIMEOUT_MS),
     });
     if (!response.ok) return undefined;
     const data = (await response.json()) as any;
-    return cheapestCatalogModel(data, kind);
+    return select(data);
   } catch {
     return undefined;
   }
+}
+
+// Resolves the cheapest advertised model of a kind from the OpenCode Go
+// catalog. Returns undefined on any catalog failure so the caller can fall back
+// to a known default without disabling the feature.
+export async function resolveOpenCodeGoModel(
+  kind: CatalogModelKind,
+  options: ModelCatalogOptions = {},
+): Promise<string | undefined> {
+  return resolveCatalogModel(openCodeGoCatalogUrl(options.baseURL), options, (data) =>
+    cheapestCatalogModel(data, kind),
+  );
+}
+
+// Resolves the cheapest advertised paid model of a kind from OpenRouter's
+// public catalogs. Free `:free` variants are skipped for automatic selection
+// because OpenRouter caps them at 50–1000 requests per day; pin one explicitly
+// in `model` to use it. Equal-price ties are settled by benchmark quality and
+// context window.
+export async function resolveOpenRouterModel(
+  kind: CatalogModelKind,
+  options: ModelCatalogOptions = {},
+): Promise<string | undefined> {
+  return resolveCatalogModel(openRouterCatalogUrl(kind, options.baseURL), options, (data) =>
+    cheapestCatalogModel(data, kind, {
+      assumeKind: true,
+      preferQuality: true,
+      paidOnly: true,
+    }),
+  );
 }
 
 export interface EmbeddingsOptionAliases {
@@ -607,28 +808,35 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
 }
 
 export const LOOP_DETECTION_DEFAULT: SystemOneConfig["loopDetection"] = "auto";
-// The OpenCode Go Jev preset has no standalone API key: its bearer token is the
-// access token of the OpenCode account signed in through the OpenCode
-// integration. The host exposes the active connection's credential to plugins,
-// so the token is read from there and cached in memory until it nears expiry.
-// This resolver is only attached for the explicitly selected "opencode-go"
-// provider; every other preset keeps its configured apiKey (or no auth).
-export function createOpenCodeGoTokenProvider(ctx: any): () => Promise<string | undefined> {
+// Some presets have no standalone API key in the plugin config: OpenCode Go is
+// billed through the signed-in OpenCode account, and OpenRouter may already be
+// connected through OpenCode's provider auth. The host exposes the active
+// connection's credential to plugins, so the token is read from there and cached
+// in memory until it nears expiry. This resolver is only attached for the
+// explicitly selected provider; every other preset keeps its configured apiKey
+// (or no auth).
+export function createIntegrationTokenProvider(
+  ctx: any,
+  providerIDs: readonly string[],
+  label: string,
+): () => Promise<string | undefined> {
   let cached: { token: string; expires: number } | undefined;
   let warned = false;
 
   return async () => {
     if (cached && cached.expires > Date.now() + 60_000) return cached.token;
 
-    const connection =
-      (await ctx?.integration?.connection?.active?.("opencode")) ??
-      (await ctx?.integration?.connection?.active?.("opencode-go"));
+    let connection: any;
+    for (const providerID of providerIDs) {
+      connection = await ctx?.integration?.connection?.active?.(providerID);
+      if (connection) break;
+    }
     if (!connection) {
       if (!warned) {
         warned = true;
         console.warn(
-          "[System One]: OpenCode Go selected but no OpenCode account is connected. " +
-            "Sign in with the OpenCode integration or set an apiKey.",
+          `[System One]: ${label} selected but no ${label} credential is connected in OpenCode. ` +
+            "Connect the provider in OpenCode, export its environment key, or set an apiKey.",
         );
       }
       return undefined;
@@ -637,7 +845,7 @@ export function createOpenCodeGoTokenProvider(ctx: any): () => Promise<string | 
     const credential = await ctx.integration.connection.resolve(connection);
     if (!credential) return undefined;
 
-    // A key credential (a personal OpenCode API key) works the same way.
+    // A key credential (an API key stored by OpenCode) works the same way.
     if (credential.type === "key" && credential.key) {
       cached = { token: credential.key, expires: Number.MAX_SAFE_INTEGER };
       return credential.key;
@@ -648,7 +856,7 @@ export function createOpenCodeGoTokenProvider(ctx: any): () => Promise<string | 
       if (expires > 0 && expires <= Date.now() + 60_000 && !warned) {
         warned = true;
         console.warn(
-          "[System One]: The OpenCode Go credential is expired. " +
+          `[System One]: The ${label} credential is expired. ` +
             "Sign in again with the OpenCode integration; requests continue unauthenticated until then.",
         );
       }
@@ -657,6 +865,23 @@ export function createOpenCodeGoTokenProvider(ctx: any): () => Promise<string | 
     }
 
     return undefined;
+  };
+}
+
+// OpenCode Go and OpenCode Zen share the OpenCode account; try the account's
+// general provider id first, then the Go id.
+export function createOpenCodeGoTokenProvider(ctx: any): () => Promise<string | undefined> {
+  return createIntegrationTokenProvider(ctx, ["opencode", "opencode-go"], "OpenCode Go");
+}
+
+// OpenRouter credentials are the ones OpenCode stores for the built-in
+// "openrouter" provider (an API key or an OAuth connection). A key exported as
+// OPENROUTER_API_KEY is honored first, matching OpenCode's own provider setup.
+export function createOpenRouterTokenProvider(ctx: any): () => Promise<string | undefined> {
+  const fromIntegration = createIntegrationTokenProvider(ctx, ["openrouter"], "OpenRouter");
+  return async () => {
+    const environmentKey = process.env.OPENROUTER_API_KEY?.trim();
+    return environmentKey || fromIntegration();
   };
 }
 
@@ -669,7 +894,7 @@ export async function systemOneApiKey(config: SystemOneConfig): Promise<string |
   try {
     return await config.resolveApiKey();
   } catch (error: any) {
-    console.warn(`[System One]: OpenCode account credential unavailable (${error?.message ?? error}).`);
+    console.warn(`[System One]: Provider account credential unavailable (${error?.message ?? error}).`);
     return undefined;
   }
 }
