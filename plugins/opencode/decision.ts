@@ -1114,6 +1114,10 @@ export const TOOL_CORE = new Set([
   SHORT_TERM_REMINDER_TOOL,
   SHORT_TERM_PLAN_TOOL,
   SHORT_TERM_PROGRESS_TOOL,
+  // Burst Mode is advertised by a per-request note once the conversation is a
+  // work/multi-step job; this literal mirrors BURST_TOOL in burst.ts and is
+  // covered by the burst test harness.
+  "burst",
 ]);
 
 // Renders a nested tool result into plain text the model can read. OpenCode tool

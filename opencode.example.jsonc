@@ -5,9 +5,11 @@
     // normally writes a bare package string; replace it with the object form
     // below when the plugin needs options.
     //
-    // Options are grouped into two model blocks:
+    // Options are grouped into model blocks — `decision`, `embeddings` and the
+    // optional `burst` fan-out block — plus a few general features.
     //   decision    System One decision/safety model
     //   embeddings  OpenAI-compatible embeddings model and semantic features
+    //   burst       optional cheaper model for Burst Mode subagents
     //
     // Only general features that do not depend on either endpoint stay at the
     // top level:
@@ -18,6 +20,23 @@
     //   tinyEnhancer          true (default) enables the tiny local-model
     //                         enhancer for loopback/LAN main models; false
     //                         disables it. Remote models are never touched.
+    //
+    // The `burst` block enables Burst Mode: work and multi-step-job
+    // conversations may fan exploration out to read-only subagents and
+    // multi-file edits to one worker per file, all on a cheaper model. It is
+    // off until the block exists; setting `provider` turns it on automatically,
+    // and `"enabled": true` without a provider reuses the main session model.
+    // `multiLimit` must be a positive integer; an invalid value is ignored with
+    // a warning and the main agent sizes each burst itself.
+    //   provider     opencode-go | openrouter. The subagent model is resolved
+    //                from that provider id in the host catalog; opencode-go
+    //                also accepts the account's "opencode" provider id.
+    //   model        optional subagent model ID; omitted uses the cheapest
+    //                tool-capable chat model the provider advertises (free and
+    //                contributor models qualify, so pin one if you prefer).
+    //   multiLimit   optional cap on concurrent explorer subagents; omitted
+    //                lets the agent deploy as many as the task can use. File
+    //                workers are limited only by the one-worker-per-file rule.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -134,8 +153,27 @@
         // false to disable the task contract, per-round compaction and
         // tool-output compression. Remote main models are never enhanced.
         "tinyEnhancer": true
+        // Burst Mode is off unless a "burst" block is added here (or to any
+        // entry below); setting its provider enables it automatically. See the
+        // commented Burst Mode entry after this one.
       }
     },
+
+    // Burst Mode: fan work and multi-step-job conversations out to cheaper
+    // subagents. Explorers read the repository and report path:line findings;
+    // workers edit one file each, so two of them can never race on a path.
+    // Add this block to the entry above to enable it. `model` is optional
+    // (cheapest tool-capable model of the provider is used) and `multiLimit`
+    // caps concurrent explorers only.
+    // {
+    //   "package": "psygreg/cardinal",
+    //   "options": {
+    //     "burst": {
+    //       "provider": "openrouter",
+    //       "multiLimit": 3
+    //     }
+    //   }
+    // },
 
     // General feature options are top-level because they do not configure a
     // model endpoint. Add them to the entry above as needed.
@@ -153,7 +191,8 @@
     //     "inferenceConcurrency": 1,
     //     "loopDetection": "auto",
     //     "agentDocs": "auto",
-    //     "tinyEnhancer": true
+    //     "tinyEnhancer": true,
+    //     "burst": { "provider": "opencode-go" }
     //   }
     // },
 
@@ -189,6 +228,10 @@
     //     "embeddings": {
     //       "provider": "opencode-go",
     //       "model": "qwen3-embedding-8b"
+    //     },
+    //     "burst": {
+    //       "provider": "opencode-go",
+    //       "multiLimit": 4
     //     }
     //   }
     // },

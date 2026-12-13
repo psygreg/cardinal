@@ -6,7 +6,7 @@
 
 Cardinal is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks and workflow classification. The embeddings model drives orchestration: tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger, the confidence tool and the one-time conversation task type, and every classifier request is fitted to that model's context window before it is sent.
 
-The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider and embeddings configuration; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints and edit-check parsers; `embed.ts` holds the embeddings client and every semantic feature; `enhancer.ts` holds the tiny local-model layer (local gate, task router, contracts, compaction plan and extractive tool-output compression). The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
+The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider and embeddings configuration; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints and edit-check parsers; `embed.ts` holds the embeddings client and every semantic feature; `enhancer.ts` holds the tiny local-model layer (local gate, task router, contracts, compaction plan and extractive tool-output compression); `burst.ts` holds Burst Mode (option resolution, subagent model choice, file claims and the `burst` fan-out tool). The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
 
 | Capability | Trigger | Input | Effect |
 |---|---|---|---|
@@ -16,6 +16,7 @@ The runtime plugin is a small set of ESM modules loaded directly by OpenCode thr
 | Skill suggestions | Initial prompt of a conversation | Embedding similarity per skill description | Injects the top matching skills for the model to load through the `skill` tool |
 | Project orientation note | Initial prompt of a conversation | Filesystem stat + configured features | Points the model at `AGENTS.md` / `.ai/` and advises `semantic_search`, once before work starts |
 | Workflow task type | First model call of a conversation | Agent-written one-sentence request summary plus one `choice` classifier question | Fixes the conversation's task type (Information, Work or Multi-step job) and injects that type's workflow instructions on every later model call; the request summary must keep every distinct requirement, and a Work verdict within `WORKFLOW_MULTI_STEP_MARGIN` of Multi-step job is promoted to Multi-step job; the offer and tool are hidden after the first tool call or follow-up prompt |
+| Burst Mode | Work/Multi-step-job conversations, when the `burst` block is configured | One tool call with independent `explore`/`work` items on a cheaper model | Opens one child session per item: explorers report `path:line` findings read-only, workers edit their claimed files with at most one live worker per path (inside and across bursts); `burst.multiLimit` caps concurrent explorers, the main agent reviews every report and diff |
 | Long-term project memory | Requests in a repository with `.ai/` | Embeddings retrieval plus a durable-fact gate on writes | Injects the closest `.ai/LONGTERM.md` chunks, captures only durable project facts in the background (session-bound narration, progress, commands and task state are rejected by a lexical filter and an embedding category classifier), and removes facts superseded by an explicit `cardinal_remember` |
 | Short-term task memory | Work/Multi-step-job conversations in a repository with `.ai/`, on every model call | Embeddings distillation of assistant reasoning blocks, lexical plus embedding duplicate filtering, automatic plan capture, question-tool answers | Keeps `.ai/SHORTTERM.md` as a per-task thought cache: the plan is captured from the confidence check and the agent tracks goals, while the user's question answers and reasoning findings accumulate; `cardinal_reminder` returns the clean plan-and-facts summary, and the file is only replaced when another session takes ownership; durable knowledge stays in `.ai/LONGTERM.md` |
 | Memory forget | `cardinal_forget` tool call | Exact/substring match, then embeddings candidates | Deletes a stored fact that is no longer applicable; semantic similarity only points at the exact text, it never deletes by itself |
@@ -39,7 +40,8 @@ cardinal/
 │   ├── runtime.ts            # Shared inference gate across decision and embedding clients
 │   ├── decision.ts           # System One client, workflow classification, context budget and transcript primitives
 │   ├── embed.ts              # Embeddings client and every semantic feature
-│   └── enhancer.ts           # Tiny local-model gate, task contracts, aggressive compaction and output compression
+│   ├── enhancer.ts           # Tiny local-model gate, task contracts, aggressive compaction and output compression
+│   └── burst.ts              # Burst Mode: cheap explorer/worker subagents, one worker per file
 ├── opencode.example.jsonc    # Annotated configuration reference for every provider preset
 ├── README.md                 # User-facing capabilities, requirements and install instructions
 ├── .agents/
@@ -140,6 +142,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 |---|---|---|---|
 | Provider presets | `provider.ts` | `ProviderPreset`, `PRESET_BASE_URLS`, `EMBEDDINGS_PRESET_BASE_URLS` | Maps the named presets (`llamacpp`, `ollama`, `lmstudio`, `typesafe`, `openrouter`, `vercel`, `opencode`, `opencode-go`) to default System One base URLs and OpenCode Go to its embeddings surface; `custom` requires an explicit `baseURL` |
 | Configuration | `provider.ts` | `DecisionConfig`, `SystemOneConfig`, `EmbeddingsConfig`, `resolveDecisionConfig`, `resolveConfig`, `resolveEmbeddingsConfig`, `resolveEnv`, `clampNumber`, `isLocalHost`, `isAutoModelSelection` | Parses the `decision` and `embeddings` blocks, keeps only general features at the top level, resolves `{env:NAME}`, normalizes bounds, and derives feature defaults; legacy top-level model/feature keys are folded in per field with deprecation warnings |
+| Burst Mode | `burst.ts` | `BurstConfig`, `BurstItem`, `BurstAgentSpec`, `BurstAgentResult`, `resolveBurstConfig`, `cheapestBurstModel`, `resolveBurstModel`, `burstFileClaims`, `burstResultText`, `burstSessionError`, `buildBurstSpec`, `buildBurstNote`, `runBurst`, `registerBurstTool` | Parses the optional `burst` block, resolves the subagent model (cheapest tool-capable catalog model, or the main session's model), deploys each item as a child session, enforces one live worker per file and formats the per-item report |
 | OpenCode Go catalog | `provider.ts` | `OPENCODE_GO_*`, `OpenCodeGoModelKind`, `catalogInputPrice`, `cheapestCatalogModel`, `openCodeGoCatalogUrl`, `resolveOpenCodeGoModel` | Reads the live Go model list, filters decision/embedding models by `type`, compares `cost.text.input.price`, and returns the cheapest model; an omitted/`auto`/`cheapest` model uses it, with known cheapest fallbacks when the catalog is unavailable |
 | Inference gate | `runtime.ts` | `sharedInferenceGate`, `configureInferenceGate`, `InferenceKind` | One process-wide concurrency budget for both models; decision requests take priority over embedding batches |
 | Credentials | `provider.ts` | `systemOneApiKey`, `systemOneHeaders`, `createOpenCodeGoTokenProvider`, `EmbeddingsConfig.resolveApiKey` | Configured key first, then the opt-in OpenCode account resolver for the decision and/or embeddings client; an unavailable credential leaves the request unauthenticated |
@@ -357,7 +360,8 @@ plugin manager is the only installation path.
 ## 15. Configuration reference
 
 Plugin options (from the entry in `opencode.json(c)`) are split into two model
-blocks plus a small set of general top-level features.
+blocks, an optional `burst` block, plus a small set of general top-level
+features.
 
 Top-level general options:
 
@@ -410,6 +414,19 @@ Top-level general options:
 | `cache` | `false` | Enable the semantic answer cache; opt-in even when embeddings are configured |
 | `cacheThreshold` | `0.95` | Similarity needed for a cache hit (0.5–1) |
 | `cacheMaxEntries` | `200` | In-memory cache bound (1–2,000) |
+
+`burst` block (optional; absent means Burst Mode is off):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` when the block exists | `false` disables Burst even when a provider is set |
+| `provider` | none | `opencode-go` or `openrouter`. Setting it enables Burst automatically; an unsupported name disables the feature with a warning. `opencode-go` resolves against its host id and falls back to the signed-in account's `opencode` provider, so Go and Zen models never mix |
+| `model` | cheapest | Subagent model id. When omitted, the cheapest enabled tool-capable chat model for that provider in the host catalog is used; free and contributor models qualify, so pin this for a specific choice. If the provider advertises no usable model, the tool reports that `burst.model` must be set |
+| `multiLimit` | unlimited | Maximum concurrent explorer subagents (positive integer); extra explorers queue behind them. File workers run in parallel under the one-worker-per-file rule |
+
+With `enabled: true` and no provider, the subagents reuse the main session's
+model. Burst Mode only opens child sessions through the host; it never calls a
+classifier or embeddings endpoint, so those outages do not affect it.
 
 Legacy top-level decision keys (`provider`, `baseURL`, `model`, `decisionModel`,
 `fallbackModel`, `apiKey`, `contextWindow`) and moved embeddings switches
