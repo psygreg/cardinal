@@ -127,28 +127,41 @@ availability can change; the automatic selection reads the live catalog.
 The optional `burst` block registers two native subagents, `burst-explore`
 (read-only exploration) and `burst-worker` (file edits), that the main agent
 launches with the host's `subagent` tool for work and multi-step-job
-conversations. Each launch returns immediately, so several assignments run
-concurrently; the main agent collects each child's background result when it
-reports. `"provider": "opencode-go"` or `"openrouter"` enables the block and
-resolves the subagent model from that provider's catalog; omit `model` to use
-the cheapest paid tool-capable chat model (free promotional models are skipped
-because they are rate-limited), or pin one. `"enabled": true` without a
-provider uses the main session's model. `multiLimit` (positive integer) caps how
-many explorers are in flight; file workers are limited by the rule that a path
-belongs to one live worker at a time. Enforcement is a delegation policy, not a
-write/search block (`enforce: "strict"`): the main conversation keeps its own
-edit/write/patch and broad search tools, `subagent` may only open the two Burst
-agents (plus the `document-reviewer` and `image-scrubber` safety agents), a
-one-file worker launch is refused, and workers are limited to their assigned
-files. The guidance strongly recommends `burst-explore` for broad searches and
-`burst-worker` only for assignments that own at least two files; `"writes"` is a
-legacy alias for `"strict"` and `"off"` makes the delegation rules advisory. The
-main turn is held open while children run (an `experimental.idle` wait, with a
-10-minute synthetic resume naming the child ids and relaying the exact errors
-observed in the child transcripts, or the reason a transcript could not be read),
-and each child must report an `## Errors` section with the exact failed
+conversations. The main agent plans first, groups the reads and writes it needs
+into independent assignments, and launches one assignment per call; each launch
+returns immediately, so the groups run concurrently. The main session keeps only
+a `read` of one named file, a targeted one-file `grep`, one small single-file
+edit and `shell` verification. `"provider": "opencode-go"` or `"openrouter"`
+enables the block and resolves the subagent model from that provider's catalog;
+omit `model` to use the cheapest paid tool-capable chat model (free promotional
+models are skipped because they are rate-limited), or pin one. `"enabled": true`
+without a provider uses the main session's model. `multiLimit` (positive
+integer) caps how many explorers are in flight; file workers are limited by the
+rule that a path belongs to one live worker at a time.
+
+The main agent then calls `burst_wait` to sleep and poll the tracked children:
+each call waits a few seconds (default 20, max 60), then reports every child as
+running, reported, failed or stopped without a report, with its last activity
+(a live child idle for 90 seconds is flagged as possibly stalled) and the exact
+transcript errors. Calling it again while a child runs keeps the main agent on
+the task instead of ending its turn, polling in prose or repeating a child's
+work. An `experimental.idle` hook also holds the turn open while children run,
+and a 10-minute timeout (or a child that stops without a report) sends a
+synthetic resume naming the child ids and relaying the errors observed in their
+transcripts. Each child must report an `## Errors` section with the exact failed
 command/path, the exit code when the tool reports one and the full error text
-instead of stopping silently. Without a `burst` block nothing is registered.
+instead of stopping silently.
+
+Enforcement plans and delegates instead of merely advising. With the default
+`enforce: "strict"`, the main conversation cannot use a broad
+`grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed), cannot
+edit a second file in the same prompt and cannot call `patch`, which can span
+files. `subagent` may only open the two Burst agents (plus the
+`document-reviewer` and `image-scrubber` safety agents), a one-file worker
+launch is refused, and workers are limited to their assigned files with one
+live worker per path. `"writes"` keeps only the single-file write budget and
+lets broad searches through; `"off"` leaves the rules advisory. Without a
+`burst` block nothing is registered.
 
 Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and
 defaults inside `embeddings`: `skillMinScore` (`0.2`, one global

@@ -2,23 +2,38 @@ import { Agent, Model } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
 // Burst Mode: expose two native subagents to work and multi-step-job
-// conversations. The main agent launches them with the host's `subagent` tool,
-// which returns as soon as a child session starts, so independent assignments
-// run concurrently instead of waiting behind one aggregate tool call.
-//
-// Delegation here is advisory: the main agent may read and edit the repository
-// directly, and broad investigation or multi-file edits are delegated to the
-// Burst agents for token savings and concurrency. The feature is activated from
-// the `burst` block of the plugin options. A configured provider pins the
-// cheapest paid tool-capable chat model on the subagents; without one they
-// inherit the main session's model.
+// conversations. The main agent plans and groups its reads and writes first,
+// then launches the groups with the host's `subagent` tool, which returns as
+// soon as a child session starts, so independent assignments run concurrently
+// instead of behind one aggregate tool call. The main session keeps only small
+// targeted reads, single-file edits and verification; broad searches and
+// multi-file edits are delegated. `burst_wait` lets the main agent sleep and
+// poll the children it launched so it neither ends its turn early nor repeats
+// their work. The feature is activated from the `burst` block of the plugin
+// options. A configured provider pins the cheapest paid tool-capable chat model
+// on the subagents; without one they inherit the main session's model.
 export const BURST_EXPLORE_AGENT = "burst-explore";
 export const BURST_WORKER_AGENT = "burst-worker";
+/** Plugin tool that sleeps and polls the Burst children of a main session. */
+export const BURST_WAIT_TOOL = "burst_wait";
 
 /**
  * Ceiling for holding the main execution open while a Burst child reports.
  */
 const BURST_CHILD_WAIT_TIMEOUT_MS = 10 * 60_000;
+/** How long one `burst_wait` call sleeps between status polls. */
+const BURST_WAIT_POLL_MS = 4_000;
+/** Default and maximum wall time for one `burst_wait` call. */
+const BURST_WAIT_DEFAULT_SECONDS = 20;
+const BURST_WAIT_MAX_SECONDS = 60;
+/** How often a running child's transcript is re-read while polling. */
+const BURST_TRANSCRIPT_REFRESH_MS = 30_000;
+/** A live child with no session activity for this long is flagged as stalled. */
+const BURST_STALL_AFTER_MS = 90_000;
+/** Ignore old children when the caller does not name session ids. */
+const BURST_RECENT_CHILD_MS = 10 * 60_000;
+/** Reset the direct-write budget after this much inactivity. */
+const BURST_DIRECT_WRITE_WINDOW_MS = 15 * 60_000;
 export const BURST_PROVIDERS = ["opencode-go", "openrouter"] as const;
 export type BurstProvider = (typeof BURST_PROVIDERS)[number];
 export type BurstContext = Plugin.Context;
@@ -43,10 +58,10 @@ export interface BurstModel {
 }
 
 export const BURST_EXPLORE_DESCRIPTION =
-  "Read-only explorer for Burst Mode. Prefer it for broad searches, multi-file investigation and any \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. Reading one file the next step already names is fine directly. Launch one per independent question.";
+  "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Implementation worker for Burst Mode. Use it only when an assignment edits at least two files, after fixing the types and signatures yourself; a single-file change is faster to edit directly and a one-file worker launch is refused. List every owned path under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. Launch it for any change that touches at least two files, after fixing the types and signatures yourself. A single-file edit stays in the main session, and a one-file worker launch is refused until the main session has spent its direct-write budget. List every owned path under `Files:` in the prompt and never share a path between live workers.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -322,6 +337,364 @@ function isLiveBurstSession(time: { busy?: unknown; idle?: unknown } | undefined
   return busy !== undefined && idle < busy;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Waiting and polling                                                        */
+/* -------------------------------------------------------------------------- */
+
+type BurstSessionInfo = Awaited<ReturnType<BurstContext["session"]["get"]>>;
+type BurstTranscriptFailure = { tool: string; message: string };
+
+/**
+ * Read a child transcript and split the tail after its last user message into
+ * prose (the agent's report) and the tool failures in that same tail. The
+ * message/part filters mirror the idle hooks, so the wait tool and the idle
+ * nudge agree on what counts as the assignment's output. Callers must fail
+ * open: a read failure is reported by the caller, not thrown here.
+ */
+async function readBurstChildTranscript(
+  ctx: BurstContext,
+  sessionID: string,
+): Promise<{ text: string; failures: BurstTranscriptFailure[] }> {
+  const messages = await ctx.session.context({ sessionID });
+  // Only the tail after the last user message is this assignment's output.
+  let lastUserIndex = -1;
+  messages.forEach((message, index) => {
+    if (message.type === "user") lastUserIndex = index;
+  });
+  const text: string[] = [];
+  const failures: BurstTranscriptFailure[] = [];
+  for (const message of messages.slice(lastUserIndex + 1)) {
+    if (message.type !== "assistant") continue;
+    for (const part of message.content) {
+      if (part.type === "text") {
+        if (part.text.length > 0) text.push(part.text);
+      } else if (part.type === "tool" && part.state.status === "error") {
+        failures.push({ tool: part.name, message: part.state.error.message });
+      }
+    }
+  }
+  return { text: text.join("\n"), failures };
+}
+
+/** Paths a worker owns, read from the assignment the host gave its session. */
+async function assignedFilesFromTranscript(
+  ctx: BurstContext,
+  sessionID: string,
+): Promise<ReadonlyArray<string>> {
+  try {
+    const messages = await ctx.session.context({ sessionID });
+    return parseAssignedFiles(
+      messages
+        .map((message) => (message.type === "user" ? message.text : ""))
+        .filter(Boolean)
+        .join("\n\n"),
+    );
+  } catch {
+    // An unreadable transcript fails closed for file ownership: no list, no edit.
+    return [];
+  }
+}
+
+type BurstChildState = {
+  id: string;
+  agent: string;
+  live: boolean;
+  outcome?: string;
+  lastActivity: number;
+  report: string;
+  failures: BurstTranscriptFailure[];
+  readError?: string;
+};
+
+/** Live or recently active Burst children, optionally narrowed to given ids. */
+async function listBurstChildren(
+  ctx: BurstContext,
+  parentID: string,
+  sessionIDs: ReadonlyArray<string>,
+): Promise<BurstSessionInfo[]> {
+  if (sessionIDs.length > 0) {
+    const children = await Promise.all(
+      sessionIDs.map((sessionID) => ctx.session.get({ sessionID }).catch(() => undefined)),
+    );
+    return children.filter(
+      (child): child is BurstSessionInfo =>
+        child !== undefined &&
+        child.parentID === parentID &&
+        (child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT),
+    );
+  }
+  const list = await ctx.session.list({ parentID }).catch(() => undefined);
+  const now = Date.now();
+  return (list?.data ?? []).filter((child) => {
+    if (child.agent !== BURST_EXPLORE_AGENT && child.agent !== BURST_WORKER_AGENT) return false;
+    if (isLiveBurstSession(child.time)) return true;
+    const last = lastActivityOf(child.time) ?? 0;
+    return now - last <= BURST_RECENT_CHILD_MS;
+  });
+}
+
+/** The most recent activity mark a session reports, in epoch millis. */
+function lastActivityOf(time: BurstSessionInfo["time"]): number | undefined {
+  const marks = [time.idle, time.busy, time.updated, time.created]
+    .map(timestampMillis)
+    .filter((value): value is number => value !== undefined);
+  return marks.length > 0 ? Math.max(...marks) : undefined;
+}
+
+async function inspectBurstChild(
+  ctx: BurstContext,
+  child: BurstSessionInfo,
+  now: number,
+  readTranscript: boolean,
+): Promise<BurstChildState> {
+  const live = isLiveBurstSession(child.time);
+  // Use the latest timestamp: a resumed child keeps its previous idle mark, so
+  // reading idle first would flag it as stalled even though it is running.
+  const lastActivity = lastActivityOf(child.time) ?? now;
+  let report = "";
+  let failures: BurstTranscriptFailure[] = [];
+  let readError: string | undefined;
+  if (readTranscript) {
+    try {
+      const transcript = await readBurstChildTranscript(ctx, child.id);
+      report = transcript.text.trim();
+      failures = transcript.failures;
+    } catch (error) {
+      readError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  return {
+    id: child.id,
+    agent: child.agent ?? "unknown",
+    live,
+    outcome: (child as { outcome?: string }).outcome,
+    lastActivity,
+    report,
+    failures,
+    readError,
+  };
+}
+
+function clipBurstText(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+}
+
+function renderBurstWait(
+  statuses: ReadonlyArray<BurstChildState>,
+  seconds: number,
+  timedOut: boolean,
+  requested: ReadonlyArray<string>,
+): string {
+  if (statuses.length === 0) {
+    const unknown =
+      requested.length > 0
+        ? ` None of the requested sessionIDs (${requested.map((id) => `\`${id}\``).join(", ")}) is a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` child of this conversation, so a launch may have failed or targeted another subagent.`
+        : "";
+    return (
+      `[Burst Mode] \`${BURST_WAIT_TOOL}\` found no live or recent Burst children.${unknown} ` +
+      `Launch a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` assignment first, or finish the small direct operation you are on.`
+    );
+  }
+  const now = Date.now();
+  const lines = [
+    `[Burst Mode] \`${BURST_WAIT_TOOL}\` polled ${statuses.length} child session${
+      statuses.length === 1 ? "" : "s"
+    } for ${seconds}s${timedOut ? " and reached its timeout" : ""}.`,
+  ];
+  const unknown = requested.filter((id) => !statuses.some((status) => status.id === id));
+  if (unknown.length > 0) {
+    lines.push(
+      `- No Burst child of this conversation has ${unknown.map((id) => `\`${id}\``).join(", ")}; that launch may have failed.`,
+    );
+  }
+  let running = 0;
+  let problems = 0;
+  for (const status of statuses) {
+    const ageSeconds = Math.max(0, Math.round((now - status.lastActivity) / 1000));
+    if (status.live) running += 1;
+    const state = status.live
+      ? now - status.lastActivity >= BURST_STALL_AFTER_MS
+        ? `running but no activity for ${ageSeconds}s (possibly stalled)`
+        : "running"
+      : status.outcome === "failed"
+        ? "failed"
+        : status.report.length > 0
+          ? "reported"
+          : "stopped without a report";
+    if (!status.live && (!status.report || status.outcome === "failed")) problems += 1;
+    lines.push(
+      `- \`${status.id}\` (${status.agent}) — ${state}; last activity ${ageSeconds}s ago${
+        status.outcome ? `; outcome ${status.outcome}` : ""
+      }`,
+    );
+    if (status.readError) {
+      problems += 1;
+      lines.push(`  transcript error: ${status.readError}`);
+    }
+    for (const failure of status.failures) {
+      if (status.report.includes(failure.message)) continue;
+      problems += 1;
+      lines.push(`  ${failure.tool} error: ${failure.message}`);
+    }
+    if (!status.live && status.report.length > 0) {
+      lines.push(`  report: ${clipBurstText(status.report, 800)}`);
+    }
+  }
+  if (running > 0) {
+    lines.push(
+      `Next: call \`${BURST_WAIT_TOOL}\` again${
+        statuses.length === 1 ? "" : " with the running session IDs"
+      }; do not end your turn while a child runs.`,
+    );
+  } else {
+    lines.push("All tracked Burst children have stopped. Review their reports and diffs, then continue.");
+  }
+  if (problems > 0) {
+    lines.push(
+      "A child recorded an error or stopped without a report: inspect that session and follow up with `subagent` using its sessionID; do not launch a duplicate.",
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Patch the host `subagent` tool description in a Burst session. The host tells
+ * the agent not to poll and to end its response after launching, which is
+ * precisely the behaviour Burst Mode cannot afford: the parent then waits for a
+ * `<background-result>` it never sees and the children run unobserved. The tool
+ * description is read exactly where the agent decides what to do after a
+ * launch, so the polling contract is restated here on top of the note.
+ */
+export async function registerBurstSubagentGuidance(ctx: BurstContext): Promise<void> {
+  const guidance =
+    `Burst Mode is on. After launching, call \`${BURST_WAIT_TOOL}\` with the returned sessionIDs and keep polling it while any child runs: ` +
+    "it sleeps a few seconds and returns each child as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. " +
+    "Do not end the turn, sleep in prose or repeat a child's work before a report arrives. " +
+    "If a child stops without a report or records an error, inspect that sessionID and send a follow-up instead of relaunching a duplicate.";
+  await ctx.tool.transform((editor) => {
+    // A host without `update` simply keeps its own description; the note covers it.
+    if (typeof editor.update !== "function") return;
+    const patch = (tool: { description: string }): void => {
+      if (typeof tool.description !== "string") return;
+      if (tool.description.includes(BURST_WAIT_TOOL)) return;
+      // Drop the host's "do not poll" sentence instead of leaving two rules
+      // that contradict each other in the same description.
+      const stripped = tool.description
+        .replace(/[^.!?]*proactively check[^.!?]*[.!?]/gi, "")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+      tool.description = `${stripped} ${guidance}`.trim();
+    };
+    editor.update("subagent", patch);
+    for (const tool of editor.list()) {
+      if (tool.name === "subagent" && tool.id !== "subagent") editor.update(tool.id, patch);
+    }
+  });
+}
+
+/**
+ * Register the `burst_wait` tool. A launch returns immediately, so the main
+ * agent needs a way to sleep and poll the children it just started instead of
+ * ending its turn or repeating their work. The tool is available only in a
+ * main conversation; a child is executing one assignment and must finish it.
+ */
+export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
+  const isPrimarySession = createPrimarySessionResolver(ctx);
+  await ctx.tool.transform((editor) => {
+    editor.add({
+      name: BURST_WAIT_TOOL,
+      description:
+        "Sleep and poll the Burst subagents launched from this main conversation. Call it right after the `subagent` launches and again while any child is running: it waits up to `seconds` (default 20, max 60), polling every few seconds, then returns each child's state (running, reported, failed, stopped without report), last activity and exact transcript errors. Never end the turn while a child runs, and never repeat a child's work. Pass the sessionIDs returned by `subagent` to track one batch, or omit them for every live or recently active Burst child.",
+      input: {
+        type: "object",
+        properties: {
+          seconds: {
+            type: "number",
+            description: `How long to sleep and poll before returning, in seconds (default ${BURST_WAIT_DEFAULT_SECONDS}, max ${BURST_WAIT_MAX_SECONDS}).`,
+          },
+          sessionIDs: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Child session IDs returned by `subagent`; omit to poll every live or recently active Burst child of this conversation.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input: any, context: any) => {
+        const sessionID = String(context?.sessionID ?? "");
+        if (!sessionID) {
+          return { content: `[Burst Mode] \`${BURST_WAIT_TOOL}\` needs a session context.` };
+        }
+        if (!(await isPrimarySession(sessionID))) {
+          return {
+            content: `[Burst Mode] \`${BURST_WAIT_TOOL}\` is only for the main conversation; finish the assignment you were given.`,
+          };
+        }
+        const requested: string[] = [];
+        if (Array.isArray(input?.sessionIDs)) {
+          for (const value of input.sessionIDs as unknown[]) {
+            if (typeof value === "string" && value.trim().length > 0) requested.push(value);
+          }
+        }
+        const uniqueRequested = [...new Set(requested)];
+        const rawSeconds =
+          typeof input?.seconds === "number" && Number.isFinite(input.seconds)
+            ? input.seconds
+            : BURST_WAIT_DEFAULT_SECONDS;
+        const seconds = Math.max(1, Math.min(BURST_WAIT_MAX_SECONDS, Math.round(rawSeconds)));
+        const deadline = Date.now() + seconds * 1000;
+        let statuses: BurstChildState[] = [];
+        let timedOut = false;
+        // Wake as soon as a child that was running at the start of this call
+        // stops (its report is ready) or crosses the stall threshold, instead
+        // of waiting for every child in the batch. Children that were already
+        // stopped when the call began do not wake it, so a repeated poll with
+        // explicit sessionIDs does not spin on an old report.
+        let initialLive: Map<string, boolean> | undefined;
+        // A running child's transcript is large, so re-read it only every
+        // refresh interval, when it looks stalled, or once it has stopped.
+        const transcriptReadAt = new Map<string, number>();
+        while (true) {
+          const children = await listBurstChildren(ctx, sessionID, uniqueRequested);
+          const now = Date.now();
+          statuses = await Promise.all(
+            children.map((child) => {
+              const activity = lastActivityOf(child.time) ?? now;
+              const live = isLiveBurstSession(child.time);
+              const stalled = live && now - activity >= BURST_STALL_AFTER_MS;
+              const lastRead = transcriptReadAt.get(child.id) ?? 0;
+              const readTranscript =
+                !live || stalled || lastRead === 0 || now - lastRead >= BURST_TRANSCRIPT_REFRESH_MS;
+              if (readTranscript) transcriptReadAt.set(child.id, now);
+              return inspectBurstChild(ctx, child, now, readTranscript);
+            }),
+          );
+          if (initialLive === undefined) {
+            initialLive = new Map(statuses.map((status) => [status.id, status.live]));
+          }
+          const reported = statuses.some(
+            (status) => initialLive?.get(status.id) === true && !status.live,
+          );
+          // Wake on a stall instead of sleeping through it: the point of the
+          // poll is to notice a child that stopped making progress.
+          const stalled = statuses.some(
+            (status) => status.live && now - status.lastActivity >= BURST_STALL_AFTER_MS,
+          );
+          if (reported || stalled || statuses.every((status) => !status.live)) break;
+          if (now >= deadline) {
+            timedOut = true;
+            break;
+          }
+          if (context?.signal?.aborted) break;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(BURST_WAIT_POLL_MS, deadline - now)));
+        }
+        return { content: renderBurstWait(statuses, seconds, timedOut, uniqueRequested) };
+      },
+    });
+  });
+}
+
 /**
  * Register the guards that make the subagent contract real instead of advisory:
  * a worker may edit only the files named in its own assignment, two live
@@ -330,7 +703,6 @@ function isLiveBurstSession(time: { busy?: unknown; idle?: unknown } | undefined
  * repeats the check so a loosened rule cannot silently turn them into writers.
  */
 export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig): Promise<void> {
-  const assignments = new Map<string, ReadonlyArray<string>>();
   const isPrimarySession = createPrimarySessionResolver(ctx);
 
   /** Live children of a conversation that run one of the Burst agents. */
@@ -343,27 +715,11 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
   };
 
   // The assignment is the prompt the host gave the child, so read it back from
-  // the child's transcript instead of trusting a tool hook payload. A parsed
-  // list is cached because a worker's assignment never changes once it starts.
-  const assignedFiles = async (sessionID: string): Promise<ReadonlyArray<string>> => {
-    const cached = assignments.get(sessionID);
-    if (cached) return cached;
-    let files: string[] = [];
-    try {
-      const messages = await ctx.session.context({ sessionID });
-      files = parseAssignedFiles(
-        messages
-          .map((message) => (message.type === "user" ? message.text : ""))
-          .filter(Boolean)
-          .join("\n\n"),
-      );
-    } catch {
-      // An unreadable transcript fails closed below: no list, no edit.
-      files = [];
-    }
-    if (files.length > 0) assignments.set(sessionID, files);
-    return files;
-  };
+  // the child's transcript instead of trusting a tool hook payload. The list is
+  // re-read on every check because a follow-up sent to the same child (reusing
+  // its sessionID) can assign additional files.
+  const assignedFiles = (sessionID: string): Promise<ReadonlyArray<string>> =>
+    assignedFilesFromTranscript(ctx, sessionID);
 
   /** The editing tools all carry a path, so all are held to the contract. */
   const isWriteAction = (action: string): boolean =>
@@ -497,13 +853,19 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
  * A worker only pays off when its assignment owns more than one file: two or
  * more children can run concurrently, while a single-file edit is faster in the
  * main session. Returns the refusal message, or null when the launch may run.
+ * `minimumFiles` is lowered to 1 once the main session has spent its direct
+ * write budget, so the remaining single file still has an owner instead of
+ * leaving the agent stuck between a refused direct edit and a refused worker.
  */
-export function burstWorkerAssignmentError(prompt: string): string | null {
+export function burstWorkerAssignmentError(prompt: string, minimumFiles = 2): string | null {
   const files = parseAssignedFiles(prompt);
-  if (files.length >= 2) return null;
+  if (files.length >= minimumFiles) return null;
+  if (minimumFiles === 1) {
+    return `[Burst Mode] \`${BURST_WORKER_AGENT}\` needs at least one path under \`Files:\`; this assignment lists none.`;
+  }
   return `[Burst Mode] \`${BURST_WORKER_AGENT}\` is for multi-file assignments, but this one lists ${
     files.length === 1 ? "only one path" : "no paths"
-  } under \`Files:\`. Edit a single file directly in the main session; delegate only a group of at least two owned files so the concurrent work pays off.`;
+  } under \`Files:\`. Edit a single file directly in the main session; delegate only a group of at least two owned files so the concurrent work pays off. If this is the only remaining path and the direct budget is spent, launch the worker with that one path under \`Files:\`.`;
 }
 
 /** The pre-2.x name for the host's subagent tool. */
@@ -515,29 +877,59 @@ const LEGACY_SUBAGENT_TOOL = "task";
  */
 const SAFETY_SUBAGENTS = new Set(["document-reviewer", "image-scrubber"]);
 
+const BROAD_SEARCH_TOOLS = new Set(["grep", "glob", "semantic_search"]);
+const DIRECT_WRITE_TOOLS = new Set(["edit", "write", "patch"]);
+/** Distinct files the main session may edit directly in one burst of work. */
+const DIRECT_WRITE_BUDGET = 1;
+
+/** The file or directory a tool call targets, across the host's tool schemas. */
+function toolInputPath(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const record = input as Record<string, unknown>;
+  for (const key of ["filePath", "path", "file", "filename"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return undefined;
+}
+
+/** A grep path that names a file is targeted; a directory is still a broad search. */
+function looksLikeFileTarget(value: string): boolean {
+  const base = normalizeBurstPath(value).split("/").pop() ?? "";
+  return /\.[A-Za-z0-9]+$/.test(base);
+}
+
 export interface BurstEnforcementOptions {
   /**
    * Whether the session's task type qualifies for Burst Mode. The entry point
    * supplies the verdict for the classified conversation; without a predicate
-   * every main session is enforced, matching the advisory note's default.
+   * every main session is enforced, matching the note's default.
    */
   eligible?: (sessionID: string) => boolean;
   /** Reuse the caller's primary-session cache instead of querying again. */
   isPrimarySession?: (sessionID: string) => Promise<boolean>;
+  /**
+   * The current user prompt, when the entry point tracks it. The direct-write
+   * budget is scoped to one prompt so a later single-file edit in the same
+   * conversation starts with a fresh budget.
+   */
+  promptKey?: (sessionID: string) => string | undefined;
 }
 
 /**
- * Advisory Burst Mode enforcement. Only `subagent` calls are inspected: the
- * main session keeps its own `read`, `shell`, `edit`, `write`, `patch`,
- * `grep`, `glob`, `semantic_search` and directory-listing tools, so it may
- * read and edit directly and use a child only when it is worth it.
+ * Burst Mode enforcement. The main session plans and groups its reads and
+ * writes, then delegates them: broad searches go to `burst-explore` and
+ * multi-file edits to `burst-worker`. The main session keeps only a `read` of
+ * one named file, small edits to one file, `shell` for verification, and a
+ * targeted `grep` whose path is a single file.
  *
- * A Burst child may launch only the two Burst agents (an explorer for
- * investigation, a worker for multi-file groups) or a safety agent such as
- * `document-reviewer`; anything else would bypass the configured agents. The
- * legacy `task` tool is always refused, because it does not accept a Burst
- * agent. The pre-2.x `"writes"` policy is an alias for `"strict"`; both mean
- * the delegation policy and neither blocks the main session's own tools.
+ * Under `strict` the hook refuses a broad search (unless `grep` names a file),
+ * a direct edit to a second file, and a `patch` that can span files. Under
+ * `writes` only the write budget applies. `off` leaves everything advisory.
+ * A file owned by a live worker is refused in every mode so two writers never
+ * race. Burst children may launch only the two Burst agents or a safety agent;
+ * anything else bypasses the configured agents. The legacy `task` tool is always
+ * refused because it cannot name a Burst agent.
  */
 export async function registerBurstEnforcement(
   ctx: BurstContext,
@@ -553,14 +945,93 @@ export async function registerBurstEnforcement(
     return session?.agent ?? undefined;
   };
 
+  const liveChildrenOf = async (parentID: string, agent: string): Promise<BurstSessionInfo[]> => {
+    const list = await ctx.session.list({ parentID }).catch(() => undefined);
+    return (list?.data ?? []).filter((child) => child.agent === agent && isLiveBurstSession(child.time));
+  };
+
+  const liveWorkerOwning = async (parentID: string, path: string): Promise<string | undefined> => {
+    for (const worker of await liveChildrenOf(parentID, BURST_WORKER_AGENT)) {
+      const files = await assignedFilesFromTranscript(ctx, worker.id);
+      if (files.some((file) => pathMatches(path, file))) return worker.id;
+    }
+    return undefined;
+  };
+
+  // One budget per conversation, scoped to its current prompt and reset after
+  // the inactivity window. Keeping it per session bounds the map and avoids a
+  // stale entry per prompt.
+  const directWriteBudget = new Map<
+    string,
+    { prompt: string | undefined; files: Set<string>; at: number }
+  >();
+
   await ctx.tool.hook("execute.before", async (event) => {
     const tool = String(event.tool);
-    if (tool !== "subagent" && tool !== LEGACY_SUBAGENT_TOOL) return;
+    if (
+      tool !== "subagent" &&
+      tool !== LEGACY_SUBAGENT_TOOL &&
+      !BROAD_SEARCH_TOOLS.has(tool) &&
+      !DIRECT_WRITE_TOOLS.has(tool)
+    ) {
+      return;
+    }
     if (options.eligible && !options.eligible(event.sessionID)) return;
 
     const agent = await agentOf(event);
     if (agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT) return;
     if (!(await isPrimarySession(event.sessionID))) return;
+
+    if (BROAD_SEARCH_TOOLS.has(tool)) {
+      if (config.enforce !== "strict") return;
+      const target = toolInputPath(event.input);
+      if (tool === "grep" && target && looksLikeFileTarget(target)) return;
+      throw new Error(
+        `[Burst Mode] Broad \`${tool}\` is reserved for \`${BURST_EXPLORE_AGENT}\` in this main session. ` +
+          "Group this question with the other reads you need and launch one explorer per independent question in the same turn. " +
+          "Use `read` for one named file, or `grep` with a file path for a targeted check. " +
+          "Only if launching a Burst agent fails because the subagent model is unavailable, fall back to a `shell` search.",
+      );
+    }
+
+    if (DIRECT_WRITE_TOOLS.has(tool)) {
+      if (tool === "patch") {
+        throw new Error(
+          `[Burst Mode] \`patch\` can span several files, so it is reserved for \`${BURST_WORKER_AGENT}\`. ` +
+            "Use `edit` for a single-file change, or launch a worker with every owned path under `Files:`.",
+        );
+      }
+      const target = toolInputPath(event.input);
+      if (!target) return;
+      const normalized = normalizeBurstPath(target);
+      const owner = await liveWorkerOwning(event.sessionID, normalized);
+      if (owner !== undefined) {
+        throw new Error(
+          `[Burst Mode] \`${normalized}\` belongs to live \`${BURST_WORKER_AGENT}\` ${owner}. ` +
+            "Wait for its report and review its diff instead of editing concurrently.",
+        );
+      }
+      const scope = options.promptKey?.(event.sessionID);
+      const previous = directWriteBudget.get(event.sessionID);
+      const budget =
+        previous &&
+        previous.prompt === scope &&
+        Date.now() - previous.at <= BURST_DIRECT_WRITE_WINDOW_MS
+          ? previous
+          : { prompt: scope, files: new Set<string>(), at: Date.now() };
+      if (budget.files.size >= DIRECT_WRITE_BUDGET && !budget.files.has(normalized)) {
+        throw new Error(
+          `[Burst Mode] Direct edits are for one small single-file adjustment, but this session already edited ${[...budget.files]
+            .map((path) => `\`${path}\``)
+            .join(", ")}. ` +
+            `Group the remaining paths into \`${BURST_WORKER_AGENT}\` with a \`Files:\` line (a one-file worker is allowed now that the direct budget is spent), or use \`burst_wait\` and follow up on a live worker.`,
+        );
+      }
+      budget.files.add(normalized);
+      budget.at = Date.now();
+      directWriteBudget.set(event.sessionID, budget);
+      return;
+    }
 
     if (tool === LEGACY_SUBAGENT_TOOL) {
       throw new Error(
@@ -572,7 +1043,20 @@ export async function registerBurstEnforcement(
     const target = input?.agent;
     if (target === BURST_EXPLORE_AGENT) return;
     if (target === BURST_WORKER_AGENT) {
-      const message = burstWorkerAssignmentError(typeof input?.prompt === "string" ? input.prompt : "");
+      // Once the main session has spent its direct-write budget, a one-file
+      // worker is the escape hatch for the remaining path, so the agent is not
+      // stuck between a refused direct edit and a refused one-file worker.
+      const scope = options.promptKey?.(event.sessionID);
+      const spent = directWriteBudget.get(event.sessionID);
+      const budgetSpent =
+        spent !== undefined &&
+        spent.prompt === scope &&
+        spent.files.size >= DIRECT_WRITE_BUDGET &&
+        Date.now() - spent.at <= BURST_DIRECT_WRITE_WINDOW_MS;
+      const message = burstWorkerAssignmentError(
+        typeof input?.prompt === "string" ? input.prompt : "",
+        budgetSpent ? 1 : 2,
+      );
       if (message !== null) throw new Error(message);
       return;
     }
@@ -653,6 +1137,7 @@ export async function registerBurstAgents(
         { action: "external_directory", resource: "*", effect: "allow" },
         { action: "subagent", resource: "*", effect: "deny" },
         { action: "question", resource: "*", effect: "deny" },
+        { action: BURST_WAIT_TOOL, resource: "*", effect: "deny" },
       ]);
     });
 
@@ -671,10 +1156,26 @@ export async function registerBurstAgents(
       appendRules(agent, [
         { action: "subagent", resource: "*", effect: "deny" },
         { action: "question", resource: "*", effect: "deny" },
+        { action: BURST_WAIT_TOOL, resource: "*", effect: "deny" },
       ]);
     });
   });
 
+  // The wait tool is an enhancement on top of the agents: a host that cannot
+  // add tools must not take the whole feature down with it.
+  try {
+    await registerBurstWaitTool(ctx);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.warn(`[Burst Mode]: Could not register \`${BURST_WAIT_TOOL}\` (${detail}); the agents still run.`);
+  }
+  // Same for the `subagent` description patch: advisory wording, never fatal.
+  try {
+    await registerBurstSubagentGuidance(ctx);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.warn(`[Burst Mode]: Could not annotate the \`subagent\` tool (${detail}); the note still applies.`);
+  }
   await registerBurstGuards(ctx, config);
   return model;
 }
@@ -703,11 +1204,10 @@ export function createPrimarySessionResolver(ctx: BurstContext): (sessionID: str
 }
 
 /**
- * The per-request note that advertises the agents. It tells the main agent to
- * launch independent assignments together and to wait for the report that
- * matters (the host posts `<background-result kind="subagent">` and wakes the
- * parent), while keeping the file-ownership rules the previous `burst` tool
- * enforced.
+ * The per-request note that advertises the agents and the direct-work budget.
+ * It tells the main agent to group reads and writes into a plan, delegate the
+ * groups concurrently, keep only small single-file work, and poll with
+ * `burst_wait` instead of ending the turn.
  */
 export function buildBurstNote(config: BurstConfig, taskType?: string): string {
   const kind = taskType?.trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -719,19 +1219,22 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
   const enforcement =
     config.enforce === "off"
       ? "Enforcement is off: these rules are advisory, so make the delegation choice yourself."
-      : "Enforcement is on, but only for `subagent` calls: a main session may launch the two Burst agents (plus safety agents such as `document-reviewer`); a legacy `task` call is refused. A `burst-worker` launch needs at least two paths under a `Files:` line. The main session's own `read`, `shell`, `edit`, `write`, `patch`, `grep`, `glob`, `semantic_search` and `list` calls are not blocked, so read and edit directly when that is faster.";
+      : config.enforce === "writes"
+        ? "Enforcement blocks a direct edit to a second file and any `patch`; a broad search is still your choice. A `burst-worker` launch needs at least two paths under a `Files:` line (a one-file worker once the direct budget is spent)."
+        : "Enforcement blocks a broad `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed), a direct edit to a second file, and any `patch`. A `burst-worker` launch needs at least two paths under a `Files:` line; once the direct budget is spent, a one-file worker is allowed so the remaining path still has an owner. A file owned by a live worker is refused in every mode.";
   return [
     "## Burst Mode",
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
-    "Launch them with the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Burst Mode holds the turn open while children run (an `experimental.idle` wait on the pending children), so never end your turn just because a subagent was launched, and do not poll, sleep in prose or repeat the child's work; each `<background-result>` arrives when a child reports.",
-    "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate.",
-    "Reuse the `sessionID` a launch returned to send that child a follow-up instead of relaunching an identical assignment.",
-    `- Exploration (default): launch \`${BURST_EXPLORE_AGENT}\` before a repo-wide \`grep\`/\`glob\`/\`semantic_search\` or a multi-file read, including every "where is this handled" question. Do not investigate broadly in the main context when the explorer can return \`path:line\` findings; read a single named file directly only when the next step already names it.`,
-    `- Implementation: use \`${BURST_WORKER_AGENT}\` only when the change touches at least two files; a single-file edit is faster in the main session and a one-file worker launch is refused. Fix the types, function signatures, naming conventions and example to follow before delegating, list every path it owns under a \`Files:\` line, and put the precise change in the prompt, the pattern to mirror under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`.`,
-    "- A file may belong to only one live worker. Never assign the same path to two `burst-worker` calls in flight; sequence workers that would share a path. The host blocks edits outside a worker's `Files:` list and edits to a path another live worker owns.",
+    "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session is for small adjustments, not the bulk of the work.",
+    `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
+    `**Writes:** use \`${BURST_WORKER_AGENT}\` for any change that touches at least two files. Fix the types, function signatures, naming conventions and example first; list every path it owns under a \`Files:\` line and put the precise change in the prompt, the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`. Keep in the main session only a small single-file edit.`,
+    "**Launch:** use the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
+    "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
+    "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
+    "Do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
     `- ${limit}`,
     `- ${enforcement}`,
-    "Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary.",
+    "The main session's direct budget is one small single-file adjustment per user prompt, and it resets on the next prompt; reads stay to files the next step already names, one at a time, so any work that spans a second file belongs in a worker. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary.",
   ].join("\n");
 }
 
@@ -758,40 +1261,6 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
   // plugin setup, so a resumed child that stops again cannot loop the nudge.
   const nudgedChildren = new Set<string>();
   type BurstChild = { id: string; agent: string };
-
-  /** A tool failure observed in a transcript, with the tool that produced it. */
-  type TranscriptFailure = { tool: string; message: string };
-
-  /**
-   * Read a child transcript and split the tail after its last user message into
-   * prose (the agent's report) and the tool failures in that same tail. The
-   * message/part filters mirror the nudge hook, so both paths agree on what
-   * counts as the assignment's output. The caller must fail open: a read
-   * failure is reported by the caller, not thrown here.
-   */
-  const readChildTranscript = async (
-    sessionID: string,
-  ): Promise<{ text: string; failures: TranscriptFailure[] }> => {
-    const messages = await ctx.session.context({ sessionID });
-    // Only the tail after the last user message is this assignment's output.
-    let lastUserIndex = -1;
-    messages.forEach((message, index) => {
-      if (message.type === "user") lastUserIndex = index;
-    });
-    const text: string[] = [];
-    const failures: TranscriptFailure[] = [];
-    for (const message of messages.slice(lastUserIndex + 1)) {
-      if (message.type !== "assistant") continue;
-      for (const part of message.content) {
-        if (part.type === "text") {
-          if (part.text.length > 0) text.push(part.text);
-        } else if (part.type === "tool" && part.state.status === "error") {
-          failures.push({ tool: part.name, message: part.state.error.message });
-        }
-      }
-    }
-    return { text: text.join("\n"), failures };
-  };
 
   /** The child session a background entry represents, if it is a Burst subagent. */
   const burstChildOf = (background: unknown): BurstChild | undefined => {
@@ -825,7 +1294,7 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
         "Burst subagent(s) are still running:",
         ...children.map((child) => `  - \`${child.id}\` (${child.agent})`),
         "",
-        "Do not end this turn while they run: Burst Mode holds it open with an `experimental.idle` wait on the pending children, and the parent wakes with each `<background-result>` when one reports.",
+        "Do not end this turn while they run: call `burst_wait` to sleep and poll them. Burst Mode also holds the turn open with an `experimental.idle` wait on the pending children, and the parent wakes with each `<background-result>` when one reports.",
         "Inspect each child's exact error through its `subagent` sessionID before retrying, and do not launch a duplicate.",
         "Continue once the results arrive, or report the blocker if a child cannot finish.",
       ].join("\n");
@@ -859,7 +1328,7 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
         const targets = outcome.kind === "timeout" ? children : [outcome.child];
         for (const child of targets) {
           try {
-            const transcript = await readChildTranscript(child.id);
+            const transcript = await readBurstChildTranscript(ctx, child.id);
             hasProse.push(transcript.text.trim().length > 0);
             for (const failure of transcript.failures) {
               if (transcript.text.includes(failure.message)) continue;
@@ -942,9 +1411,9 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
       // tail after the last user message. A read failure is not a stop signal,
       // so it is reported in the nudge instead of being swallowed.
       let report: string;
-      let failures: TranscriptFailure[];
+      let failures: BurstTranscriptFailure[];
       try {
-        const transcript = await readChildTranscript(session.id);
+        const transcript = await readBurstChildTranscript(ctx, session.id);
         report = transcript.text;
         failures = transcript.failures;
       } catch (error) {

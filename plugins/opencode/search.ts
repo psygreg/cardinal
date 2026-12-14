@@ -12,6 +12,10 @@ import {
   USER_MEMORY_TOOL,
 } from "./decision";
 
+// `burst_wait` is the Burst Mode polling tool registered by burst.ts. It stays
+// in the always-visible core so the poll loop never pays for a tool-search round
+// trip; keep this literal in sync with `BURST_WAIT_TOOL` there.
+
 // Tool search replaces schema filtering with on-demand discovery. Every tool
 // that is not part of the small always-visible core keeps its name but carries
 // a one-token description stub and a deliberately non-empty placeholder input
@@ -61,6 +65,7 @@ export const TOOL_SEARCH_CORE = new Set<string>([
   "search",
   "task",
   "subagent",
+  "burst_wait",
   SKILL_TOOL,
   "question",
   CONFIDENCE_TOOL,

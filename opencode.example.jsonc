@@ -26,12 +26,14 @@
     //
     // The `burst` block enables Burst Mode: work and multi-step-job
     // conversations get `burst-explore` (read-only) and `burst-worker` (file
-    // edits) as native subagents, launched through the host's `subagent` tool
-    // so several assignments run concurrently. It is off until the block
-    // exists; setting `provider` turns it on automatically, and
-    // `"enabled": true` without a provider reuses the main session model.
-    // `multiLimit` must be a positive integer; an invalid value is ignored with
-    // a warning and the main agent sizes each burst itself.
+    // edits) as native subagents. The main agent plans and groups its reads and
+    // writes, launches each group through the host's `subagent` tool so several
+    // assignments run concurrently, and polls them with `burst_wait` instead of
+    // ending its turn. It is off until the block exists; setting `provider`
+    // turns it on automatically, and `"enabled": true` without a provider reuses
+    // the main session model. `multiLimit` must be a positive integer; an
+    // invalid value is ignored with a warning and the main agent sizes each
+    // burst itself.
     //   provider     opencode-go | openrouter. The subagent model is resolved
     //                from that provider id in the host catalog; opencode-go
     //                also accepts the account's "opencode" provider id.
@@ -42,14 +44,17 @@
     //   multiLimit   optional cap on concurrent explorer subagents; a further
     //                explorer launch is refused until one reports. File workers
     //                are limited by the one-worker-per-file rule instead.
-    //   enforce      strict (default) and the legacy "writes" alias both apply
-    //                only the delegation policy, never a write/search block:
-    //                "off" makes the delegation rules advisory. While enforcing,
-    //                `subagent` may open only burst-explore or burst-worker
-    //                (plus the document-reviewer and image-scrubber safety
-    //                agents); the main session keeps its own edit/write/patch
-    //                and broad search tools, and a one-file worker launch is
-    //                refused. The legacy task tool is refused.
+    //   enforce      strict (default) keeps broad search and multi-file edits in
+    //                the Burst agents: a broad grep/glob/semantic_search, a
+    //                direct edit to a second file and every patch are refused in
+    //                the main session (a grep with a file path is allowed, so a
+    //                one-file check stays direct). "writes" keeps only the
+    //                single-file write budget; "off" leaves the rules advisory.
+    //                In every mode, `subagent` may open only burst-explore or
+    //                burst-worker (plus the document-reviewer and image-scrubber
+    //                safety agents), a one-file worker launch is refused, a path
+    //                owned by a live worker is refused, and the legacy task tool
+    //                is refused.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -175,26 +180,29 @@
     },
 
     // Burst Mode: work and multi-step-job conversations get native
-    // `burst-explore` and `burst-worker` subagents. The main agent launches
-    // them with the `subagent` tool, which returns immediately, so independent
-    // exploration and file work runs concurrently; explorers report path:line
-    // findings and workers edit only their assigned files. Add this block to
-    // the entry above to enable it. `model` is optional (cheapest paid
-    // tool-capable model of the provider is used) and `multiLimit` caps
-    // how many explorer subagents may be in flight; workers follow the
-    // one-worker-per-file rule.
-    // With the default `enforce: "strict"` (or the legacy `"writes"` alias) only
-    // the delegation policy is enforced: `subagent` may open only these two
-    // agents or a safety agent, a one-file worker launch is refused, and
-    // workers are limited to their assigned files — the main session keeps its
-    // own edit/write/patch and broad search tools, though it is strongly
-    // advised to use `burst-explore` for broad searches and `burst-worker` only
-    // for assignments that own at least two files. The turn stays open while
-    // the children run (an `experimental.idle` wait, whose 10-minute synthetic
-    // resume names the child ids and relays the child-transcript errors when
-    // it can read them, or the reason a transcript could not be read), and
-    // each child must report an `## Errors` section with the exact failed
-    // command/path, the exit code when the tool reports one and the full
+    // `burst-explore` and `burst-worker` subagents. The main agent plans first,
+    // groups the reads and writes it needs, and launches one independent group
+    // per `subagent` call; each call returns immediately, so the groups run
+    // concurrently. It then calls `burst_wait` to sleep and poll them, which
+    // reports running/reported/failed/stopped children with their last activity
+    // and exact transcript errors, so the agent does not end its turn, poll in
+    // prose or repeat a child's work. Explorers report path:line findings;
+    // workers edit only their assigned files. Add this block to the entry above
+    // to enable it. `model` is optional (cheapest paid tool-capable model of the
+    // provider is used) and `multiLimit` caps how many explorer subagents may
+    // be in flight; workers follow the one-worker-per-file rule.
+    // With the default `enforce: "strict"` the main session cannot fall back to
+    // broad searching or multi-file editing: a broad grep/glob/semantic_search,
+    // a direct edit to a second file and every patch are refused (a grep
+    // with a file path is allowed). "writes" keeps only the single-file write
+    // budget; "off" leaves the rules advisory. `subagent` may open only these
+    // two agents or a safety agent, a one-file worker launch is refused, and a
+    // path owned by a live worker is refused in every mode. The turn stays open
+    // while the children run (an `experimental.idle` wait, whose 10-minute
+    // synthetic resume names the child ids and relays the child-transcript
+    // errors when it can read them, or the reason a transcript could not be
+    // read), and each child must report an `## Errors` section with the exact
+    // failed command/path, the exit code when the tool reports one and the full
     // error text.
     // {
     //   "package": "psygreg/cardinal",
