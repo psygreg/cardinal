@@ -1,137 +1,144 @@
+import { Agent, Model } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
-// Burst Mode: fan a work or multi-step job out to cheaper subagent sessions.
-//
-// The main agent keeps ownership of the plan, the type/interface decisions and
-// the final review. Explorer subagents only read the repository and report
-// file:line findings; worker subagents edit the files they were assigned, with
-// at most one live worker per file, so two workers can never race on a path.
+// Burst Mode: expose two native subagents to work and multi-step-job
+// conversations. The main agent launches them with the host's `subagent` tool,
+// which returns as soon as a child session starts, so independent assignments
+// run concurrently instead of waiting behind one aggregate tool call.
 //
 // The feature is activated from the `burst` block of the plugin options. A
-// configured provider enables it automatically; `enabled: true` without a
-// provider falls back to the main session's model. Without either, the module
-// registers nothing and the main agent keeps working alone.
+// configured provider pins the cheapest paid tool-capable chat model on the
+// subagents; without one they inherit the main session's model.
+export const BURST_EXPLORE_AGENT = "burst-explore";
+export const BURST_WORKER_AGENT = "burst-worker";
 
-export const BURST_TOOL = "burst";
 export const BURST_PROVIDERS = ["opencode-go", "openrouter"] as const;
-
 export type BurstProvider = (typeof BURST_PROVIDERS)[number];
-export type BurstKind = "explore" | "work";
 export type BurstContext = Plugin.Context;
 
-type AgentInfo = Awaited<ReturnType<BurstContext["agent"]["list"]>>["data"][number];
 type ModelInfo = Awaited<ReturnType<BurstContext["model"]["list"]>>["data"][number];
-type SessionMessage = Awaited<ReturnType<BurstContext["session"]["context"]>>[number];
 
-/** Resolved `burst` plugin options. `model` stays empty for "cheapest advertised". */
+/** Resolved `burst` plugin options. `model` stays empty for "cheapest paid". */
 export interface BurstConfig {
   enabled: true;
   provider?: BurstProvider;
-  model: string;
+  model?: string;
   multiLimit?: number;
 }
 
-export interface BurstItem {
-  kind: BurstKind;
-  prompt: string;
-  description?: string;
-  agent?: string;
-  files: string[];
-  /** Work items: the example to mirror, the code to leave alone, the check to run. */
-  example?: string;
-  leaveAlone?: string;
-  check?: string;
+export interface BurstModel {
+  providerID: string;
+  id: string;
 }
 
-export interface BurstAgentSpec {
-  /** Position in the burst, so the report keeps the caller's input order. */
-  index: number;
-  kind: BurstKind;
-  /** Unset when the host gave no usable agent catalog; the host default is used. */
-  agent?: string;
-  description: string;
-  prompt: string;
-  files: string[];
-}
+export const BURST_EXPLORE_DESCRIPTION =
+  "Read-only Burst Mode explorer. Use only when the system prompt advertises Burst Mode. Launch one per independent question; several can run at once, and each returns compact `path:line` findings.";
 
-export interface BurstAgentResult {
-  index: number;
-  kind: BurstKind;
-  agent: string;
-  description: string;
-  sessionID: string;
-  status: "completed" | "failed";
-  summary: string;
-  files: string[];
-  error?: string;
-}
+export const BURST_WORKER_DESCRIPTION =
+  "Burst Mode implementation worker. Use only when the system prompt advertises Burst Mode. Launch one per independent file group after fixing the types and signatures yourself; list owned paths under `Files:` in the prompt and never share a path between live workers.";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
-function asText(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
+- Work from the repository and answer exactly the question in the assignment. Follow the strongest useful lead until the question has an evidence-backed answer.
+- Do not edit, create, delete, move, stage or commit files. Use the shell only for read-only inspection.
+- Return a compact report for the main agent. In a Findings section, every claim carries a \`path:line\` (or \`path:start-end\`) reference with a one-line explanation. Name the searches or commands that produced the evidence when that helps the main agent verify it.
+- Report dead ends briefly so the main agent does not repeat them. Do not start other subagents.`;
 
-function normalizePath(path: string): string {
-  return path
-    .replace(/\\/g, "/")
-    .replace(/^\.?\/+/, "")
-    .replace(/\/{2,}/g, "/")
-    .replace(/\/+$/, "");
-}
+export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation worker.
+
+- The assignment lists the paths you own under a \`Files:\` line. Read each assigned file before editing. Edit only those paths; if the work needs another file, stop and report that instead of touching it. The host blocks editing tools outside your list, so never work around that with shell redirection or a script.
+- The main agent fixed the types, function signatures, naming conventions and example to follow. Follow that contract exactly and do not redesign the public surface on your own.
+- When the assignment has \`Example:\`, \`Leave alone:\` or \`Check:\` sections, mirror the example, leave the listed code untouched and run the named check.
+- Keep the diff minimal and local to the assignment. Never stage, commit, push, revert or rewrite unrelated changes.
+- After editing, run the lightest useful check. Fix failures caused by your changes; report checks you could not run and why.
+- Finish with what changed in each file, the exact check and its result, any risk, and anything the main agent must wire up or review. Do not start other subagents.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
- * absent or explicitly disabled. A provider enables the feature automatically;
- * an explicit `enabled: true` without a provider means "use the main model".
+ * absent or explicitly disabled, so nothing is registered in that case. A
+ * provider enables the feature automatically; `enabled: true` without a
+ * provider means the subagents inherit the main session's model.
  */
 export function resolveBurstConfig(
   raw: unknown,
-  warn: (message: string) => void = () => {},
+  warn: (message: string) => void = (message) => console.warn(`[Burst Mode]: ${message}`),
 ): BurstConfig | null {
-  if (!isRecord(raw)) return null;
-  if (raw.enabled === false) return null;
-  const provider = asText(raw.provider);
-  if (raw.enabled !== true && !provider) return null;
-  if (provider && !(BURST_PROVIDERS as readonly string[]).includes(provider)) {
-    warn(`Provider '${provider}' is not supported yet; use one of ${BURST_PROVIDERS.join(", ")}.`);
+  if (raw === undefined || raw === null || raw === false) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    warn("burst must be an object; ignoring it.");
     return null;
   }
-  const requestedLimit = typeof raw.multiLimit === "number" ? raw.multiLimit : Number.NaN;
-  const multiLimit = Number.isInteger(requestedLimit) && requestedLimit >= 1 ? requestedLimit : undefined;
-  if (raw.multiLimit !== undefined && multiLimit === undefined) {
-    warn("multiLimit must be a positive integer; the main agent will then size each burst itself.");
+  const options = raw as Record<string, unknown>;
+  if (options.enabled === false) return null;
+  let provider: BurstProvider | undefined;
+  if (options.provider !== undefined) {
+    if (typeof options.provider === "string" && (BURST_PROVIDERS as readonly string[]).includes(options.provider)) {
+      provider = options.provider as BurstProvider;
+    } else {
+      warn(`Unsupported burst.provider '${String(options.provider)}'; use one of ${BURST_PROVIDERS.join(", ")}.`);
+      return null;
+    }
   }
-  const model = asText(raw.model).toLowerCase();
-  return {
-    enabled: true,
-    ...(provider ? { provider: provider as BurstProvider } : {}),
+  if (options.enabled !== true && !provider) return null;
+  let model: string | undefined;
+  if (options.model !== undefined) {
+    const requested = typeof options.model === "string" ? options.model.trim() : "";
     // "auto" and "cheapest" mean the same as omitting the model, matching the
     // decision block's alias.
-    model: model === "auto" || model === "cheapest" ? "" : asText(raw.model),
-    ...(multiLimit === undefined ? {} : { multiLimit }),
+    if (requested && requested.toLowerCase() !== "auto" && requested.toLowerCase() !== "cheapest") model = requested;
+    else if (!requested) {
+      warn("burst.model must be a non-empty model id; using the cheapest paid model instead.");
+    }
+  }
+  let multiLimit: number | undefined;
+  if (options.multiLimit !== undefined) {
+    if (typeof options.multiLimit === "number" && Number.isInteger(options.multiLimit) && options.multiLimit > 0) {
+      multiLimit = options.multiLimit;
+    } else {
+      warn("multiLimit must be a positive integer; the main agent will then size each burst itself.");
+    }
+  }
+  if (model && !provider) {
+    // A model id means nothing without the provider that serves it: child
+    // sessions inherit the main conversation's model in that case.
+    warn("burst.model needs burst.provider to name its provider; ignoring it and using the main session's model.");
+    model = undefined;
+  }
+  return {
+    enabled: true,
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(multiLimit ? { multiLimit } : {}),
   };
 }
 
 /**
- * Burst Mode targets the two conversation types that actually fan out. The
- * verdict comes from the System One task-type tool; an unclassified
- * conversation keeps the tool available.
+ * Burst Mode targets the two conversation types that actually fan out. Mirrors
+ * the task-type gate used elsewhere, but stays local because `burst.ts` is a
+ * leaf module that must not import `decision.ts`.
  */
-export function burstTaskEligible(type: string | undefined): boolean {
-  return type === "work" || type === "multi-step";
+export function burstTaskEligible(taskType?: string): boolean {
+  if (!taskType) return true;
+  const kind = taskType.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  return kind === "work" || kind.startsWith("multi-step");
+}
+
+function price(model: ModelInfo): number {
+  const tier = model.cost[0];
+  if (!tier) return Number.POSITIVE_INFINITY;
+  return tier.input + tier.output;
 }
 
 /**
- * Cheapest model that can actually drive a coding subagent: a chat model whose
- * catalog entry enables tools and emits text. Ties break by model id so the
- * same catalog always resolves to the same choice. When no catalog entry carries
- * a price, the first usable model by id is taken so Burst still works on a host
- * that reports no cost data.
+ * Pick the cheapest enabled chat model that can actually drive a coding
+ * subagent: tools on, text output, and not deprecated. Free promotional models
+ * are skipped while a paid option exists — they are routinely rate-limited or
+ * withdrawn mid-session, which would strand an assignment — so the choice is the
+ * cheapest paid model. A catalog that reports no prices (a subscription
+ * provider, a self-hosted gateway) falls back to the first usable id by name,
+ * which keeps the result deterministic. Ties break by model id.
  */
-export function cheapestBurstModel(models: ReadonlyArray<ModelInfo>): { providerID: string; id: string } | undefined {
+export function cheapestBurstModel(models: ReadonlyArray<ModelInfo>): BurstModel | undefined {
   const usable = models.filter(
     (model) =>
       model.enabled &&
@@ -140,516 +147,419 @@ export function cheapestBurstModel(models: ReadonlyArray<ModelInfo>): { provider
       model.capabilities.tools &&
       model.capabilities.output.includes("text"),
   );
-  const priced = usable
-    .filter((model) => model.cost.length > 0)
-    .map((model) => ({
-      model,
-      price: model.cost.reduce((sum, cost) => sum + cost.input + cost.output, 0),
-    }))
+  const ranked = usable
+    .map((model) => ({ model, price: price(model) }))
     .sort((a, b) => a.price - b.price || a.model.modelID.localeCompare(b.model.modelID));
-  const chosen =
-    priced[0]?.model ??
-    [...usable].sort((a, b) => a.modelID.localeCompare(b.modelID))[0];
+  const paid = ranked.filter((entry) => Number.isFinite(entry.price) && entry.price > 0);
+  const chosen = (paid.length > 0 ? paid : ranked)[0]?.model;
   return chosen ? { providerID: chosen.providerID, id: chosen.modelID } : undefined;
 }
 
 const BURST_HOST_PROVIDER_IDS: Record<BurstProvider, ReadonlyArray<string>> = {
-  // The Go subscription is delivered through the signed-in OpenCode account,
-  // whose provider id is "opencode" in some hosts and "opencode-go" in others;
-  // the preset name is tried first and the account provider is the fallback.
-  "opencode-go": ["opencode-go", "opencode"],
   openrouter: ["openrouter"],
+  "opencode-go": ["opencode-go", "opencode"],
 };
 
 /**
- * Map the configured preset to the host provider id that actually carries the
- * models. The host catalog decides: the first candidate with chat models wins,
+ * Find the host provider that backs a Burst preset. The catalog id is preferred
  * and the preset name itself is the last resort so a pinned `burst.model` can
- * still be attempted when the catalog is unavailable.
+ * still be addressed when the provider is present but no model is advertised.
  */
 async function resolveBurstHostProvider(
   ctx: BurstContext,
   provider: BurstProvider,
 ): Promise<{ providerID: string; models: ReadonlyArray<ModelInfo> }> {
-  const candidates = BURST_HOST_PROVIDER_IDS[provider];
-  const catalog = await ctx.model
-    .list({ location: { directory: ctx.location.directory }, types: ["chat"] })
-    .catch(() => undefined);
-  const models = catalog?.data ?? [];
-  for (const id of candidates) {
-    const forProvider = models.filter((model) => model.providerID === id);
-    if (forProvider.length > 0) return { providerID: id, models: forProvider };
+  const { data } = await ctx.model.list();
+  for (const id of BURST_HOST_PROVIDER_IDS[provider]) {
+    const models = data.filter((model) => model.providerID === id);
+    if (models.length > 0) return { providerID: id, models };
   }
-  return { providerID: candidates[0], models: [] };
+  return { providerID: BURST_HOST_PROVIDER_IDS[provider][0], models: [] };
 }
 
 /**
- * Resolve the subagent model once per burst tool call. A configured provider
- * uses its explicit model, or the cheapest model that provider advertises in
- * the host catalog. Without a provider the main session's own model is reused.
+ * Resolve the model pinned on both Burst agents. No provider means no pin:
+ * child sessions inherit the main session's model. A configured provider
+ * resolves the cheapest paid tool-capable chat model unless `burst.model`
+ * names one.
  */
-export async function resolveBurstModel(
+export async function resolveBurstAgentModel(
   ctx: BurstContext,
   config: BurstConfig,
-  mainSessionID: string,
-): Promise<{ providerID: string; id: string; variant?: string }> {
-  if (!config.provider) {
-    const session = await ctx.session.get({ sessionID: mainSessionID });
-    if (!session.model) {
-      throw new Error("Could not read the main session's model; set burst.provider explicitly.");
-    }
-    return {
-      providerID: session.model.providerID,
-      id: session.model.id,
-      ...(session.model.variant ? { variant: session.model.variant } : {}),
-    };
-  }
+): Promise<BurstModel | undefined> {
+  if (!config.provider) return undefined;
   const host = await resolveBurstHostProvider(ctx, config.provider);
   if (config.model) return { providerID: host.providerID, id: config.model };
   const selected = cheapestBurstModel(host.models);
   if (!selected) {
     throw new Error(
-      `Found no enabled, tool-capable chat model for provider '${config.provider}' (host ids: ${BURST_HOST_PROVIDER_IDS[config.provider].join(", ")}). Configure that provider or set burst.model explicitly.`,
+      `Found no enabled, tool-capable chat model for provider '${config.provider}' (host ids: ${BURST_HOST_PROVIDER_IDS[
+        config.provider
+      ].join(", ")}). Configure that provider or set burst.model explicitly.`,
     );
   }
   return selected;
 }
 
-function availableSubagents(agents: ReadonlyArray<AgentInfo>): ReadonlyArray<AgentInfo> {
-  return agents.filter((agent) => agent.mode !== "primary" && !agent.hidden);
+function modelRef(model: BurstModel): Model.Ref {
+  return Model.Ref.parse(`${model.providerID}/${model.id}`);
 }
 
-function pickAgent(agents: ReadonlyArray<AgentInfo>, requested: string | undefined, kind: BurstKind): string | undefined {
-  const available = availableSubagents(agents);
-  if (requested) {
-    const match = available.find((agent) => agent.id === requested || agent.name === requested);
-    if (match) return match.id;
-    throw new Error(`Requested agent '${requested}', but no such subagent is available.`);
-  }
-  // An empty catalog means the host did not answer: let it pick its own default
-  // subagent instead of refusing to deploy at all.
-  if (available.length === 0) return undefined;
-  const byID = (id: string) => available.find((agent) => agent.id === id);
-  const preferred = kind === "explore" ? ["explore", "general"] : ["general", "build"];
-  for (const id of preferred) if (byID(id)) return id;
-  return available[0].id;
-}
+/* -------------------------------------------------------------------------- */
+/* Worker file ownership                                                       */
+/* -------------------------------------------------------------------------- */
 
-function messageText(message: SessionMessage): string {
-  if (message.type !== "assistant") return "";
-  return message.content
-    .filter((part): part is { type: "text"; text: string } => part.type === "text")
-    .map((part) => part.text)
-    .join("\n")
-    .trim();
-}
+const FILE_HEADING =
+  /^\s*(?:\*\*)?(?:Files|Assigned files|Owned files)(?:\*\*)?(?:\s*:\s*|$)/i;
+const SECTION_HEADING =
+  /^\s*(?:\*\*)?(?:Example|Leave alone|Check|Verification|Notes?|Constraints?|Acceptance|Report)(?:\*\*)?\s*:/i;
 
-/** Read the final assistant text of a child session. */
-export function burstResultText(messages: ReadonlyArray<SessionMessage>): string {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const text = messageText(messages[index]);
-    if (text) return text;
-  }
-  return "";
-}
-
-/** First provider error recorded in a child session, if any. */
-export function burstSessionError(messages: ReadonlyArray<SessionMessage>): string | undefined {
-  for (const message of messages) {
-    if (message.type !== "assistant" || !message.error) continue;
-    const text = asText(message.error.message);
-    if (text) return text;
-  }
-  return undefined;
-}
-
-/** Whether a report carries at least one `path:line` style reference. */
-export function hasLocationReferences(text: string): boolean {
-  return /(?:[\w.@/-]+\/)?[\w.@-]+\.[A-Za-z0-9]+:\d+/.test(text);
-}
-
-// One file, one worker: every path a work item lists is reserved, so a second
-// item cannot overlap it. A path belongs to at most one live worker across all
-// concurrent bursts in this process, keyed by repository root.
-const activeFileClaims = new Map<string, string>();
-
-// Files a worker actually writes, captured from edit/write tool calls in its
-// child session. Tracked only while that burst owns the session, so the map
-// never grows with finished bursts.
-const trackedWrites = new Map<string, Set<string>>();
-const EDIT_TOOL = /^(edit|write|multiedit|patch|apply_?patch|create_?file|str_?replace)/i;
-
-function writtenPath(input: unknown): string | undefined {
-  if (!isRecord(input)) return undefined;
-  for (const key of ["filePath", "file_path", "path", "file"]) {
-    const value = input[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return undefined;
-}
-
-function recordWrite(sessionID: string, tool: string, input: unknown, completed: boolean): void {
-  const files = trackedWrites.get(sessionID);
-  if (!files || !completed || !EDIT_TOOL.test(tool)) return;
-  const path = writtenPath(input);
-  if (path) files.add(normalizePath(path));
-}
-
-function startTracking(sessionID: string): void {
-  trackedWrites.set(sessionID, new Set());
-}
-
-/** What a worker actually wrote, relative to the repository root. */
-function collectWrites(sessionID: string, root: string): string[] {
-  const files = trackedWrites.get(sessionID);
-  trackedWrites.delete(sessionID);
-  if (!files) return [];
-  const prefix = `${normalizePath(root)}/`;
-  return [...files].map((file) => (file.startsWith(prefix) ? file.slice(prefix.length) : file)).sort();
-}
-
-export function burstFileClaims(item: { kind: BurstKind; files?: ReadonlyArray<string> }): string[] {
-  if (item.kind === "explore") return [];
-  return [...new Set((item.files ?? []).map(normalizePath).filter(Boolean))];
-}
-
-function parseItem(raw: unknown, index: number): BurstItem {
-  if (!isRecord(raw)) throw new Error(`Item ${index + 1} must be an object.`);
-  const kind = asText(raw.kind);
-  if (kind !== "explore" && kind !== "work") {
-    throw new Error(`Item ${index + 1} needs kind 'explore' or 'work'.`);
-  }
-  const prompt = asText(raw.prompt);
-  if (!prompt) throw new Error(`Item ${index + 1} needs a non-empty prompt.`);
-  const files = Array.isArray(raw.files)
-    ? raw.files.filter((file): file is string => typeof file === "string").map(normalizePath).filter(Boolean)
-    : [];
-  if (kind === "work" && files.length === 0) {
-    throw new Error(`Item ${index + 1} is a work item; assign at least one file.`);
-  }
-  const description = asText(raw.description);
-  const agent = asText(raw.agent);
-  const example = asText(raw.example);
-  const leaveAlone = asText(raw.leaveAlone);
-  const check = asText(raw.check);
-  return {
-    kind,
-    prompt,
-    files,
-    ...(description ? { description } : {}),
-    ...(agent ? { agent } : {}),
-    ...(example ? { example } : {}),
-    ...(leaveAlone ? { leaveAlone } : {}),
-    ...(check ? { check } : {}),
+/**
+ * Paths listed under the assignment's `Files:` heading, one per line or comma
+ * separated. Blank lines before the first path are tolerated; the list ends at
+ * the next blank line or upcoming section heading, so the rest of the prompt
+ * never becomes an owned path.
+ */
+export function parseAssignedFiles(prompt: string): string[] {
+  const lines = prompt.split(/\r?\n/);
+  const start = lines.findIndex((line) => FILE_HEADING.test(line));
+  if (start === -1) return [];
+  const files: string[] = [];
+  const add = (value: string) => {
+    for (const part of value.split(/[,;]/)) {
+      const path = part
+        .trim()
+        .replace(/^[-*+]\s*/, "")
+        .replace(/^\d+[.)]\s*/, "")
+        .replace(/^`|`$/g, "")
+        .trim();
+      if (path) files.push(path);
+    }
   };
-}
-
-function explorationPrompt(item: BurstItem, index: number, total: number): string {
-  return [
-    `[burst exploration ${index + 1}/${total}] You are an explorer subagent. Work read-only: do not edit files and do not run commands that change the repository.`,
-    `Task: ${item.prompt}`,
-    "Think independently of the other explorers: follow the strongest lead until the question is answered with evidence.",
-    "Return a compact summary for the main agent. In a Findings section, every claim carries `path:line` (or a tight `path:start-end` range) and a one-line explanation. Name the commands or searches that established the result and anything you could not verify.",
-  ].join("\n\n");
-}
-
-function workPrompt(item: BurstItem, index: number, total: number, root: string): string {
-  return [
-    `[burst work ${index + 1}/${total}] You are one worker subagent. You are the only agent allowed to touch the files assigned to you; do not edit any other path.`,
-    `Repository root: ${root}`,
-    `Assigned files: ${item.files.join(", ")}`,
-    "The main agent already fixed the types, function signatures, names and overall shape of this change. Follow that contract exactly. Do not redesign the public surface.",
-    `Changes expected:\n${item.prompt}`,
-    item.example ? `Follow this example:\n${item.example}` : "",
-    item.leaveAlone ? `Leave alone:\n${item.leaveAlone}` : "",
-    item.check
-      ? `Basic check to run:\n${item.check}`
-      : "After editing, run the lightest useful check on these files: the repository's `bun run check` when package.json defines it, otherwise `bunx tsc --noEmit` when a tsconfig exists, otherwise a syntax or import check.",
-    "Read every assigned file before editing. Keep diffs minimal and local; leave unrelated code, formatting and comments alone. Never commit, push, stage or revert work.",
-    "Fix failures that your own edits caused and report checks that cannot run.",
-    "Finish with: what changed in each file, the exact check command and its result, remaining risks, and anything the main agent must verify or wire up.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-export function buildBurstSpec(
-  item: BurstItem,
-  index: number,
-  total: number,
-  agent: string | undefined,
-  root: string,
-): BurstAgentSpec {
-  return {
-    index,
-    kind: item.kind,
-    ...(agent ? { agent } : {}),
-    description:
-      item.description ??
-      (item.kind === "explore"
-        ? `Explore: ${item.prompt.slice(0, 60)}`
-        : `Edit: ${item.files[0] ?? "assigned files"}`),
-    files: item.files,
-    prompt: item.kind === "explore" ? explorationPrompt(item, index, total) : workPrompt(item, index, total, root),
-  };
-}
-
-export function buildBurstNote(config: BurstConfig, taskType?: string): string {
-  const limit =
-    config.multiLimit === undefined
-      ? "There is no configured multiLimit: deploy as many independent explorers as the task can use well."
-      : `At most ${config.multiLimit} explorer subagent(s) run at once; further explorers are queued behind them. File workers run in parallel under the one-worker-per-file rule.`;
-  return [
-    "## Burst Mode",
-    `${taskType ? `This ${taskType} task qualifies` : "This conversation qualifies"} for Burst Mode. Use the \`${BURST_TOOL}\` tool whenever independent exploration or multi-file work can run in parallel. You remain the owner of the plan and the final review.`,
-    `- Exploration: call \`${BURST_TOOL}\` with one \`kind: "explore"\` item per independent question. Each explorer returns a summary whose findings carry \`path:line\` references; use those findings yourself instead of repeating the search.`,
-    `- Implementation: before delegating, fix the types, function signatures, naming conventions and the example to follow, and put what must be left alone in the item's \`prompt\`. Then call \`${BURST_TOOL}\` with \`kind: "work"\` items, listing in \`files\` every path that worker owns. In each item give the precise edits or writes expected, pass any example under \`example\`, pass exclusions under \`leaveAlone\`, and name the verification under \`check\`. Split by file when the changes are independent.`,
-    "- Never give the same file to two work items in one burst; the tool rejects the later overlapping assignment.",
-    `- ${limit}`,
-    "Review every returned summary yourself and inspect the changed files; do not blindly trust a subagent's report.",
-  ].join("\n");
-}
-
-const BURST_START_TIMEOUT_MS = 60_000;
-const BURST_START_POLL_MS = 150;
-// A busy child that produces no new transcript entry for this long is treated
-// as stalled, so a host wake-up loop cannot hang the tool forever.
-const BURST_STALL_TIMEOUT_MS = 15 * 60_000;
-
-async function waitForSession(ctx: BurstContext, sessionID: string, signal: AbortSignal): Promise<void> {
-  // The wait is raced against the abort signal: interrupting the child does not
-  // necessarily settle the host's completion wait, and a cancelled tool call
-  // must not hang the session. On abort the child is interrupted so an
-  // abandoned burst does not leave subagents burning tokens.
-  if (signal.aborted) {
-    await Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => undefined);
-    throw new Error("Burst cancelled.");
+  add(lines[start].replace(FILE_HEADING, ""));
+  for (const line of lines.slice(start + 1)) {
+    if (SECTION_HEADING.test(line)) break;
+    if (FILE_HEADING.test(line)) continue;
+    // Blank lines are tolerated before the first path but end the list after
+    // it, so prose below the list never becomes an owned path.
+    if (!line.trim()) {
+      if (files.length > 0) break;
+      continue;
+    }
+    add(line);
   }
-  let onAbort: () => void = () => {};
-  const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => {
-      void Promise.resolve(ctx.session.interrupt({ sessionID })).catch(() => undefined);
-      reject(new Error("Burst cancelled."));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try {
-    await Promise.race([Promise.resolve(ctx.session.wait({ sessionID })), aborted]);
-  } catch (error: unknown) {
-    if (signal.aborted) throw new Error("Burst cancelled.");
-    throw error;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-  if (signal.aborted) throw new Error("Burst cancelled.");
+  return [...new Set(files)];
+}
+
+/** Reduce both assignment and permission resources to a comparable path. */
+export function normalizeBurstPath(value: string): string {
+  let path = value.trim().replace(/^`|`$/g, "").replaceAll("\\", "/");
+  // Strip a location or other URI prefix, but keep a Windows drive.
+  path = path.replace(/^(?:local|workspace):/i, "");
+  const scheme = path.match(/^[A-Za-z][A-Za-z0-9+.-]+:(\/.*)$/);
+  if (scheme) path = scheme[1];
+  path = path.replace(/^\.\//, "").replace(/\/{2,}/g, "/");
+  return path.replace(/\/$/, "");
+}
+
+function isAbsolutePath(path: string): boolean {
+  return path.startsWith("/") || /^[A-Za-z]:\//.test(path);
 }
 
 /**
- * Wait for a child session to finish and return its transcript. A prompt is
- * queued, so the session can still look idle right after `prompt`: poll until
- * the child is busy, has answered, or has already finished, then wait for
- * completion. A child that never starts — or whose completion wake-up brings no
- * new turn — is reported instead of waiting forever.
+ * Compare a permission resource with one of the worker's assigned paths. Both
+ * are normally relative to the same location, so relative paths must match
+ * exactly; a suffix match is only used to bridge the relative/absolute pair.
  */
-async function settleSession(
-  ctx: BurstContext,
-  sessionID: string,
-  signal: AbortSignal,
-): Promise<ReadonlyArray<SessionMessage>> {
-  const started = Date.now();
-  let lastCount = -1;
-  let lastProgress = started;
-  for (;;) {
-    if (signal.aborted) throw new Error("Burst cancelled.");
-    const info = await ctx.session.get({ sessionID });
-    const messages = await ctx.session.context({ sessionID });
-    const busy = Boolean(info.time.busy);
-    const answered = messages.some((message) => message.type === "assistant" && messageText(message) !== "");
-    // A run is over when the child is idle and has ended with an outcome or
-    // produced a text answer. Reading while it is still busy would truncate a
-    // worker that is between tool calls, and a queued prompt briefly leaves the
-    // session idle with its user message already recorded, so message presence
-    // alone does not mean the run ended.
-    if (!busy && (info.outcome || answered)) return messages;
-    if (messages.length !== lastCount) {
-      lastCount = messages.length;
-      lastProgress = Date.now();
+function pathMatches(resource: string, assigned: string): boolean {
+  const left = normalizeBurstPath(resource);
+  const right = normalizeBurstPath(assigned);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  if (isAbsolutePath(left) === isAbsolutePath(right)) return false;
+  return left.endsWith(`/${right}`) || right.endsWith(`/${left}`);
+}
+
+function timestampMillis(value: unknown): number | undefined {
+  if (typeof value === "number") return value;
+  if (value instanceof Date) return value.getTime();
+  const millis = (value as { epochMilliseconds?: unknown } | undefined)?.epochMilliseconds;
+  return typeof millis === "number" ? millis : undefined;
+}
+
+function isLiveBurstSession(time: { busy?: unknown; idle?: unknown } | undefined): boolean {
+  // A session with no idle mark has not reported back yet: it is either queued
+  // (just launched, no busy mark) or running. Either way it still owns its
+  // work, so both caps and the file lock treat it as live.
+  const idle = timestampMillis(time?.idle);
+  if (idle === undefined) return true;
+  const busy = timestampMillis(time?.busy);
+  return busy !== undefined && idle < busy;
+}
+
+/**
+ * Register the guards that make the subagent contract real instead of advisory:
+ * a worker may edit only the files named in its own assignment, two live
+ * workers cannot touch the same file, and `multiLimit` caps live explorers.
+ * Explorers are already read-only through their permission rules; the guard
+ * repeats the check so a loosened rule cannot silently turn them into writers.
+ */
+export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig): Promise<void> {
+  const assignments = new Map<string, ReadonlyArray<string>>();
+  const isPrimarySession = createPrimarySessionResolver(ctx);
+
+  /** Live children of a conversation that run one of the Burst agents. */
+  const liveChildrenOf = async (parentID: string | undefined, agent: string) => {
+    if (!parentID) return [];
+    const children = await ctx.session.list({ parentID }).catch(() => undefined);
+    return (children?.data ?? []).filter(
+      (child) => child.agent === agent && isLiveBurstSession(child.time),
+    );
+  };
+
+  // The assignment is the prompt the host gave the child, so read it back from
+  // the child's transcript instead of trusting a tool hook payload. A parsed
+  // list is cached because a worker's assignment never changes once it starts.
+  const assignedFiles = async (sessionID: string): Promise<ReadonlyArray<string>> => {
+    const cached = assignments.get(sessionID);
+    if (cached) return cached;
+    let files: string[] = [];
+    try {
+      const messages = await ctx.session.context({ sessionID });
+      files = parseAssignedFiles(
+        messages
+          .map((message) => (message.type === "user" ? message.text : ""))
+          .filter(Boolean)
+          .join("\n\n"),
+      );
+    } catch {
+      // An unreadable transcript fails closed below: no list, no edit.
+      files = [];
     }
-    if (busy) {
-      // The prompt is running; completion wakes the wait. Re-read the transcript
-      // afterwards, because a wait can also return while the queued prompt has
-      // not produced a turn yet. A pause between wake-ups avoids a hot loop on a
-      // host whose wait returns immediately.
-      if (Date.now() - lastProgress >= BURST_STALL_TIMEOUT_MS) {
+    if (files.length > 0) assignments.set(sessionID, files);
+    return files;
+  };
+
+  /** The editing tools all carry a path, so all are held to the contract. */
+  const isWriteAction = (action: string): boolean =>
+    action === "edit" || action === "write" || action === "patch";
+
+  // `multiLimit` has to be enforced at the tool call, not at permission time:
+  // the main agent issues several `subagent` calls in one turn, and their
+  // permission checks can all run before any child session exists. Calls for
+  // one conversation are serialized through a small promise chain and a
+  // reservation counter, so the second launch sees the first one's slot even
+  // before the host has created its session. The reservation is released when
+  // the launch call settles; from then on the live child session keeps the slot.
+  const explorerReservations = new Map<string, { count: number; at: number }>();
+  const explorerQueues = new Map<string, Promise<unknown>>();
+  const RESERVATION_TTL_MS = 30_000;
+  const serialized = async <T>(parentID: string, run: () => Promise<T>): Promise<T> => {
+    const previous = explorerQueues.get(parentID) ?? Promise.resolve();
+    const current = previous.then(run, run);
+    const settled = current.catch(() => undefined);
+    explorerQueues.set(parentID, settled);
+    // Keep the chain alive only while a launch is queued, so the map does not
+    // grow with every conversation the host opens.
+    void settled.then(() => {
+      if (explorerQueues.get(parentID) === settled) explorerQueues.delete(parentID);
+    });
+    return current;
+  };
+  const explorerCalls = new Set<string>();
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    if (event.tool !== "subagent" || config.multiLimit === undefined) return;
+    const input = event.input as { agent?: unknown } | undefined;
+    if (input?.agent !== BURST_EXPLORE_AGENT) return;
+    const limit = config.multiLimit;
+    await serialized(event.sessionID, async () => {
+      const live = await liveChildrenOf(event.sessionID, BURST_EXPLORE_AGENT);
+      const existing = explorerReservations.get(event.sessionID);
+      // A launch whose `execute.after` never arrived must not hold a slot for
+      // the rest of the conversation.
+      const reserved = existing && Date.now() - existing.at < RESERVATION_TTL_MS ? existing.count : 0;
+      if (live.length + reserved >= limit) {
         throw new Error(
-          `The subagent produced no progress for ${Math.round(BURST_STALL_TIMEOUT_MS / 60_000)} minutes; it was left running in ${sessionID}.`,
+          `Burst Mode keeps at most ${limit} explorer subagent${limit === 1 ? "" : "s"} in flight. ` +
+            `Wait for ${live[0]?.id ?? "the running explorer"} to report before launching another.`,
         );
       }
-      await waitForSession(ctx, sessionID, signal);
-      await new Promise((resolve) => setTimeout(resolve, BURST_START_POLL_MS));
-      continue;
-    }
-    if (Date.now() - started >= BURST_START_TIMEOUT_MS) {
-      // Idle without an outcome and without an answer: the prompt never ran.
-      return messages;
-    }
-    await new Promise((resolve) => setTimeout(resolve, BURST_START_POLL_MS));
-  }
-}
-
-function failedResult(spec: BurstAgentSpec, error: string, sessionID = ""): BurstAgentResult {
-  return {
-    index: spec.index,
-    kind: spec.kind,
-    agent: spec.agent ?? "default",
-    description: spec.description,
-    sessionID,
-    status: "failed",
-    summary: "",
-    files: [],
-    error,
-  };
-}
-
-async function deployOne(
-  ctx: BurstContext,
-  model: { providerID: string; id: string; variant?: string },
-  spec: BurstAgentSpec,
-  parentSessionID: string,
-  root: string,
-  signal: AbortSignal,
-): Promise<BurstAgentResult> {
-  let sessionID = "";
-  try {
-    if (signal.aborted) throw new Error("Burst cancelled before deployment.");
-    const child = await ctx.session.create({
-      parentID: parentSessionID,
-      title: `Burst ${spec.kind}: ${spec.description}`.slice(0, 120),
-      ...(spec.agent ? { agent: spec.agent } : {}),
-      model,
-      location: { directory: root },
+      explorerReservations.set(event.sessionID, { count: reserved + 1, at: Date.now() });
+      explorerCalls.add(event.id);
     });
-    sessionID = child.id;
-    startTracking(sessionID);
-    await ctx.session.prompt({ sessionID, text: spec.prompt });
-    const messages = await settleSession(ctx, sessionID, signal);
-    const error = burstSessionError(messages);
-    if (error) return failedResult(spec, error, sessionID);
-    if (!messages.some((message) => message.type === "assistant")) {
-      const outcome = await ctx.session.get({ sessionID }).then(
-        (info) => info.outcome,
-        () => undefined,
-      );
-      const reason =
-        outcome === "failed"
-          ? "The subagent run failed before producing an answer."
-          : outcome === "interrupted"
-            ? "The subagent run was interrupted before producing an answer."
-            : "The subagent stopped without a completed assistant turn.";
-      return failedResult(spec, `${reason} Open session ${sessionID} to see what happened.`, sessionID);
-    }
-    const summary = burstResultText(messages);
-    if (spec.kind === "explore") {
-      const warning =
-        summary && !hasLocationReferences(summary)
-          ? "⚠ This report carries no `path:line` reference; verify its claims before relying on them.\n\n"
-          : "";
-      return {
-        index: spec.index,
-        kind: spec.kind,
-        agent: spec.agent ?? "default",
-        description: spec.description,
-        sessionID,
-        status: "completed",
-        summary: `${warning}${summary || "(the subagent's final turn had no text; inspect the session)"}`,
-        files: [],
-      };
-    }
-    // A worker's report names the files it owns; the writes recorded through the
-    // tool hook show what it actually changed, and a path outside the assignment
-    // is called out so the main agent checks for collateral damage.
-    const written = collectWrites(sessionID, root);
-    const assigned = new Set(spec.files);
-    const outside = written.filter((file) => !assigned.has(file));
-    const files = written.length > 0 ? written : spec.files;
-    const strayed =
-      outside.length > 0
-        ? `\n\n⚠ Wrote outside the assignment: ${outside.join(", ")}`
-        : "";
-    return {
-      index: spec.index,
-      kind: spec.kind,
-      agent: spec.agent ?? "default",
-      description: spec.description,
-      sessionID,
-      status: "completed",
-      summary: `${summary || "(the subagent's final turn had no text; inspect the session)"}${strayed}`,
-      files,
-    };
-  } catch (error: unknown) {
-    if (sessionID) trackedWrites.delete(sessionID);
-    return failedResult(spec, error instanceof Error ? error.message : String(error), sessionID);
-  }
-}
-
-/** Run every spec, keeping at most `multiLimit` explorers in flight at once. */
-export async function runBurst(
-  ctx: BurstContext,
-  model: { providerID: string; id: string; variant?: string },
-  specs: ReadonlyArray<BurstAgentSpec>,
-  multiLimit: number | undefined,
-  parentSessionID: string,
-  root: string,
-  signal: AbortSignal,
-): Promise<BurstAgentResult[]> {
-  const results = new Map<number, BurstAgentResult>();
-  const queue = specs.filter((spec) => spec.kind === "explore");
-  const workers = specs.filter((spec) => spec.kind === "work");
-  const lanes = Math.min(Math.max(1, multiLimit ?? queue.length), queue.length);
-  const runExplorer = async (): Promise<void> => {
-    for (;;) {
-      const spec = queue.shift();
-      if (!spec || signal.aborted) return;
-      results.set(spec.index, await deployOne(ctx, model, spec, parentSessionID, root, signal));
-    }
-  };
-  const tasks: Array<Promise<unknown>> = [];
-  for (let lane = 0; lane < lanes; lane += 1) tasks.push(runExplorer());
-  for (const spec of workers) {
-    tasks.push(
-      deployOne(ctx, model, spec, parentSessionID, root, signal).then((result) => {
-        results.set(spec.index, result);
-      }),
-    );
-  }
-  await Promise.all(tasks);
-  // An aborted burst leaves queued explorers unrun; report them as failed so
-  // the main agent knows which assignments still need doing.
-  return specs.map(
-    (spec) =>
-      results.get(spec.index) ??
-      failedResult(spec, signal.aborted ? "Burst cancelled before this item ran." : "Subagent produced no result."),
-  );
-}
-
-function formatResults(results: readonly BurstAgentResult[], config: BurstConfig): string {
-  const done = results.filter((result) => result.status === "completed").length;
-  const limit = config.multiLimit === undefined ? "unlimited" : String(config.multiLimit);
-  const blocks = results.map((result) => {
-    const header = `${result.index + 1}. ${result.kind} · ${result.agent} · ${result.description}`;
-    if (result.status === "failed") {
-      const session = result.sessionID ? `\nSession: ${result.sessionID}` : "";
-      return `### ${header}\n**Failed:** ${result.error ?? "unknown error"}${session}`;
-    }
-    const session = result.sessionID ? `\nSession: ${result.sessionID}` : "";
-    const files = result.files.length > 0 ? `\nFiles: ${result.files.join(", ")}` : "";
-    return `### ${header}${files}${session}\n\n${result.summary}`;
   });
-  return [
-    `[${BURST_TOOL}] ${done}/${results.length} subagent(s) completed (multiLimit: ${limit}).`,
-    "Review these reports before continuing: the summaries are the subagents' own claims, so inspect their changed files yourself.",
-    ...blocks,
-  ].join("\n\n");
+
+  await ctx.tool.hook("execute.after", (event) => {
+    if (event.tool !== "subagent" || !explorerCalls.delete(event.id)) return;
+    const existing = explorerReservations.get(event.sessionID);
+    if (!existing || existing.count <= 1) explorerReservations.delete(event.sessionID);
+    else explorerReservations.set(event.sessionID, { count: existing.count - 1, at: existing.at });
+  });
+
+  // A permission event normally names the calling agent; fall back to the
+  // session record so a host that omits it cannot bypass the Burst rules.
+  const agentOf = async (event: { agent?: string; sessionID: string }): Promise<string | undefined> => {
+    if (event.agent) return event.agent;
+    const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+    return session?.agent ?? undefined;
+  };
+
+  await ctx.permission.hook("evaluate", async (event) => {
+    const agent = await agentOf(event);
+    const burstAgent = agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT;
+
+    // A Burst agent finishes the assignment it was given, and only the main
+    // conversation may start one. Other subagent launches keep the host's
+    // normal rules.
+    if (event.action === "subagent") {
+      const targetsBurst = event.resources.some(
+        (resource) => resource === BURST_EXPLORE_AGENT || resource === BURST_WORKER_AGENT,
+      );
+      if (!targetsBurst) return;
+      if (burstAgent) {
+        event.effect = "deny";
+        event.message = "Burst subagents cannot start other subagents; finish the assignment you were given.";
+        return;
+      }
+      if (!(await isPrimarySession(event.sessionID))) {
+        event.effect = "deny";
+        event.message = "Burst subagents are available only in a main conversation, not from a child session.";
+      }
+      return;
+    }
+
+    if (!isWriteAction(event.action)) return;
+
+    if (agent === BURST_EXPLORE_AGENT) {
+      event.effect = "deny";
+      event.message = "Burst explorers are read-only. Report the change instead of making it.";
+      return;
+    }
+    if (agent !== BURST_WORKER_AGENT) return;
+
+    const files = await assignedFiles(event.sessionID);
+    if (files.length === 0) {
+      event.effect = "deny";
+      event.message =
+        "Burst worker has no `Files:` list in its assignment. Report the needed change instead of editing, or ask the main agent to relaunch with the owned paths.";
+      return;
+    }
+    const outside = event.resources.find((resource) => !files.some((file) => pathMatches(resource, file)));
+    if (outside !== undefined) {
+      event.effect = "deny";
+      event.message = `Burst worker may edit only its assigned files. \`${outside}\` is not under the assignment's Files list (${files.join(", ")}).`;
+      return;
+    }
+
+    // Refuse a path another live worker owns, so two writers never race.
+    const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+    if (!session?.parentID) return;
+    const others = await liveChildrenOf(session.parentID, BURST_WORKER_AGENT);
+    for (const sibling of others) {
+      if (sibling.id === event.sessionID) continue;
+      const other = await assignedFiles(sibling.id);
+      const conflict = event.resources.find((resource) => other.some((file) => pathMatches(resource, file)));
+      if (conflict === undefined) continue;
+      event.effect = "deny";
+      event.message = `Burst worker ${sibling.id} is still working on \`${conflict}\`. Wait for its report before editing the same path.`;
+      return;
+    }
+  });
+}
+
+/**
+ * Append rules that are not already present. A transform can run more than
+ * once (for example after the host reloads agents), and duplicate rules would
+ * otherwise accumulate on every pass.
+ */
+function appendRules(
+  agent: { permissions: Array<{ action: string; resource: string; effect: string }> },
+  rules: ReadonlyArray<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>,
+): void {
+  for (const rule of rules) {
+    const exists = agent.permissions.some(
+      (current) =>
+        current.action === rule.action && current.resource === rule.resource && current.effect === rule.effect,
+    );
+    if (!exists) agent.permissions.push(rule);
+  }
+}
+
+/**
+ * Register the two Burst subagents. They are ordinary agents, not tools: the
+ * main agent launches them through the host's `subagent` tool, which starts a
+ * child session and returns immediately, so several can run concurrently.
+ */
+export async function registerBurstAgents(
+  ctx: BurstContext,
+  config: BurstConfig,
+): Promise<BurstModel | undefined> {
+  let model: BurstModel | undefined;
+  try {
+    model = await resolveBurstAgentModel(ctx, config);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[Burst Mode]: ${message} The subagents will inherit the main session's model.`);
+  }
+  const ref = model ? modelRef(model) : undefined;
+
+  await ctx.agent.transform((editor) => {
+    editor.update(BURST_EXPLORE_AGENT, (agent) => {
+      agent.name = Agent.Name.make("Burst Explorer");
+      agent.description = BURST_EXPLORE_DESCRIPTION;
+      agent.mode = "subagent";
+      agent.hidden = false;
+      // `instructions` is appended to the host's default prompt instead of
+      // replacing it, so the child keeps the runner's own guidance and also
+      // gets its role rules. Reserve `system` for agents that must fully own
+      // the prompt, which these do not.
+      agent.instructions = BURST_EXPLORE_INSTRUCTIONS;
+      if (ref) agent.model = ref;
+      else delete agent.model;
+      // Mirror the host's built-in `explore` policy: its permissive base list is
+      // overridden by a catch-all deny, then the read-only tools are allowed
+      // back. The permission guard repeats the write check so a later rule
+      // change cannot silently turn an explorer into a writer.
+      appendRules(agent, [
+        { action: "*", resource: "*", effect: "deny" },
+        { action: "shell", resource: "*", effect: "allow" },
+        { action: "grep", resource: "*", effect: "allow" },
+        { action: "glob", resource: "*", effect: "allow" },
+        { action: "webfetch", resource: "*", effect: "allow" },
+        { action: "websearch", resource: "*", effect: "allow" },
+        { action: "semantic_search", resource: "*", effect: "allow" },
+        { action: "read", resource: "*", effect: "allow" },
+        { action: "read", resource: "*.env", effect: "ask" },
+        { action: "read", resource: "*.env.*", effect: "ask" },
+        { action: "read", resource: "*.env.example", effect: "allow" },
+        { action: "external_directory", resource: "*", effect: "allow" },
+        { action: "subagent", resource: "*", effect: "deny" },
+        { action: "question", resource: "*", effect: "deny" },
+      ]);
+    });
+
+    editor.update(BURST_WORKER_AGENT, (agent) => {
+      agent.name = Agent.Name.make("Burst Worker");
+      agent.description = BURST_WORKER_DESCRIPTION;
+      agent.mode = "subagent";
+      agent.hidden = false;
+      agent.instructions = BURST_WORKER_INSTRUCTIONS;
+      if (ref) agent.model = ref;
+      else delete agent.model;
+      // Like the built-in `general` agent: a worker finishes its assignment
+      // instead of fanning out or asking the user. Its edit permissions stay
+      // whatever the configuration allows; the guard narrows them to the
+      // assignment's Files list.
+      appendRules(agent, [
+        { action: "subagent", resource: "*", effect: "deny" },
+        { action: "question", resource: "*", effect: "deny" },
+      ]);
+    });
+  });
+
+  await registerBurstGuards(ctx, config);
+  return model;
 }
 
 /**
@@ -657,9 +567,7 @@ function formatResults(results: readonly BurstAgentResult[], config: BurstConfig
  * child. Burst Mode only belongs in a main conversation: a child must finish
  * the assignment it was given, not fan out again.
  */
-export function createPrimarySessionResolver(
-  ctx: BurstContext,
-): (sessionID: string) => Promise<boolean> {
+export function createPrimarySessionResolver(ctx: BurstContext): (sessionID: string) => Promise<boolean> {
   const cache = new Map<string, boolean>();
   return async (sessionID: string) => {
     const cached = cache.get(sessionID);
@@ -677,201 +585,42 @@ export function createPrimarySessionResolver(
 }
 
 /**
+ * The per-request note that advertises the agents. It tells the main agent to
+ * launch independent assignments together and to wait for the report that
+ * matters (the host posts `<background-result kind="subagent">` and wakes the
+ * parent), while keeping the file-ownership rules the previous `burst` tool
+ * enforced.
+ */
+export function buildBurstNote(config: BurstConfig, taskType?: string): string {
+  const kind = taskType?.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  const label = kind === "work" ? "Work" : kind?.startsWith("multi-step") ? "Multi-step job" : taskType;
+  const limit =
+    config.multiLimit === undefined
+      ? "Launch as many independent explorers as the task can use well; they run concurrently."
+      : `Keep at most ${config.multiLimit} explorer subagent${config.multiLimit === 1 ? "" : "s"} in flight; another explorer launch is refused until one reports.`;
+  return [
+    "## Burst Mode",
+    `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
+    "Launch them with the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks.",
+    "Each child posts its reply to you as a `<background-result kind=\"subagent\">` message and wakes you when it finishes. If you need that report to decide the next step, end your response after the launches instead of polling, sleeping or repeating the child's work yourself; the message arrives and you continue with every child's progress preserved.",
+    "Reuse the `sessionID` a launch returned to send that child a follow-up instead of relaunching an identical assignment.",
+    `- Exploration: use \`${BURST_EXPLORE_AGENT}\` once per independent question. It works read-only and returns findings that carry \`path:line\` references, so use its map instead of re-running the search.`,
+    `- Implementation: fix the types, function signatures, naming conventions and example to follow before delegating. Use \`${BURST_WORKER_AGENT}\` and list every path it owns under a \`Files:\` line in the prompt; put the precise change in the prompt, the pattern to mirror under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`.`,
+    "- A file may belong to only one live worker. Never assign the same path to two `burst-worker` calls in flight; sequence workers that would share a path. The host blocks edits outside a worker's `Files:` list and edits to a path another live worker owns.",
+    `- ${limit}`,
+    "Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary.",
+  ].join("\n");
+}
+
+/**
  * Register the per-request Burst note on its own. The entry point uses it when
- * Burst is configured but System One orchestration is disabled, so the tool
- * still advertises itself in a main conversation.
+ * Burst is configured but System One orchestration is disabled, so the agents
+ * are available but the request is not classified.
  */
 export async function registerBurstNote(ctx: BurstContext, config: BurstConfig): Promise<void> {
   const isPrimarySession = createPrimarySessionResolver(ctx);
   await ctx.session.hook("context", async (event) => {
     if (!(await isPrimarySession(event.sessionID))) return;
     event.system.push({ type: "text", text: buildBurstNote(config) });
-  });
-}
-
-export async function registerBurstTool(ctx: BurstContext, config: BurstConfig): Promise<void> {
-  // One process-wide hook records which files each tracked child writes. It
-  // ignores every session Burst is not tracking, so unrelated conversations and
-  // their own edits are untouched.
-  try {
-    await ctx.tool.hook("execute.after", (event) => {
-      recordWrite(event.sessionID, event.tool, event.input, event.status === "completed");
-    });
-  } catch {
-    // Write tracking is best-effort: without the hook the report falls back to
-    // the assigned files instead of failing the burst.
-  }
-  await ctx.tool.transform((editor) => {
-    editor.add({
-      name: BURST_TOOL,
-      description:
-        "Burst Mode: deploy independent subagents in parallel. Use `explore` items to map code (each returns path:line findings) and `work` items to edit files after the main agent has fixed the types, signatures and conventions. Work items take `files` (owned paths), the precise changes in `prompt`, plus optional `example`, `leaveAlone` and `check`. A file may belong to only one work item; overlapping assignments are rejected. Every item runs in its own child session and the tool waits for all of them.",
-      input: {
-        type: "object",
-        properties: {
-          items: {
-            type: "array",
-            minItems: 1,
-            description: "Independent subagent assignments; work items must claim distinct files.",
-            items: {
-              type: "object",
-              properties: {
-                kind: { type: "string", enum: ["explore", "work"] },
-                prompt: {
-                  type: "string",
-                  description:
-                    "Complete, self-contained assignment. For work items: the precise edits/writes, the contract to follow, the example to follow, what to leave alone, and the check to run.",
-                },
-                description: { type: "string", description: "Short label shown in the burst report." },
-                files: {
-                  type: "array",
-                  items: { type: "string" },
-                  description:
-                    "Repository-relative paths owned by this worker. Required for work items; no path may appear in two items.",
-                },
-                agent: {
-                  type: "string",
-                  description: "Optional subagent id override; defaults to explore/general.",
-                },
-                example: {
-                  type: "string",
-                  description:
-                    "Work items: the existing code or pattern to mirror, as a path plus the excerpt, when consistency matters.",
-                },
-                leaveAlone: {
-                  type: "string",
-                  description:
-                    "Work items: files, exports, comments or behaviors that must not be touched by this edit.",
-                },
-                check: {
-                  type: "string",
-                  description:
-                    "Work items: the exact basic check to run after editing (for example `bun run check`); omit to let the worker pick the lightest useful one.",
-                },
-              },
-              required: ["kind", "prompt"],
-              additionalProperties: false,
-            },
-          },
-        },
-        required: ["items"],
-        additionalProperties: false,
-      },
-      execute: async (input: any, context: any) => {
-        const sessionID = String(context?.sessionID ?? "");
-        if (!sessionID) return { content: `[${BURST_TOOL}] Cannot identify the calling session.` };
-        try {
-          if ((await ctx.session.get({ sessionID })).parentID) {
-            return {
-              content: `[${BURST_TOOL}] Burst Mode runs from the main session only; finish this assignment yourself and report back.`,
-            };
-          }
-        } catch {
-          // The parent check is advisory: a failed read must not break the call.
-        }
-
-        const rawItems = Array.isArray(input?.items) ? (input.items as unknown[]) : [];
-        if (rawItems.length === 0) {
-          return {
-            content: `[${BURST_TOOL}] Pass at least one item, each with kind 'explore' or 'work' and a prompt.`,
-          };
-        }
-        let items: BurstItem[];
-        try {
-          items = rawItems.map(parseItem);
-        } catch (error: unknown) {
-          return { content: `[${BURST_TOOL}] ${error instanceof Error ? error.message : String(error)}` };
-        }
-
-        const root = ctx.location.directory;
-        // Every assigned file is reserved for exactly one worker. Claims are
-        // taken in input order, so the first item owns a path and any later
-        // item that lists it is rejected whole (no partial overlap).
-        const claimKey = (file: string) => `${root}\u0000${file}`;
-        const claims = new Map<string, number>();
-        const accepted: BurstItem[] = [];
-        const rejected: string[] = [];
-        items.forEach((item, index) => {
-          const files = burstFileClaims(item);
-          if (files.length === 0) {
-            accepted.push(item);
-            return;
-          }
-          const localOwner = files.find((file) => claims.has(claimKey(file)));
-          const liveOwner = files.find((file) => activeFileClaims.has(claimKey(file)));
-          const label = item.description ?? item.prompt.slice(0, 60);
-          if (localOwner) {
-            rejected.push(`- ${label} → ${localOwner} is already assigned to item ${claims.get(claimKey(localOwner))! + 1}; it was not deployed.`);
-            return;
-          }
-          if (liveOwner) {
-            rejected.push(`- ${label} → ${liveOwner} belongs to another running burst; it was not deployed.`);
-            return;
-          }
-          for (const file of files) claims.set(claimKey(file), index);
-          accepted.push(item);
-        });
-        if (accepted.length === 0) {
-          return {
-            content: `[${BURST_TOOL}] Nothing was deployed; every item overlaps a file another worker already owns.\n\n${rejected.join("\n")}`,
-          };
-        }
-
-        // Reserve the paths only while this burst runs; the finally block below
-        // releases them after every worker settles, even on an early error.
-        const reserved = accepted.flatMap((item) => burstFileClaims(item).map(claimKey));
-        for (const key of reserved) activeFileClaims.set(key, sessionID);
-
-        try {
-          let model: { providerID: string; id: string; variant?: string };
-          try {
-            model = await resolveBurstModel(ctx, config, sessionID);
-          } catch (error: unknown) {
-            return { content: `[${BURST_TOOL}] ${error instanceof Error ? error.message : String(error)}` };
-          }
-          let agents: ReadonlyArray<AgentInfo> = [];
-          try {
-            agents = (await ctx.agent.list()).data;
-          } catch {
-            // A catalog read failure only removes agent-name preference; the
-            // tool still deploys with the host's default subagent.
-          }
-          // An item whose requested agent does not exist is dropped instead of
-          // failing the whole burst, and its file claims are released at once.
-          const specs: BurstAgentSpec[] = [];
-          const skipped: string[] = [];
-          for (const item of accepted) {
-            try {
-              specs.push(
-                buildBurstSpec(item, specs.length, accepted.length, pickAgent(agents, item.agent, item.kind), root),
-              );
-            } catch (error: unknown) {
-              const label = item.description ?? item.prompt.slice(0, 60);
-              skipped.push(`- ${label} was not deployed: ${error instanceof Error ? error.message : String(error)}`);
-              for (const file of burstFileClaims(item)) activeFileClaims.delete(claimKey(file));
-            }
-          }
-          const notes = [...rejected, ...skipped];
-          if (specs.length === 0) {
-            return { content: `[${BURST_TOOL}] Nothing was deployed.\n\n${notes.join("\n")}` };
-          }
-
-          // A V2 tool context may not expose an abort signal; when it does, a
-          // cancelled burst interrupts its children instead of leaving them
-          // running. Otherwise the host's own tool interruption ends the call.
-          const signal: AbortSignal = context?.signal ?? new AbortController().signal;
-          const results = await runBurst(ctx, model, specs, config.multiLimit, sessionID, root, signal);
-          console.log(
-            `[Burst Mode]: ${specs.length} subagent(s) deployed on ${model.providerID}/${model.id}` +
-              `${config.multiLimit ? ` (multiLimit ${config.multiLimit})` : ""}.`,
-          );
-          return {
-            content: `${formatResults(results, config)}${notes.length > 0 ? `\n\n**Rejected**\n${notes.join("\n")}` : ""}`,
-          };
-        } finally {
-          for (const key of reserved) activeFileClaims.delete(key);
-        }
-      },
-    });
   });
 }

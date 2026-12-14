@@ -100,12 +100,11 @@ import {
   skillSuggestionLine,
 } from "./decision";
 import {
-  BURST_TOOL,
   buildBurstNote,
   burstTaskEligible,
   createPrimarySessionResolver,
+  registerBurstAgents,
   registerBurstNote,
-  registerBurstTool,
   resolveBurstConfig,
 } from "./burst";
 import type {
@@ -306,27 +305,38 @@ export default Plugin.define({
 
   async setup(ctx) {
     // ---- BURST MODE ----
-    // Burst Mode is independent of the System One endpoints: it only opens
-    // child sessions through the host. A configured provider enables it
-    // automatically; `enabled: true` without one reuses the main session's
-    // model. With neither, `burstConfig` stays null and nothing is registered,
-    // so the main agent keeps working alone.
+    // Burst Mode is independent of the System One endpoints: it registers two
+    // native subagents and lets the host's `subagent` tool open child sessions.
+    // A configured provider enables it automatically; `enabled: true` without
+    // one reuses the main session's model. With neither, `burstConfig` stays
+    // null and nothing is registered, so the main agent keeps working alone.
     const burstConfig = resolveBurstConfig((ctx.options as Record<string, unknown> | undefined)?.burst, (message) =>
       console.warn(`[Burst Mode]: ${message}`),
     );
+    let burstActive = false;
     if (burstConfig) {
-      console.log(
-        `[Burst Mode]: Enabled via ${burstConfig.provider ?? "the main session's model"}` +
-          `${burstConfig.model ? ` (${burstConfig.model})` : burstConfig.provider ? " (cheapest advertised model)" : ""}` +
-          `${burstConfig.multiLimit ? `, multiLimit ${burstConfig.multiLimit}` : ", no multiLimit"}.`,
-      );
-      await registerBurstTool(ctx, burstConfig);
+      try {
+        const resolved = await registerBurstAgents(ctx, burstConfig);
+        burstActive = true;
+        console.log(
+          `[Burst Mode]: Enabled via ${burstConfig.provider ?? "the main session's model"}` +
+            `${resolved ? ` (${resolved.providerID}/${resolved.id})` : ""}` +
+            `${burstConfig.multiLimit ? `, multiLimit ${burstConfig.multiLimit}` : ", no multiLimit"}.`,
+        );
+      } catch (error) {
+        // Agent registration is an enhancement: a host that rejects it must not
+        // take the session down with it.
+        console.warn(
+          `[Burst Mode]: Could not register the subagents (${error instanceof Error ? error.message : String(error)}); Burst Mode is off.`,
+        );
+      }
     }
+    const activeBurst = burstActive ? burstConfig : null;
 
     const config = resolveConfig((ctx.options ?? {}) as Record<string, unknown>);
     if (!config) {
       console.warn("[System One Orchestrator]: Missing 'decision.model' or 'decision.baseURL' in plugin options. Orchestration disabled.");
-      if (burstConfig) await registerBurstNote(ctx, burstConfig);
+      if (activeBurst) await registerBurstNote(ctx, activeBurst);
       return;
     }
     for (const warning of config.deprecations ?? []) {
@@ -1357,15 +1367,15 @@ export default Plugin.define({
       // Burst Mode only belongs in a main conversation: a subagent child must
       // finish the assignment it was given, not fan out again. The verdict is
       // cached per session, so this costs one host lookup per session.
-      const primarySession = burstConfig ? await isPrimarySession(event.sessionID) : false;
+      const primarySession = activeBurst ? await isPrimarySession(event.sessionID) : false;
       const workflowType = workflowTaskTypeBySession.get(event.sessionID);
       if (config.workflowTask) {
         if (workflowType) {
           event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
           // Burst Mode is advertised only for Work and Multi-step-job
           // conversations, so simple prompts keep the single-threaded flow.
-          if (burstConfig && primarySession && burstTaskEligible(workflowType)) {
-            event.system.push({ type: "text", text: buildBurstNote(burstConfig, workflowType) });
+          if (activeBurst && primarySession && burstTaskEligible(workflowType)) {
+            event.system.push({ type: "text", text: buildBurstNote(activeBurst, workflowType) });
           }
         } else if (onOpeningPrompt && openingPromptKey) {
           const workflowRequest = workflowTaskRequestBySession.get(event.sessionID);
@@ -1397,19 +1407,14 @@ export default Plugin.define({
         // An explicitly configured Burst Mode then advertises itself without the
         // type framing instead of staying invisible for the rest of the
         // conversation.
-        if (
-          !workflowType &&
-          (!onOpeningPrompt || hasAssistantOrTool) &&
-          burstConfig &&
-          primarySession
-        ) {
-          event.system.push({ type: "text", text: buildBurstNote(burstConfig) });
+        if (!workflowType && (!onOpeningPrompt || hasAssistantOrTool) && activeBurst && primarySession) {
+          event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
         }
-      } else if (burstConfig && primarySession) {
+      } else if (activeBurst && primarySession) {
         // Without the task-type classifier there is nothing to gate on, so an
         // explicitly configured Burst Mode advertises itself and the main agent
         // decides whether the request is work or a multi-step job.
-        event.system.push({ type: "text", text: buildBurstNote(burstConfig) });
+        event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
       }
 
       // ---- SUB-ROUTINE B2e: SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ----
@@ -1528,15 +1533,6 @@ export default Plugin.define({
         !workflowTaskAttemptedBySession.has(event.sessionID);
       if (!taskTypeToolVisible && event.tools) {
         delete event.tools[TASK_TYPE_TOOL];
-      }
-
-      // Burst Mode is a work/multi-step-job capability. Once the conversation
-      // is classified as Information, its tool is hidden along with its note,
-      // so a simple question is not offered a fan-out it does not need. An
-      // unclassified conversation keeps the tool available.
-      const burstVerdict = workflowTaskTypeBySession.get(event.sessionID);
-      if (burstConfig && burstVerdict && !burstTaskEligible(burstVerdict) && event.tools) {
-        delete event.tools[BURST_TOOL];
       }
     });
 

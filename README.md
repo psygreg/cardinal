@@ -6,7 +6,7 @@
 - **Confidence tool**: the plugin enforces a three-stage `systemone_check_confidence` sequence and injects the pending stage's note on **every model call**, not only the first one, so a tool continuation cannot bury it: call with `kind="plan"` before starting work, `kind="draft"` on the partial result before finalizing, and `kind="final"` on the exact deliverable. Each plan and draft stage runs at most one actual check; repeating an earlier stage returns its stored verdict, and an out-of-order call is answered locally with the stage that must come first, so the tool cannot become a polling loop. A final result may be revised and checked again, because delivering it is the goal; identical text keeps its verdict. After 2 failed final checks the tool stops checking and, through the platform `question` tool (or a plain-text question when that tool is unavailable), asks whether to keep going with 2 more attempts or stop and summarize what was accomplished and what issues remain; a stop refuses further checks for that request, and a new prompt grants a fresh round. Plans and drafts never open that gate. It grades the current plan, draft or final result against the user's request with typed `choice` coverage and quality questions (a legacy `noul` circularity question is used only when the backend cannot answer `choice`), combining coverage (complete/partial/missing) and quality (sound/weak/flawed for plans; strong/usable/weak for drafts and results), then returns CONTINUE, VERIFY, COMPLETE or RESTART. Plans and drafts use a lower bar than final results, and the composite is the weaker axis for a plan but the mean for a draft or final, so a plan with missing requirements is stopped while a strong result is not rejected for a legitimately partial summary. Together with the shell guardrail, it is the only remaining classifier path for safety
 - **Workflow task type**: on the first model call of a conversation's opening prompt the plugin asks the model to summarize the request in one sentence and call `systemone_task_type`. One typed `choice` question classifies it as Information (gather and present, no further action), Work (a small single-goal task that needs no plan) or Multi-step job (several dependent steps or deliverables, multiple files or areas, a new subsystem, or exploration plus implementation plus verification). The summary is asked to keep every distinct requirement, because a compressed goal hides the multiple steps. A Work verdict within 0.15 of Multi-step job is promoted to Multi-step job: an unplanned multi-step job strands the agent in a loop, while an over-planned small task still completes. The matching instruction payload is then injected on every model call of that conversation, and later prompts stay on the first classification because a conversation keeps one task type. The tool is hidden after the first tool call or follow-up prompt, so classification cannot be requested after work has started. Subagents do not classify, and a classifier failure simply leaves the conversation without a note (`workflowTask` option)
 - **Tiny local-model enhancer** (default on, `tinyEnhancer`): when the main model is served from a loopback/LAN endpoint, the plugin adds a compact task contract for code/terminal work, document writing, web research or tool use, leaves a short reminder on tool continuations, compacts history on **every model call** with a keep window sized to the model's real context, and extractively compresses long web/search/shell outputs with the embeddings model. Task routing uses embeddings first, then a lexical signal, with the typed decision model only as a guarded fallback. Remote models are never touched; `tinyEnhancer: false` disables the whole feature
-- **Burst Mode** (off until the `burst` block is present): Work and Multi-step-job conversations can fan out to cheaper subagents instead of having the main agent do every search and every file alone. Explorer items run read-only and return a compact report where each finding carries a `path:line` reference, so the main agent uses the map instead of repeating the search. Work items receive the types, signatures, naming conventions, example to follow, what to leave alone and the basic check the main agent fixed beforehand; each work item claims its files and a path belongs to at most one worker — in the burst and across concurrently running bursts — so two agents can never race on the same file. `burst.multiLimit` caps concurrent explorers, while workers run in parallel under that one-worker-per-file rule. A configured provider (`opencode-go` or `openrouter`) enables the feature automatically and the subagent model resolves to the cheapest enabled tool-capable text model unless `burst.model` names one; `"enabled": true` without a provider reuses the main session's model. Without any `burst` option nothing is registered and the main agent keeps working alone
+- **Burst Mode** (off until the `burst` block is present): Work and Multi-step-job conversations get two native subagents, `burst-explore` (read-only exploration) and `burst-worker` (file edits), registered through the host agent API. The main agent launches them with the native `subagent` tool, which starts a child session and returns immediately, so it can issue several independent assignments in one turn and keep working while they run concurrently; when it needs an assignment's findings it waits for that child's report while the others keep running, instead of blocking all of them behind one call. Explorers report a compact map where each finding carries a `path:line` reference, so the main agent uses the map instead of repeating the search. Workers receive the types, signatures, naming conventions, example to follow, what to leave alone and the basic check the main agent fixed beforehand; the assignment lists the paths the worker owns and a path belongs to only one live worker, so two workers never race on the same file. `burst.multiLimit` caps how many explorer subagents are in flight, while workers run in parallel under that one-worker-per-file rule. The agent instructions carry the same read-only, ownership, no-recursion and review rules as before. A configured provider (`opencode-go` or `openrouter`) enables the feature automatically and the subagent model resolves to the cheapest paid tool-capable text model unless `burst.model` names one; `"enabled": true` without a provider reuses the main session's model. Without any `burst` option nothing is registered and the main agent keeps working alone
 - **Embedding-driven tool exposure**: with `embeddings.tools: "auto"` (implied when embeddings + tool retrieval are configured and `embeddings.tools` is unset), each tool is represented by its name and description, the prompt is embedded, and only the top-k closest long-tail tools are kept. The common core (read/search/edit/shell/task, plus the `execute`/`search`/`skill`/`question` meta-tools where the harness routes everything through them) and any tool already used in the session are never removed, so a multi-step task never loses a tool mid-flight. If a needed tool was trimmed, `systemone_reveal_tools` lists the agent's tool pool and restores all schemas for the current user request. Automatic exposure requires embeddings; without them every tool stays exposed
 - **Embedding-driven skill suggestions**: on a conversation's initial prompt, the task and each available skill's description are embedded and every candidate above the similarity threshold is suggested for the model to load through the `skill` tool. Follow-up prompts are not re-checked, and a skill drops out of the nudge once the model has loaded it. Suggestions always use the full policy; a suggestion is optional help and stays silent when the catalog or embeddings endpoint is unavailable
 - **Project agent-docs nudge**: on a conversation's initial prompt the plugin checks the project root for `AGENTS.md` and a non-empty `.ai/` directory, and, when found, injects a one-line note telling the model to read them before starting. The note is only sent on the opening prompt; the check is a filesystem stat, not a model call (`agentDocs` option)
@@ -203,8 +203,8 @@ memory and is cleared when OpenCode restarts.
 
 ### Burst Mode
 
-Burst Mode lets work and multi-step-job conversations fan out to cheaper
-subagents:
+Burst Mode lets work and multi-step-job conversations hand independent
+assignments to two native subagents that run side by side with the main agent:
 
 ```jsonc
 {
@@ -219,25 +219,41 @@ subagents:
 ```
 
 The block is optional and there is no on-by-default behavior: with no `burst`
-options the tool is not registered at all. Setting `provider` (`opencode-go` or
+options no subagent is registered at all. Setting `provider` (`opencode-go` or
 `openrouter`) enables the feature automatically; `"enabled": true` without a
 provider keeps Burst on and uses the main session's model for the subagents.
+`"enabled": false` always turns it off, and a block with neither `provider` nor
+`"enabled": true` registers nothing.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `provider` | none | `opencode-go` or `openrouter`. Setting it enables Burst on its own; models are resolved under that provider id in the host catalog, with `opencode-go` also accepting the account's `opencode` provider |
-| `model` | cheapest | Subagent model ID. When omitted, the cheapest enabled tool-capable chat model the provider advertises is chosen (free and contributor models qualify, so pin this if you want a specific one) |
-| `multiLimit` | unlimited | Maximum number of explorer subagents running at once; extra explorers queue behind them. File workers are limited only by the one-worker-per-file rule |
+| `model` | cheapest paid | Subagent model ID. When omitted, the cheapest paid tool-capable chat model the provider advertises is chosen; free promotional models are skipped because they are rate-limited or withdrawn mid-session, so pin one if you want a specific model |
+| `multiLimit` | unlimited | Maximum number of explorer subagents in flight; the guard refuses another explorer launch until one reports. File workers run in parallel under the one-worker-per-file rule |
 
-Explorer items are read-only and must report each finding as `path:line`, so
-the main agent can act on the map without re-running the searches. Work items
-receive the types, signatures and naming conventions the main agent fixed
-beforehand, and carry the rest of the contract in dedicated fields: the precise
-change in `prompt`, the pattern to mirror in `example`, what must not be touched
-in `leaveAlone`, and the verification in `check`. Each file belongs to a single
-worker at a time, so overlapping assignments inside one burst, and the same path
-in two concurrent bursts, are rejected. The main agent reviews every report and
-the resulting diff, and stays the owner of the plan.
+The plugin registers `burst-explore` and `burst-worker` as ordinary subagents,
+so they appear in the host's `subagent` tool next to `explore` and `general`.
+Each `subagent` call opens a child session and returns immediately. The main
+agent therefore issues every independent assignment in the same turn, works on
+a non-overlapping task while they run, and ends its turn when it needs a
+result; the host then posts that child's reply as a `<background-result>` and
+wakes the main agent. This keeps the main agent's turn from blocking on a
+single aggregate call and lets several explorers, or workers on different
+files, run at the same time. The `sessionID` a launch returns can be passed
+back to continue that same child instead of relaunching an identical
+assignment.
+
+Explorer assignments are read-only and must report each finding as `path:line`,
+so the main agent can act on the map without re-running the searches. Worker
+assignments receive the types, signatures and naming conventions the main agent
+fixed beforehand, and carry the rest of the contract in the prompt: the precise
+change, the pattern to mirror under `Example:`, what must not be touched under
+`Leave alone:`, and the verification under `Check:`. Each assignment lists its
+files under `Files:`, and the plugin enforces that list: a worker cannot edit a
+path outside it, and a path belongs to a single live worker at a time. The
+main agent reviews every report and the resulting diff, and stays the owner of
+the plan. A Burst subagent cannot launch another subagent, and an Information
+conversation keeps the single-threaded flow even though the agents exist.
 
 ### Running both models on one machine
 

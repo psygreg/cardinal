@@ -58,10 +58,10 @@ CLI may write a bare package string; the options belong in the object form:
 
 Only general features that do not depend on either endpoint stay at the top
 level: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`, and
-`tinyEnhancer`. Everything model-specific belongs in the `decision` or
-`embeddings` block. Old top-level decision keys and the moved embeddings
-switches are still accepted with a deprecation warning; new configurations
-should use the blocks.
+`tinyEnhancer`. Everything model-specific belongs in the `decision`,
+`embeddings` or optional `burst` block. Old top-level decision keys and the
+moved embeddings switches are still accepted with a deprecation warning; new
+configurations should use the blocks.
 
 Ask the user before changing their config, preserve unrelated entries and
 comments, and never put a literal secret in this file. Use an `{env:NAME}`
@@ -120,6 +120,22 @@ availability can change; the automatic selection reads the live catalog.
 - At the time of writing, Go advertises `qwen3-embedding-8b` ($0.01, normally
   the cheapest), `text-embedding-3-small` ($0.02), and `gemini-embedding-2`
   ($0.20). Prices and availability can change.
+
+### Burst Mode subagents
+
+The optional `burst` block registers two native subagents, `burst-explore`
+(read-only exploration) and `burst-worker` (file edits), that the main agent
+launches with the host's `subagent` tool for work and multi-step-job
+conversations. Each launch returns immediately, so several assignments run
+concurrently; the main agent collects each child's background result when it
+reports. `"provider": "opencode-go"` or `"openrouter"` enables the block and
+resolves the subagent model from that provider's catalog; omit `model` to use
+the cheapest paid tool-capable chat model (free promotional models are skipped
+because they are rate-limited), or pin one. `"enabled": true` without a
+provider uses the main session's model. `multiLimit` (positive integer) caps how
+many explorers are in flight; file workers are limited by the rule that a path
+belongs to one live worker at a time. Without a `burst` block nothing is
+registered.
 
 Feature switches and defaults inside `embeddings`: `tools` / `toolExposure`
 (`auto` when tool retrieval is on, otherwise `all`), `toolRetrieval` (`true`),

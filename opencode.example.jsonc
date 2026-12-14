@@ -6,10 +6,10 @@
     // below when the plugin needs options.
     //
     // Options are grouped into model blocks — `decision`, `embeddings` and the
-    // optional `burst` fan-out block — plus a few general features.
+    // optional `burst` subagent block — plus a few general features.
     //   decision    System One decision/safety model
     //   embeddings  OpenAI-compatible embeddings model and semantic features
-    //   burst       optional cheaper model for Burst Mode subagents
+    //   burst       optional model and fan-out limits for Burst Mode subagents
     //
     // Only general features that do not depend on either endpoint stay at the
     // top level:
@@ -22,21 +22,23 @@
     //                         disables it. Remote models are never touched.
     //
     // The `burst` block enables Burst Mode: work and multi-step-job
-    // conversations may fan exploration out to read-only subagents and
-    // multi-file edits to one worker per file, all on a cheaper model. It is
-    // off until the block exists; setting `provider` turns it on automatically,
-    // and `"enabled": true` without a provider reuses the main session model.
+    // conversations get `burst-explore` (read-only) and `burst-worker` (file
+    // edits) as native subagents, launched through the host's `subagent` tool
+    // so several assignments run concurrently. It is off until the block
+    // exists; setting `provider` turns it on automatically, and
+    // `"enabled": true` without a provider reuses the main session model.
     // `multiLimit` must be a positive integer; an invalid value is ignored with
     // a warning and the main agent sizes each burst itself.
     //   provider     opencode-go | openrouter. The subagent model is resolved
     //                from that provider id in the host catalog; opencode-go
     //                also accepts the account's "opencode" provider id.
-    //   model        optional subagent model ID; omitted uses the cheapest
-    //                tool-capable chat model the provider advertises (free and
-    //                contributor models qualify, so pin one if you prefer).
-    //   multiLimit   optional cap on concurrent explorer subagents; omitted
-    //                lets the agent deploy as many as the task can use. File
-    //                workers are limited only by the one-worker-per-file rule.
+    //   model        optional subagent model ID; omitted uses the cheapest paid
+    //                tool-capable chat model the provider advertises. Free
+    //                promotional models are skipped because they are routinely
+    //                rate-limited, so pin one if you want a specific model.
+    //   multiLimit   optional cap on concurrent explorer subagents; a further
+    //                explorer launch is refused until one reports. File workers
+    //                are limited by the one-worker-per-file rule instead.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -167,12 +169,14 @@
       }
     },
 
-    // Burst Mode: fan work and multi-step-job conversations out to cheaper
-    // subagents. Explorers read the repository and report path:line findings;
-    // workers edit one file each, so two of them can never race on a path.
-    // Add this block to the entry above to enable it. `model` is optional
-    // (cheapest tool-capable model of the provider is used) and `multiLimit`
-    // caps concurrent explorers only.
+    // Burst Mode: work and multi-step-job conversations get native
+    // `burst-explore` and `burst-worker` subagents. The main agent launches
+    // them with the `subagent` tool, which returns immediately, so independent
+    // exploration and file work runs concurrently; explorers report path:line
+    // findings and workers edit only their assigned files. Add this block to
+    // the entry above to enable it. `model` is optional (cheapest paid
+    // tool-capable model of the provider is used) and `multiLimit` caps how many explorer
+    // subagents may be in flight; workers follow the one-worker-per-file rule.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {
