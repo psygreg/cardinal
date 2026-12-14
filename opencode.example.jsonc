@@ -34,13 +34,37 @@
     // the main session model. `multiLimit` must be a positive integer; an
     // invalid value is ignored with a warning and the main agent sizes each
     // burst itself.
-    //   provider     opencode-go | openrouter. The subagent model is resolved
+    //   provider     opencode-go | openrouter | local. The subagent model is resolved
     //                from that provider id in the host catalog; opencode-go
     //                also accepts the account's "opencode" provider id.
+    //                "local" means a local OpenAI-compatible endpoint reached
+    //                through baseURL (see the commented local example below);
+    //                it requires baseURL and cannot be combined with
+    //                opencode-go or openrouter
     //   model        optional subagent model ID; omitted uses the cheapest paid
-    //                tool-capable chat model the provider advertises. Free
-    //                promotional models are skipped because they are routinely
-    //                rate-limited, so pin one if you want a specific model.
+    //                tool-capable chat model the provider advertises (remote
+    //                only). Free promotional models are skipped because they
+    //                are routinely rate-limited, so pin one if you want a
+    //                specific model. Required for "local", where there is no
+    //                cheapest-model fallback
+    //   baseURL      local OpenAI-compatible endpoint root such as
+    //                http://127.0.0.1:8080/v1. Setting it implies
+    //                "provider": "local". The plugin probes
+    //                <baseURL>/models once for the context window and, when
+    //                accepted, registers a synthetic "cardinal-burst-local"
+    //                provider backed by
+    //                @opencode/ai/providers/openai-compatible and pins both
+    //                Burst agents to that local model
+    //   apiKey       optional bearer token for the local endpoint, "{env:NAME}"
+    //                supported; omitted means the endpoint is called without an
+    //                Authorization header
+    //   contextWindow optional local context window in tokens. When omitted the
+    //                plugin probes <baseURL>/models once and reads the model's
+    //                reported context_length, max_model_len,
+    //                max_context_length, context_window, n_ctx, meta.n_ctx,
+    //                meta.n_ctx_train or details.context_length; set it
+    //                explicitly when the server does not report one. An
+    //                explicit value is authoritative
     //   multiLimit   optional cap on concurrent explorer subagents; a further
     //                explorer launch is refused until one reports. File workers
     //                are limited by the one-worker-per-file rule instead.
@@ -210,6 +234,36 @@
     //     "burst": {
     //       "provider": "openrouter",
     //       "multiLimit": 3
+    //     }
+    //   }
+    // },
+
+    // Local Burst Mode: a local OpenAI-compatible endpoint instead of a hosted
+    // provider. Setting "baseURL" implies "provider": "local"; "local" requires
+    // it and cannot be combined with opencode-go or openrouter. "model" is
+    // required here (there is no cheapest-model fallback). "apiKey" is optional
+    // ({env:NAME} supported; omitted means no Authorization header) and
+    // "contextWindow" is optional: when omitted the plugin probes
+    // <baseURL>/models once and reads the model's reported context length
+    // (context_length, max_model_len, max_context_length, context_window, n_ctx,
+    // meta.n_ctx, meta.n_ctx_train or details.context_length) — set it
+    // explicitly when the server does not report one. The endpoint is used only
+    // when its model reports at least 128000 tokens; a smaller or undiscoverable
+    // window disables Burst Mode entirely (no agents, note or enforcement
+    // registered, with a warning) rather than inheriting the main model. An
+    // explicit "contextWindow" is authoritative. When accepted, the plugin
+    // registers a synthetic "cardinal-burst-local" provider backed by
+    // @opencode/ai/providers/openai-compatible and pins both Burst agents to
+    // that local model.
+    // {
+    //   "package": "psygreg/cardinal",
+    //   "options": {
+    //     "burst": {
+    //       "provider": "local",
+    //       "baseURL": "http://127.0.0.1:8080/v1",
+    //       "model": "your-local-model",
+    //       "apiKey": "{env:BURST_LOCAL_API_KEY}",
+    //       "contextWindow": 131072
     //     }
     //   }
     // },

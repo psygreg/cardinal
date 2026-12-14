@@ -139,6 +139,25 @@ without a provider uses the main session's model. `multiLimit` (positive
 integer) caps how many explorers are in flight; file workers are limited by the
 rule that a path belongs to one live worker at a time.
 
+The block also accepts a local OpenAI-compatible endpoint. Set
+`burst.baseURL` (for example `http://127.0.0.1:8080/v1`) — it implies
+`"provider": "local"` — or set `"provider": "local"` explicitly with
+`burst.baseURL`; `baseURL` cannot be combined with `opencode-go`/`openrouter`.
+A local setup requires `burst.model` (there is no cheapest-model fallback), and
+`burst.apiKey` is optional (`{env:NAME}` supported; omitted means no
+Authorization header). `burst.contextWindow` is optional: when omitted the plugin
+probes `GET <baseURL>/models` once and reads the model's reported context length
+(`context_length`, `max_model_len`, `max_context_length`, `context_window`,
+`n_ctx`, `meta.n_ctx`, `meta.n_ctx_train` or `details.context_length`) — set it
+explicitly when the server does not report one. The local model is honored only
+when its context window is at least 128000 tokens; a smaller or undiscoverable
+window disables Burst Mode entirely (no agents, note or enforcement registered,
+with a warning) rather than inheriting the main model. An explicit
+`burst.contextWindow` is authoritative. When accepted, the plugin registers a
+synthetic host provider `cardinal-burst-local` backed by
+`@opencode/ai/providers/openai-compatible` and pins both agents to that local
+model, adding the provider only after the context check passes.
+
 The main agent then calls `burst_wait` to sleep and poll the tracked children:
 each call waits a few seconds (default 20, max 60), then reports every child as
 running, reported, failed or stopped without a report, with its last activity

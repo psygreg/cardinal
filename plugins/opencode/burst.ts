@@ -1,4 +1,4 @@
-import { Agent, Model } from "@opencode/plugin";
+import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
 // Burst Mode: expose two native subagents to work and multi-step-job
@@ -11,7 +11,10 @@ import type { Plugin } from "@opencode/plugin";
 // poll the children it launched so it neither ends its turn early nor repeats
 // their work. The feature is activated from the `burst` block of the plugin
 // options. A configured provider pins the cheapest paid tool-capable chat model
-// on the subagents; without one they inherit the main session's model.
+// on the subagents; without one they inherit the main session's model. A local
+// endpoint adds a third case: a `burst.baseURL` registers a synthetic
+// OpenAI-compatible provider so the subagents run against a self-hosted model,
+// whose context window Burst verifies before allowing it to drive them.
 export const BURST_EXPLORE_AGENT = "burst-explore";
 export const BURST_WORKER_AGENT = "burst-worker";
 /** Plugin tool that sleeps and polls the Burst children of a main session. */
@@ -35,7 +38,22 @@ const BURST_RECENT_CHILD_MS = 10 * 60_000;
 /** Reset the direct-write budget after this much inactivity. */
 const BURST_DIRECT_WRITE_WINDOW_MS = 15 * 60_000;
 export const BURST_PROVIDERS = ["opencode-go", "openrouter"] as const;
-export type BurstProvider = (typeof BURST_PROVIDERS)[number];
+export const BURST_LOCAL_PROVIDER = "local" as const;
+export type BurstProvider = (typeof BURST_PROVIDERS)[number] | typeof BURST_LOCAL_PROVIDER;
+/**
+ * Synthetic host provider id used for a configured local OpenAI-compatible
+ * endpoint. Never collides with the remote presets or the host's own providers.
+ */
+export const BURST_LOCAL_PROVIDER_ID = "cardinal-burst-local";
+/** Minimum context window required before a local model may drive Burst subagents. */
+export const BURST_LOCAL_MIN_CONTEXT_WINDOW = 128_000;
+
+export interface BurstLocalConfig {
+  baseURL: string;
+  apiKey?: string;
+  contextWindow?: number;
+}
+
 export type BurstContext = Plugin.Context;
 
 type ModelInfo = Awaited<ReturnType<BurstContext["model"]["list"]>>["data"][number];
@@ -48,6 +66,8 @@ export interface BurstConfig {
   enabled: true;
   provider?: BurstProvider;
   model?: string;
+  /** The local endpoint, when the provider is `"local"`. */
+  local?: BurstLocalConfig;
   multiLimit?: number;
   enforce: BurstEnforcement;
 }
@@ -87,7 +107,10 @@ export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation 
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
  * absent or explicitly disabled, so nothing is registered in that case. A
  * provider enables the feature automatically; `enabled: true` without a
- * provider means the subagents inherit the main session's model.
+ * provider means the subagents inherit the main session's model. A local
+ * endpoint (`provider: "local"` or a `baseURL`) pins the subagents to a
+ * synthetic OpenAI-compatible provider instead, and an invalid local setup
+ * disables Burst entirely rather than silently falling back to the main model.
  */
 export function resolveBurstConfig(
   raw: unknown,
@@ -100,14 +123,41 @@ export function resolveBurstConfig(
   }
   const options = raw as Record<string, unknown>;
   if (options.enabled === false) return null;
+  // A baseURL names a local endpoint: it implies the local provider unless a
+  // remote preset is set, and the two together are ambiguous. Remote presets
+  // are host names, so an endpoint cannot address them.
+  const hasBaseURL = options.baseURL !== undefined;
+  const baseURL = hasBaseURL ? parseLocalBaseURL(options.baseURL, warn) : undefined;
+  if (hasBaseURL && baseURL === undefined) return null;
   let provider: BurstProvider | undefined;
   if (options.provider !== undefined) {
-    if (typeof options.provider === "string" && (BURST_PROVIDERS as readonly string[]).includes(options.provider)) {
+    if (
+      typeof options.provider === "string" &&
+      ((BURST_PROVIDERS as readonly string[]).includes(options.provider) ||
+        options.provider === BURST_LOCAL_PROVIDER)
+    ) {
       provider = options.provider as BurstProvider;
     } else {
-      warn(`Unsupported burst.provider '${String(options.provider)}'; use one of ${BURST_PROVIDERS.join(", ")}.`);
+      warn(
+        `Unsupported burst.provider '${String(options.provider)}'; use one of ${BURST_PROVIDERS.join(
+          ", ",
+        )} or ${BURST_LOCAL_PROVIDER}.`,
+      );
       return null;
     }
+  }
+  if (hasBaseURL) {
+    if (provider && provider !== BURST_LOCAL_PROVIDER) {
+      warn(
+        `burst.baseURL cannot be combined with burst.provider '${provider}'; remove either the endpoint or the provider.`,
+      );
+      return null;
+    }
+    provider = BURST_LOCAL_PROVIDER;
+  }
+  if (provider === BURST_LOCAL_PROVIDER && !baseURL) {
+    warn(`burst.baseURL is required for the ${BURST_LOCAL_PROVIDER} provider; Burst Mode is off.`);
+    return null;
   }
   if (options.enabled !== true && !provider) return null;
   let model: string | undefined;
@@ -119,6 +169,12 @@ export function resolveBurstConfig(
     else if (!requested) {
       warn("burst.model must be a non-empty model id; using the cheapest paid model instead.");
     }
+  }
+  if (provider === BURST_LOCAL_PROVIDER && model === undefined) {
+    // The local endpoint serves exactly one model, so "cheapest" cannot mean
+    // anything: a missing id leaves the subagents without a target.
+    warn("burst.model is required for a local endpoint; Burst Mode is off.");
+    return null;
   }
   let multiLimit: number | undefined;
   if (options.multiLimit !== undefined) {
@@ -137,9 +193,36 @@ export function resolveBurstConfig(
       warn(`burst.enforce must be "strict", "writes" or "off"; using "strict".`);
     }
   }
+  // The local apiKey and contextWindow belong to the synthetic provider; the
+  // remote presets and inherited mode have no local endpoint to attach them.
+  let local: BurstLocalConfig | undefined;
+  if (provider === BURST_LOCAL_PROVIDER && baseURL) {
+    local = { baseURL };
+    if (options.apiKey !== undefined) {
+      if (typeof options.apiKey === "string" && options.apiKey.length > 0) local.apiKey = options.apiKey;
+      else if (typeof options.apiKey === "string") {
+        warn("burst.apiKey must be a non-empty string; ignoring it.");
+      } else {
+        warn("burst.apiKey must be a non-empty string; ignoring it.");
+      }
+    }
+    if (options.contextWindow !== undefined) {
+      if (typeof options.contextWindow === "number" && Number.isFinite(options.contextWindow) && options.contextWindow > 0) {
+        local.contextWindow = Math.round(options.contextWindow);
+      } else {
+        warn("burst.contextWindow must be a positive number of tokens; ignoring it.");
+      }
+    }
+  } else {
+    if (options.apiKey !== undefined) warn("burst.apiKey is only meaningful with a local burst endpoint; ignoring it.");
+    if (options.contextWindow !== undefined) {
+      warn("burst.contextWindow is only meaningful with a local burst endpoint; ignoring it.");
+    }
+  }
   if (model && !provider) {
     // A model id means nothing without the provider that serves it: child
-    // sessions inherit the main conversation's model in that case.
+    // sessions inherit the main conversation's model in that case. A local
+    // baseURL resolved the provider above, so its model is kept.
     warn("burst.model needs burst.provider to name its provider; ignoring it and using the main session's model.");
     model = undefined;
   }
@@ -147,9 +230,24 @@ export function resolveBurstConfig(
     enabled: true,
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
+    ...(local ? { local } : {}),
     ...(multiLimit ? { multiLimit } : {}),
     enforce,
   };
+}
+
+/** Normalise a local endpoint: trim, drop trailing slashes, reject non-strings. */
+function parseLocalBaseURL(value: unknown, warn: (message: string) => void): string | undefined {
+  if (typeof value !== "string") {
+    warn("burst.baseURL must be a non-empty string; ignoring it.");
+    return undefined;
+  }
+  const trimmed = value.trim().replace(/\/+$/, "");
+  if (trimmed.length === 0) {
+    warn("burst.baseURL must be a non-empty string; ignoring it.");
+    return undefined;
+  }
+  return trimmed;
 }
 
 /**
@@ -195,7 +293,9 @@ export function cheapestBurstModel(models: ReadonlyArray<ModelInfo>): BurstModel
   return chosen ? { providerID: chosen.providerID, id: chosen.modelID } : undefined;
 }
 
-const BURST_HOST_PROVIDER_IDS: Record<BurstProvider, ReadonlyArray<string>> = {
+const BURST_HOST_PROVIDER_IDS: Partial<
+  Record<Exclude<BurstProvider, typeof BURST_LOCAL_PROVIDER>, ReadonlyArray<string>>
+> = {
   openrouter: ["openrouter"],
   "opencode-go": ["opencode-go", "opencode"],
 };
@@ -207,14 +307,15 @@ const BURST_HOST_PROVIDER_IDS: Record<BurstProvider, ReadonlyArray<string>> = {
  */
 async function resolveBurstHostProvider(
   ctx: BurstContext,
-  provider: BurstProvider,
+  provider: Exclude<BurstProvider, typeof BURST_LOCAL_PROVIDER>,
 ): Promise<{ providerID: string; models: ReadonlyArray<ModelInfo> }> {
   const { data } = await ctx.model.list();
-  for (const id of BURST_HOST_PROVIDER_IDS[provider]) {
+  const hostIds = (BURST_HOST_PROVIDER_IDS[provider] ?? []) as ReadonlyArray<string>;
+  for (const id of hostIds) {
     const models = data.filter((model) => model.providerID === id);
     if (models.length > 0) return { providerID: id, models };
   }
-  return { providerID: BURST_HOST_PROVIDER_IDS[provider][0], models: [] };
+  return { providerID: hostIds[0] ?? provider, models: [] };
 }
 
 /**
@@ -227,15 +328,25 @@ export async function resolveBurstAgentModel(
   ctx: BurstContext,
   config: BurstConfig,
 ): Promise<BurstModel | undefined> {
-  if (!config.provider) return undefined;
-  const host = await resolveBurstHostProvider(ctx, config.provider);
+  // A local endpoint is a synthetic provider, not a remote preset: register
+  // it (and verify its context window) before the agents pin its model. Any
+  // failure there is fatal, so a local setup never falls back to the main model.
+  if (config.local) {
+    await registerBurstLocalProvider(ctx, config);
+    return { providerID: BURST_LOCAL_PROVIDER_ID, id: config.model! };
+  }
+  // Remote presets only; `local` is not a key of the preset lookup table, so
+  // this cast keeps the record typed without pretending a remote is local.
+  const provider = config.provider as Exclude<BurstProvider, typeof BURST_LOCAL_PROVIDER> | undefined;
+  if (!provider) return undefined;
+  const host = await resolveBurstHostProvider(ctx, provider);
   if (config.model) return { providerID: host.providerID, id: config.model };
   const selected = cheapestBurstModel(host.models);
   if (!selected) {
     throw new Error(
-      `Found no enabled, tool-capable chat model for provider '${config.provider}' (host ids: ${BURST_HOST_PROVIDER_IDS[
-        config.provider
-      ].join(", ")}). Configure that provider or set burst.model explicitly.`,
+      `Found no enabled, tool-capable chat model for provider '${provider}' (host ids: ${(
+        BURST_HOST_PROVIDER_IDS[provider] ?? []
+      ).join(", ")}). Configure that provider or set burst.model explicitly.`,
     );
   }
   return selected;
@@ -243,6 +354,175 @@ export async function resolveBurstAgentModel(
 
 function modelRef(model: BurstModel): Model.Ref {
   return Model.Ref.parse(`${model.providerID}/${model.id}`);
+}
+
+/** Context fields a `/models` entry may expose, in preference order. */
+const LOCAL_CONTEXT_FIELDS = [
+  "context_length",
+  "max_model_len",
+  "max_context_length",
+  "context_window",
+  "n_ctx",
+] as const;
+
+/**
+ * Extract a positive context window from one model entry of a `/models`
+ * response. Every listed field name is accepted (OpenAI-compatible gateways
+ * disagree about which one they expose, and `meta.n_ctx` is what llama.cpp's
+ * server reports), and an unparsable entry falls back to a bounded scan of the
+ * serialized entry. Returns undefined when nothing positive and finite was
+ * found, so callers can decide whether to probe a declared override.
+ */
+function contextWindowFromEntry(entry: unknown): number | undefined {
+  const read = (value: unknown): number | undefined => {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (/^\d+$/.test(trimmed)) return Math.floor(Number(trimmed));
+    }
+    return undefined;
+  };
+  if (!entry || typeof entry !== "object") return undefined;
+  const record = entry as Record<string, unknown>;
+  for (const field of LOCAL_CONTEXT_FIELDS) {
+    const found = read(record[field]);
+    if (found !== undefined) return found;
+  }
+  const meta = record.meta;
+  if (meta && typeof meta === "object") {
+    for (const field of ["n_ctx", "n_ctx_train"] as const) {
+      const found = read((meta as Record<string, unknown>)[field]);
+      if (found !== undefined) return found;
+    }
+  }
+  const details = record.details;
+  if (details && typeof details === "object") {
+    const found = read((details as Record<string, unknown>).context_length);
+    if (found !== undefined) return found;
+  }
+  const windowField = "(?:context_length|max_model_len|max_context_length|context_window|n_ctx)";
+  const bare = new RegExp(`(?:^|[,{])${windowField}\\s*:\\s*"?(\\d+)"?`);
+  const found = read(bare.exec(JSON.stringify(entry))?.[1]);
+  if (found !== undefined) return found;
+  return undefined;
+}
+
+/**
+ * Read the context window of `model` from an OpenAI-compatible `/models`
+ * payload, in one of the three shapes a host may return: the catalog under
+ * `data`, a bare list, or `models`. The entry is picked by exact id first, then
+ * by a unique `/`-suffix match; several candidates with no exact match mean the
+ * catalog is ambiguous, so the answer is undefined rather than a guess.
+ */
+export function localModelContextWindow(data: unknown, model: string): number | undefined {
+  const entries: unknown[] = [];
+  if (Array.isArray(data)) entries.push(...data);
+  else if (data && typeof data === "object") {
+    for (const key of ["data", "models"] as const) {
+      const value = (data as Record<string, unknown>)[key];
+      if (Array.isArray(value)) entries.push(...value);
+    }
+  }
+  if (entries.length === 0) return undefined;
+  const entriesOf = (entry: unknown): Record<string, unknown> | undefined =>
+    !!entry && typeof entry === "object" ? (entry as Record<string, unknown>) : undefined;
+  const matches = entries
+    .map(entriesOf)
+    .filter((entry): entry is Record<string, unknown> => !!entry && [entry.id, entry.model, entry.name].some((c) => c === model));
+  const chosen = matches.length > 0
+    ? matches
+    : entries.map(entriesOf).filter(
+        (entry): entry is Record<string, unknown> =>
+          !!entry && typeof entry.id === "string" && entry.id.endsWith(`/${model}`),
+      );
+  if (chosen.length === 1) return contextWindowFromEntry(chosen[0]);
+  if (chosen.length === 0) {
+    if (entries.length === 1) return contextWindowFromEntry(entries[0]);
+    return undefined;
+  }
+  return undefined;
+}
+
+/** The apiKey resolved from `{env:NAME}`, or undefined when unset/absent. */
+function resolveLocalApiKey(apiKey: string | undefined): string | undefined {
+  if (!apiKey) return undefined;
+  const reference = /^\{env:(.+)\}$/.exec(apiKey);
+  if (!reference) return apiKey;
+  return process.env[reference[1]];
+}
+
+/**
+ * Query `${baseURL}/models` for the context window of one model. A declared
+ * override short-circuits the request; otherwise a missing context is reported
+ * as an Error so the caller can fail Burst setup instead of guessing.
+ */
+export async function probeBurstLocalContextWindow(
+  local: BurstLocalConfig,
+  model: string,
+): Promise<number | undefined> {
+  if (local.contextWindow !== undefined) return local.contextWindow;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const key = resolveLocalApiKey(local.apiKey);
+  if (key !== undefined) headers.Authorization = `Bearer ${key}`;
+  const url = `${local.baseURL}/models`;
+  let response: Response;
+  try {
+    response = await fetch(url, { headers, signal: AbortSignal.timeout(2_000) });
+  } catch (error) {
+    throw new Error(`Failed to query ${url} for the context window of local model '${model}': ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!response.ok) {
+    throw new Error(`GET ${url} failed with ${response.status} ${response.statusText}: ${await response.text().catch(() => "")}`);
+  }
+  const context = localModelContextWindow(await response.json(), model);
+  if (context === undefined) {
+    throw new Error(`Could not find a context window for local model '${model}' in the ${url} response`);
+  }
+  return context;
+}
+
+/**
+ * Register a local endpoint as a synthetic OpenAI-compatible provider and
+ * return its verified context window. Every failure throws, so the caller
+ * disables Burst rather than silently pinning the subagents to the main model.
+ */
+async function registerBurstLocalProvider(
+  ctx: BurstContext,
+  config: BurstConfig,
+): Promise<number> {
+  const local = config.local;
+  const model = config.model;
+  if (!local || !model) {
+    throw new Error("Burst local provider needs a baseURL and a model");
+  }
+  const context = await probeBurstLocalContextWindow(local, model);
+  if (context === undefined) {
+    throw new Error(
+      `Could not determine the context window of local model '${model}' at ${local.baseURL}/models. Set burst.contextWindow to override.`,
+    );
+  }
+  if (context < BURST_LOCAL_MIN_CONTEXT_WINDOW) {
+    throw new Error(
+      `Local model '${model}' reports ${context} context tokens, below the ${BURST_LOCAL_MIN_CONTEXT_WINDOW}-token minimum for Burst Mode. Burst Mode is off.`,
+    );
+  }
+  const providerID = Provider.ID.make(BURST_LOCAL_PROVIDER_ID);
+  const modelID = Model.ID.make(model);
+  const key = resolveLocalApiKey(local.apiKey);
+  const info: Provider.Info = {
+    ...Provider.Info.empty(providerID),
+    name: "Cardinal Burst Local",
+    activation: "enabled",
+    package: "@opencode/ai/providers/openai-compatible",
+    settings: { baseURL: local.baseURL, ...(key ? { apiKey: key } : {}) },
+  };
+  const modelInfo: Model.Info = {
+    ...Model.Info.default(providerID, modelID),
+    name: model,
+    limit: { context, output: Math.min(32_000, Math.max(4_096, Math.floor(context / 4))) },
+  };
+  await ctx.provider.transform((editor) => editor.add({ info, models: [modelInfo] }));
+  return context;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1100,6 +1380,12 @@ export async function registerBurstAgents(
   try {
     model = await resolveBurstAgentModel(ctx, config);
   } catch (error) {
+    // A local endpoint registers a synthetic provider and its context window,
+    // so a failure there means the endpoint is unusable: rethrowing is what
+    // keeps Burst off instead of falling back to the main session's model.
+    // A remote preset, on the other hand, has no model to pin yet and may
+    // still inherit the main conversation's model, so it keeps the warning.
+    if (config.local) throw error;
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`[Burst Mode]: ${message} The subagents will inherit the main session's model.`);
   }
