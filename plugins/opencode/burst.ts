@@ -81,7 +81,7 @@ export const BURST_EXPLORE_DESCRIPTION =
   "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. It has no shell: use `grep`, `glob`, `semantic_search`, `read`, `webfetch` and `websearch` instead. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write`, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` using the host's `path` field, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -102,7 +102,7 @@ export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation 
 - The main agent fixed the types, function signatures, naming conventions and example to follow. The assignment must state that contract; if it is missing for a non-trivial change, stop and report the missing contract instead of inventing one. Follow the contract exactly and do not redesign the public surface on your own.
 - One edit at a time. Read the exact region first and copy \`oldString\` character for character from that read, including indentation and blank lines. Never type it from memory, never reformat the surrounding file and never include a diff marker (\`+\` or \`-\`) or a code fence around either string.
 - Both strings are plain JSON strings and they must differ. \`oldString\` is the text as it exists now; \`newString\` is the replacement. If they are the same, the change is already applied: skip the edit and move on.
-- The accepted call shape is exactly \`edit\` with \`filePath\`, \`oldString\` and \`newString\`; add \`replaceAll: true\` only when every occurrence must change. A single line is usually enough, but include one or two surrounding lines when that line appears more than once.
+- The accepted call shape is exactly \`edit\` with the host's \`path\`, \`oldString\` and \`newString\`, never \`filePath\`; add \`replaceAll: true\` only when every occurrence must change. A single line is usually enough, but include one or two surrounding lines when that line appears more than once. To create or replace a whole file, call \`write\` with \`path\` and \`content\`, never \`oldString\`/\`newString\`.
 - If an edit fails, do not retry the same strings. Read the region again, take the exact current text as the new \`oldString\`, and retry at most once with more surrounding lines. If the second attempt also fails, stop and report the exact error text and the intended change instead of looping or rewriting the file.
 - If \`edit\` is refused because \`oldString\` matches more than one place, add the surrounding lines above or below it so it matches once; if it was already applied, skip it.
 - After each successful edit, read the changed lines once and confirm the change appears exactly once and nothing was duplicated.
@@ -111,7 +111,7 @@ export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation 
 - Finish with what changed in each file, the check the main agent must run and its expected result, any risk, and anything the main agent must wire up or review. Do not start other subagents.
 - Never finish silently. If a read or edit fails, add an ## Errors section with the exact tool call or path and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.
 
-Final rule: every edit uses one exact \`oldString\` from a fresh read and a different \`newString\`; do not repeat a successful edit or a failed call, and report the blocker when an edit still fails.`;
+Final rule: every \`edit\` uses \`path\`, one exact \`oldString\` from a fresh read and a different \`newString\`; do not repeat a successful edit or a failed call, and report the blocker when an edit still fails.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
@@ -1177,10 +1177,10 @@ export function burstWorkerAssignmentError(prompt: string): string | null {
 
 /**
  * Argument names a cheaper model may use for the fields of the host's `edit`
- * and `write` tools. Only a missing expected field is filled from an alias, so
- * a valid call is never rewritten.
+ * and `write` tools. A missing expected field is filled from an alias and
+ * every alias is dropped from the result, so the host sees canonical names only.
  */
-const EDIT_PATH_KEYS = ["filePath", "path", "file", "filename"] as const;
+const EDIT_PATH_KEYS = ["path", "filePath", "file", "filename"] as const;
 const EDIT_OLD_KEYS = ["oldString", "old_string", "oldText", "old_text"] as const;
 const EDIT_NEW_KEYS = ["newString", "new_string", "newText", "new_text"] as const;
 /** A value the model wrapped in one Markdown fence. */
@@ -1241,14 +1241,19 @@ export function normalizeBurstEditArguments(input: unknown): {
   const args: Record<string, unknown> = { ...(input as Record<string, unknown>) };
   const repairs: string[] = [];
   const adopt = (expected: string, keys: ReadonlyArray<string>): void => {
-    if (typeof args[expected] === "string" && (args[expected] as string).length > 0) return;
-    const found = firstStringField(args, keys.filter((key) => key !== expected));
-    if (!found) return;
-    args[expected] = found.value;
-    delete args[found.key];
-    repairs.push(`${found.key} -> ${expected}`);
+    const present = typeof args[expected] === "string" && (args[expected] as string).length > 0;
+    if (!present) {
+      const found = firstStringField(args, keys.filter((key) => key !== expected));
+      if (found) {
+        args[expected] = found.value;
+        repairs.push(`${found.key} -> ${expected}`);
+      }
+    }
+    for (const key of keys) {
+      if (key !== expected && key in args) delete args[key];
+    }
   };
-  adopt("filePath", EDIT_PATH_KEYS);
+  adopt("path", EDIT_PATH_KEYS);
   adopt("oldString", EDIT_OLD_KEYS);
   adopt("newString", EDIT_NEW_KEYS);
   if (typeof args.replaceAll === "string") {
@@ -1553,7 +1558,7 @@ export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> 
     const source = (event.input ?? (event as { args?: unknown }).args) as Record<string, unknown> | undefined;
     if (!source || typeof source !== "object") return undefined;
     const { input: args } = normalizeBurstEditArguments(source);
-    const filePath = typeof args.filePath === "string" ? args.filePath : undefined;
+    const filePath = typeof args.path === "string" ? args.path : undefined;
     if (!filePath) return undefined;
     return { args, filePath };
   };
@@ -1576,21 +1581,21 @@ export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> 
           (typeof target.args.oldString === "string" || typeof target.args.newString === "string") &&
           typeof target.args.content !== "string";
         if (editShaped) {
-          throw new Error(
-            `[Burst Mode edit check] \`write\` replaces the whole file and needs \`filePath\` and \`content\`; this call carried \`oldString\`/\`newString\` instead. ` +
-              `Send the change with \`edit\` as \`filePath\`, \`oldString\` and \`newString\`, or pass the full new file as \`content\` to \`write\`.`,
-          );
+          refusal =
+            `[Burst Mode edit check] \`write\` replaces the whole file and needs \`path\` and \`content\`; this call carried \`oldString\`/\`newString\` instead. ` +
+            `Send the change with \`edit\` as \`path\`, \`oldString\` and \`newString\`, or pass the full new file as \`content\` to \`write\`.`;
+        } else {
+          event.input = target.args;
         }
-        event.input = target.args;
-        return;
-      }
-      const text = await targetText(target.filePath);
-      if (text === undefined) return;
-      const inspection = inspectBurstEdit(target.args, text, target.filePath);
-      event.input = inspection.input;
-      refusal = inspection.refusal;
-      if (!refusal && inspection.repairs.length > 0) {
-        console.log(`[Burst Mode] worker edit repaired: ${inspection.repairs.join(", ")}`);
+      } else {
+        const text = await targetText(target.filePath);
+        if (text === undefined) return;
+        const inspection = inspectBurstEdit(target.args, text, target.filePath);
+        event.input = inspection.input;
+        refusal = inspection.refusal;
+        if (!refusal && inspection.repairs.length > 0) {
+          console.log(`[Burst Mode] worker edit repaired: ${inspection.repairs.join(", ")}`);
+        }
       }
     } catch {
       // Fail open: a repair problem must never block a legitimate edit.
@@ -1602,6 +1607,14 @@ export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> 
   await ctx.tool.hook("execute.after", async (event) => {
     if (event.status !== "error" || event.tool !== "edit") return;
     try {
+      if ((await burstChildAgentOf(ctx, event)) !== BURST_WORKER_AGENT) return;
+      const error = (event as unknown as { error?: { message?: string } }).error;
+      if (!error || typeof error.message !== "string") return;
+      if (error.message.includes("[Burst Mode edit check]")) return;
+      if (error.message.includes("Invalid arguments for tool")) {
+        error.message = `${error.message}\n\n[Burst Mode edit check] The host rejected the \`edit\` call's argument shape, not its \`oldString\`. Call \`edit\` with \`path\` (never \`filePath\`), \`oldString\` and \`newString\`; use \`write\` with \`path\` and \`content\` only to replace a whole file.`;
+        return;
+      }
       const target = await normalizedTarget(event);
       if (!target) return;
       const text = await targetText(target.filePath);
@@ -1609,9 +1622,6 @@ export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> 
       const oldString = typeof target.args.oldString === "string" ? target.args.oldString : "";
       const closest = oldString ? closestBurstEditText(text, oldString) : undefined;
       if (!closest) return;
-      const error = (event as unknown as { error?: { message?: string } }).error;
-      if (!error || typeof error.message !== "string") return;
-      if (error.message.includes("[Burst Mode edit check]")) return;
       error.message = `${error.message}\n\n[Burst Mode edit check] \`oldString\` was not applied. The closest text in \`${target.filePath}\` is at ${closest}\nCopy that block exactly into \`oldString\` and retry once; if the change is already present, skip it.`;
     } catch {
       // Fail open: the host's own error stays intact.
@@ -1701,7 +1711,7 @@ const SHELL_TOOL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 function toolInputPath(input: unknown): string | undefined {
   if (!input || typeof input !== "object") return undefined;
   const record = input as Record<string, unknown>;
-  for (const key of ["filePath", "path", "file", "filename"]) {
+  for (const key of ["path", "filePath", "file", "filename"]) {
     const value = record[key];
     if (typeof value === "string" && value.trim().length > 0) return value.trim();
   }

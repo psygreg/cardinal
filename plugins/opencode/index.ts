@@ -2494,7 +2494,7 @@ export default Plugin.define({
     await ctx.tool.hook("execute.after", async (event: any) => {
       if (event.status !== "completed" || !EDIT_TOOLS.has(event.tool)) return;
 
-      const rawPath = event.input?.filePath ?? event.args?.filePath;
+      const rawPath = event.input?.path ?? event.args?.path ?? event.input?.filePath ?? event.args?.filePath;
       if (typeof rawPath !== "string" || !rawPath) return;
 
       const filePath = rawPath.startsWith("/") ? rawPath : `${ctx.location.directory}/${rawPath}`;
