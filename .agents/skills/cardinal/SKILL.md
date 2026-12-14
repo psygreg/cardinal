@@ -147,8 +147,13 @@ the subagent model from that provider's catalog; omit `model` to use the
 cheapest paid tool-capable chat model (free promotional models are skipped
 because they are rate-limited), or pin one. `"enabled": true` without a
 provider uses the main session's model. `multiLimit` (positive integer) caps
-how many explorers are in flight; file workers are limited by the rule that a
-path belongs to one live worker at a time.
+every live Burst subagent — `burst-explore` and `burst-worker` together, not
+explorers only — and refuses a launch of either kind until one child reports;
+the one-worker-per-file rule is separate and still bounds writers, it does not
+cap how many independent workers run. The per-request note opens with a
+`**Concurrency: N.**` line stating the current cap, saying explorers and workers
+share it, and advising one subagent per independent assignment when no cap is
+set; it is rebuilt on every model call and re-reads the configured limit.
 
 The block also accepts a local OpenAI-compatible endpoint. Set
 `burst.baseURL` (for example `http://127.0.0.1:8080/v1`) — it implies
@@ -189,9 +194,15 @@ edit a second file in the same prompt and cannot call `patch`, which can span
 files. `subagent` may only open the two Burst agents (plus the
 `document-reviewer` and `image-scrubber` safety agents), a one-file worker
 launch is refused, and workers are limited to their assigned files with one
-live worker per path. `"writes"` keeps only the single-file write budget and
-lets broad searches through; `"off"` leaves the rules advisory. Without a
-`burst` block nothing is registered.
+live worker per path. `multiLimit` caps every live Burst subagent together —
+`burst-explore` and `burst-worker` — so a launch of either kind is refused
+while the cap is reached; the one-worker-per-file rule is a separate conflict
+rule that bounds writers, not the total worker count. The per-request note opens
+with a `**Concurrency: N.**` line giving the current cap, says explorers and
+workers share it, and is rebuilt on every model call and re-read from the
+configured `burst.multiLimit`. `"writes"` keeps only the single-file write
+budget and lets broad searches through; `"off"` leaves the rules advisory.
+Without a `burst` block nothing is registered.
 
 Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and
 defaults inside `embeddings`: `skillMinScore` (`0.2`, one global

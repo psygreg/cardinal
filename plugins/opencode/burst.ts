@@ -983,7 +983,8 @@ export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
 /**
  * Register the guards that make the subagent contract real instead of advisory:
  * a worker may edit only the files named in its own assignment, two live
- * workers cannot touch the same file, and `multiLimit` caps live explorers.
+ * workers cannot touch the same file, and `multiLimit` caps every live Burst
+ * child, explorer or worker.
  * Explorers are already read-only through their permission rules; the guard
  * repeats the check so a loosened rule cannot silently turn them into writers.
  */
@@ -996,6 +997,17 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
     const children = await ctx.session.list({ parentID }).catch(() => undefined);
     return (children?.data ?? []).filter(
       (child) => child.agent === agent && isLiveBurstSession(child.time),
+    );
+  };
+
+  /** Every live Burst child of a conversation, explorers and workers together. */
+  const liveBurstChildrenOf = async (parentID: string | undefined) => {
+    if (!parentID) return [];
+    const children = await ctx.session.list({ parentID }).catch(() => undefined);
+    return (children?.data ?? []).filter(
+      (child) =>
+        (child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT) &&
+        isLiveBurstSession(child.time),
     );
   };
 
@@ -1017,50 +1029,52 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
   // reservation counter, so the second launch sees the first one's slot even
   // before the host has created its session. The reservation is released when
   // the launch call settles; from then on the live child session keeps the slot.
-  const explorerReservations = new Map<string, { count: number; at: number }>();
-  const explorerQueues = new Map<string, Promise<unknown>>();
+  // Explorers and workers share the same budget, so a plan cannot exceed the
+  // configured concurrency by mixing the two.
+  const burstReservations = new Map<string, { count: number; at: number }>();
+  const burstQueues = new Map<string, Promise<unknown>>();
   const RESERVATION_TTL_MS = 30_000;
   const serialized = async <T>(parentID: string, run: () => Promise<T>): Promise<T> => {
-    const previous = explorerQueues.get(parentID) ?? Promise.resolve();
+    const previous = burstQueues.get(parentID) ?? Promise.resolve();
     const current = previous.then(run, run);
     const settled = current.catch(() => undefined);
-    explorerQueues.set(parentID, settled);
+    burstQueues.set(parentID, settled);
     // Keep the chain alive only while a launch is queued, so the map does not
     // grow with every conversation the host opens.
     void settled.then(() => {
-      if (explorerQueues.get(parentID) === settled) explorerQueues.delete(parentID);
+      if (burstQueues.get(parentID) === settled) burstQueues.delete(parentID);
     });
     return current;
   };
-  const explorerCalls = new Set<string>();
+  const burstCalls = new Set<string>();
 
   await ctx.tool.hook("execute.before", async (event) => {
     if (event.tool !== "subagent" || config.multiLimit === undefined) return;
     const input = event.input as { agent?: unknown } | undefined;
-    if (input?.agent !== BURST_EXPLORE_AGENT) return;
+    if (input?.agent !== BURST_EXPLORE_AGENT && input?.agent !== BURST_WORKER_AGENT) return;
     const limit = config.multiLimit;
     await serialized(event.sessionID, async () => {
-      const live = await liveChildrenOf(event.sessionID, BURST_EXPLORE_AGENT);
-      const existing = explorerReservations.get(event.sessionID);
+      const live = await liveBurstChildrenOf(event.sessionID);
+      const existing = burstReservations.get(event.sessionID);
       // A launch whose `execute.after` never arrived must not hold a slot for
       // the rest of the conversation.
       const reserved = existing && Date.now() - existing.at < RESERVATION_TTL_MS ? existing.count : 0;
       if (live.length + reserved >= limit) {
         throw new Error(
-          `Burst Mode keeps at most ${limit} explorer subagent${limit === 1 ? "" : "s"} in flight. ` +
-            `Wait for ${live[0]?.id ?? "the running explorer"} to report before launching another.`,
+          `Burst Mode keeps at most ${limit} subagent${limit === 1 ? "" : "s"} in flight. ` +
+            `Wait for ${live[0]?.id ?? "a running subagent"} to report before launching another.`,
         );
       }
-      explorerReservations.set(event.sessionID, { count: reserved + 1, at: Date.now() });
-      explorerCalls.add(event.id);
+      burstReservations.set(event.sessionID, { count: reserved + 1, at: Date.now() });
+      burstCalls.add(event.id);
     });
   });
 
   await ctx.tool.hook("execute.after", (event) => {
-    if (event.tool !== "subagent" || !explorerCalls.delete(event.id)) return;
-    const existing = explorerReservations.get(event.sessionID);
-    if (!existing || existing.count <= 1) explorerReservations.delete(event.sessionID);
-    else explorerReservations.set(event.sessionID, { count: existing.count - 1, at: existing.at });
+    if (event.tool !== "subagent" || !burstCalls.delete(event.id)) return;
+    const existing = burstReservations.get(event.sessionID);
+    if (!existing || existing.count <= 1) burstReservations.delete(event.sessionID);
+    else burstReservations.set(event.sessionID, { count: existing.count - 1, at: existing.at });
   });
 
   // A permission event normally names the calling agent; fall back to the
@@ -1505,18 +1519,56 @@ export function createPrimarySessionResolver(ctx: BurstContext): (sessionID: str
 }
 
 /**
- * The per-request note that advertises the agents and the direct-work budget.
- * It tells the main agent to group reads and writes into a plan, delegate the
- * groups concurrently, keep only small single-file work, and poll with
- * `burst_wait` instead of ending the turn.
+ * The opening concurrency line: the current cap and why to use all of it.
+ * Concurrency is the whole point of Burst Mode, so the note states the budget
+ * before any other instruction and frames the full fan-out as the fast path.
+ */
+function burstConcurrencyLine(config: BurstConfig): string {
+  if (config.multiLimit === undefined) {
+    return "**Concurrency: no fixed cap.** Launch one subagent per independent assignment and let them all run at once; fanning out finishes a split task several times faster than walking it serially, so use every independent read or write group in the same turn.";
+  }
+  const count = config.multiLimit;
+  const noun = count === 1 ? "subagent" : "subagents";
+  const budget =
+    count === 1
+      ? "hand the child the highest-value independent assignment and launch the next as soon as it reports"
+      : `launch all ${count} independent assignments in the same turn instead of one or two at a time`;
+  return `**Concurrency: ${count}.** You can keep up to ${count} Burst ${noun} in flight at once, explorers and workers together, and a further launch is refused until one reports. Use the whole budget: ${budget} — fanning out finishes a split task several times faster than a serial walk.`;
+}
+
+/**
+ * Re-read the raw `burst.multiLimit` option so the note and the guard reflect a
+ * limit the host changed between turns. The host hands the plugin a setup-time
+ * options snapshot, so this normally returns the resolved value unchanged;
+ * reading it on every model call keeps a reloaded or replaced option in sync
+ * without a plugin restart. Returns true when the effective limit changed.
+ */
+export function refreshBurstMultiLimit(config: BurstConfig, rawBurst: unknown): boolean {
+  if (!rawBurst || typeof rawBurst !== "object" || Array.isArray(rawBurst)) return false;
+  const value = (rawBurst as Record<string, unknown>).multiLimit;
+  if (value === undefined) {
+    if (config.multiLimit === undefined) return false;
+    delete config.multiLimit;
+    return true;
+  }
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    if (config.multiLimit === value) return false;
+    config.multiLimit = value;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The per-request note that advertises the agents, the concurrency budget and
+ * the direct-work budget. It tells the main agent to group reads and writes
+ * into a plan, launch the whole budget concurrently, keep only small
+ * single-file work, and poll with `burst_wait` instead of ending the turn.
  */
 export function buildBurstNote(config: BurstConfig, taskType?: string): string {
   const kind = taskType?.trim().toLowerCase().replace(/[\s_]+/g, "-");
   const label = kind === "work" ? "Work" : kind?.startsWith("multi-step") ? "Multi-step job" : taskType;
-  const limit =
-    config.multiLimit === undefined
-      ? "Launch as many independent explorers as the task can use well; they run concurrently."
-      : `Keep at most ${config.multiLimit} explorer subagent${config.multiLimit === 1 ? "" : "s"} in flight; another explorer launch is refused until one reports.`;
+  const concurrency = burstConcurrencyLine(config);
   const enforcement =
     config.enforce === "off"
       ? "Enforcement is off: these rules are advisory, so make the delegation choice yourself."
@@ -1526,6 +1578,7 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
   return [
     "## Burst Mode",
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
+    concurrency,
     "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session is for small adjustments, not the bulk of the work.",
     `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
     `**Writes:** use \`${BURST_WORKER_AGENT}\` for any change that touches at least two files. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit with \`edit\`/\`write\`, keep every \`oldString\` unique and report the check for you to run. Keep in the main session only a small single-file edit.`,
@@ -1533,7 +1586,6 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
     "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
-    `- ${limit}`,
     `- ${enforcement}`,
     "The main session's direct budget is one small single-file adjustment per user prompt, and it resets on the next prompt; reads stay to files the next step already names, one at a time, so any work that spans a second file belongs in a worker. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary. Run every `Check:` a worker reports yourself, because no Burst child has a shell.",
   ].join("\n");
@@ -1787,11 +1839,17 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
 /**
  * Register the per-request Burst note on its own. The entry point uses it when
  * Burst is configured but System One orchestration is disabled, so the agents
- * are available but the request is not classified.
+ * are available but the request is not classified. `rawBurst` supplies the
+ * host's raw `burst` option so the note tracks a limit changed between turns.
  */
-export async function registerBurstNote(ctx: BurstContext, config: BurstConfig): Promise<void> {
+export async function registerBurstNote(
+  ctx: BurstContext,
+  config: BurstConfig,
+  rawBurst?: () => unknown,
+): Promise<void> {
   const isPrimarySession = createPrimarySessionResolver(ctx);
   await ctx.session.hook("context", async (event) => {
+    if (rawBurst) refreshBurstMultiLimit(config, rawBurst());
     if (!(await isPrimarySession(event.sessionID))) return;
     event.system.push({ type: "text", text: buildBurstNote(config) });
   });

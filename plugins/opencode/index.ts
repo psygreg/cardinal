@@ -101,6 +101,7 @@ import {
   buildBurstNote,
   burstTaskEligible,
   createPrimarySessionResolver,
+  refreshBurstMultiLimit,
   registerBurstAgents,
   registerBurstEnforcement,
   registerBurstIdle,
@@ -359,7 +360,7 @@ export default Plugin.define({
     if (!config) {
       console.warn("[System One Orchestrator]: Missing 'decision.model' or 'decision.baseURL' in plugin options. Orchestration disabled.");
       if (activeBurst) {
-        await registerBurstNote(ctx, activeBurst);
+        await registerBurstNote(ctx, activeBurst, () => (ctx.options as Record<string, unknown> | undefined)?.burst);
         // Without a classifier every main conversation is a candidate, so the
         // advisory note and the enforcement agree on their scope.
         await ctx.session.hook("prompt", (event) => {
@@ -636,6 +637,13 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event) => {
       const messages = event.messages || [];
       if (messages.length < 1) return;
+
+      // Burst Mode re-reads its configured cap on every model call so a limit
+      // changed between turns reaches both the per-request note and the launch
+      // guard without a plugin restart.
+      if (activeBurst) {
+        refreshBurstMultiLimit(activeBurst, (ctx.options as Record<string, unknown> | undefined)?.burst);
+      }
 
       // Tiny local-model gate. The provider record is authoritative when it
       // exposes a base URL; an endpoint observed on an earlier primary request

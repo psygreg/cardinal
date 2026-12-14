@@ -9,7 +9,7 @@
     // optional `burst` subagent block — plus a few general features.
     //   decision    System One decision/safety model
     //   embeddings  OpenAI-compatible embeddings model and semantic features
-    //   burst       optional model and fan-out limits for Burst Mode subagents
+    //   burst       optional model and concurrency budget for Burst Mode subagents
     //
     // Only general features that do not depend on either endpoint stay at the
     // top level:
@@ -31,9 +31,12 @@
     // assignments run concurrently, and polls them with `burst_wait` instead of
     // ending its turn. It is off until the block exists; setting `provider`
     // turns it on automatically, and `"enabled": true` without a provider reuses
-    // the main session model. `multiLimit` must be a positive integer; an
-    // invalid value is ignored with a warning and the main agent sizes each
-    // burst itself.
+    // the main session model. `multiLimit` caps every live Burst subagent —
+    // `burst-explore` and `burst-worker` together, not explorers only — so a
+    // launch of either kind is refused until one child reports, while the
+    // one-worker-per-file rule stays separate and still bounds writers.
+    // `multiLimit` must be a positive integer; an invalid value is ignored with
+    // a warning and the main agent sizes each burst itself.
     //
     // Neither child may run shell: explorers inspect through
     // read/grep/glob/semantic_search, workers write through edit/write only,
@@ -75,9 +78,12 @@
     //                meta.n_ctx_train or details.context_length; set it
     //                explicitly when the server does not report one. An
     //                explicit value is authoritative
-    //   multiLimit   optional cap on concurrent explorer subagents; a further
-    //                explorer launch is refused until one reports. File workers
-    //                are limited by the one-worker-per-file rule instead.
+    //   multiLimit   optional cap on concurrent Burst subagents — burst-explore
+    //                and burst-worker together, not explorer-only; a further
+    //                launch of either is refused until one reports. File
+    //                workers still obey the separate one-worker-per-file rule;
+    //                that conflict rule is not a worker cap and does not bound
+    //                how many independent workers can run
     //   enforce      strict (default) keeps broad search and multi-file edits in
     //                the Burst agents: a broad grep/glob/semantic_search, a
     //                direct edit to a second file and every patch are refused in
@@ -226,8 +232,10 @@
     // writes go through edit/write, and a worker reports the Check command
     // for the main session to run. Add this block to the entry above to
     // enable it. `model` is optional (cheapest paid tool-capable model of the
-    // provider is used) and `multiLimit` caps how many explorer subagents may
-    // be in flight; workers follow the one-worker-per-file rule.
+    // provider is used) and `multiLimit` caps every live Burst subagent — the
+    // explorer and the file worker share it, not explorers only — so a launch of
+    // either kind is refused until one child reports; the one-worker-per-file
+    // rule is separate and still bounds writers.
     //
     // With the default `enforce: "strict"` the main session cannot fall back to
     // broad searching or multi-file editing: a broad grep/glob/semantic_search,
@@ -242,6 +250,15 @@
     // read), and each child must report an `## Errors` section with the exact
     // failed tool call/path and the full error text (no child has a shell, so a
     // worker reports the check for the main agent).
+    //
+    // The per-request note opens with a prominent `**Concurrency: N.**` line
+    // giving the current cap, states that explorers and workers share it, and
+    // tells the main agent to launch all N independent assignments in the same
+    // turn, because N concurrent children finish a fan-out several times faster
+    // than a serial walk; with no cap configured it says there is no fixed cap
+    // and to launch one subagent per independent assignment. The note is rebuilt
+    // on every model call and re-reads the configured limit, so a limit changed
+    // between turns needs no plugin restart.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {
@@ -251,6 +268,10 @@
     //     }
     //   }
     // },
+    //
+    // `multiLimit` caps every live Burst subagent here, so the parallel
+    // burst-explorer and burst-worker launches share it; the per-request note
+    // opens with the current budget and is re-read each model call.
 
     // Local Burst Mode: a local OpenAI-compatible endpoint instead of a hosted
     // provider. Setting "baseURL" implies "provider": "local"; "local" requires
@@ -343,6 +364,11 @@
     //     }
     //   }
     // },
+    //
+    // `multiLimit` caps every live Burst subagent, and this example runs an
+    // independent burst-worker per assignment alongside its explorers. The
+    // per-request note opens with the current budget and is re-read each model
+    // call.
 
     // Decision model on Jev, TypeSafe AI's System One model, through the
     // TypeSafe API directly. Model IDs like "jev-latest" or a pinned release.
