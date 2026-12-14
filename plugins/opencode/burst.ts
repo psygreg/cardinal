@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
-// Burst Mode: expose two native subagents to work and multi-step-job
-// conversations. The main agent plans and groups its reads and writes first,
+// Burst Mode: expose two native subagents to work, documentation and
+// multi-step-job conversations. The main agent plans and groups its reads and writes first,
 // then launches the groups with the host's `subagent` tool, which returns as
 // soon as a child session starts, so independent assignments run concurrently
 // instead of behind one aggregate tool call. The main session keeps targeted
@@ -261,14 +261,15 @@ function parseLocalBaseURL(value: unknown, warn: (message: string) => void): str
 }
 
 /**
- * Burst Mode targets the two conversation types that actually fan out. Mirrors
- * the task-type gate used elsewhere, but stays local because `burst.ts` is a
- * leaf module that must not import `decision.ts`.
+ * Burst Mode targets the conversation types that actually fan out: Work,
+ * Documentation and Multi-step job. Mirrors the task-type gate used elsewhere,
+ * but stays local because `burst.ts` is a leaf module that must not import
+ * `decision.ts`.
  */
 export function burstTaskEligible(taskType?: string): boolean {
   if (!taskType) return true;
   const kind = taskType.trim().toLowerCase().replace(/[\s_]+/g, "-");
-  return kind === "work" || kind.startsWith("multi-step");
+  return kind === "work" || kind === "documentation" || kind.startsWith("multi-step");
 }
 
 function price(model: ModelInfo): number {
@@ -2031,7 +2032,13 @@ export function refreshBurstMultiLimit(config: BurstConfig, rawBurst: unknown): 
  */
 export function buildBurstNote(config: BurstConfig, taskType?: string): string {
   const kind = taskType?.trim().toLowerCase().replace(/[\s_]+/g, "-");
-  const label = kind === "work" ? "Work" : kind?.startsWith("multi-step") ? "Multi-step job" : taskType;
+  const label = kind === "work"
+    ? "Work"
+    : kind === "documentation"
+      ? "Documentation"
+      : kind?.startsWith("multi-step")
+        ? "Multi-step job"
+        : taskType;
   const concurrency = burstConcurrencyLine(config);
   const enforcement =
     config.enforce === "off"

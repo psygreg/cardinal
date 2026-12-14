@@ -501,7 +501,7 @@ export function reasoningOfMessage(msg: any): string {
 // multiple turns. Information questions do not accumulate task state, so the
 // cache would be noise there.
 export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boolean {
-  return type === "work" || type === "multi-step";
+  return type === "work" || type === "documentation" || type === "multi-step";
 }
 
 export function buildShortTermMemoryNote(noGoalInProgress = false): string {
@@ -1147,13 +1147,16 @@ export const WORKFLOW_TASK_SUMMARY_MAX_CHARS = 1_200;
 // no single next action. A plain Work task routed to Multi-step job only plans
 // before acting, which still completes. So when the classifier lands on Work
 // while Multi-step job is within this probability margin, Multi-step job wins.
+// Documentation-only work is never promoted: its instruction payload already
+// covers both straightforward and complex documentation tasks.
 export const WORKFLOW_MULTI_STEP_MARGIN = 0.15;
 
-export type WorkflowTaskType = "information" | "work" | "multi-step";
+export type WorkflowTaskType = "information" | "work" | "documentation" | "multi-step";
 
 export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
   information: "Information",
   work: "Work",
+  documentation: "Documentation",
   "multi-step": "Multi-step job",
 };
 
@@ -1165,6 +1168,8 @@ export const WORKFLOW_TASK_INSTRUCTIONS: Record<WorkflowTaskType, string> = {
     "Fetch and verify the information requested by the user and present it in a concisely and accurately, without omitting relevant details and citating sources at the end.",
   work:
     "Verify the necessary information performing web searches if needed, establish the goal, then accomplish it precisely, asking the user if you find any ambiguous possibilities in doing so.",
+  documentation:
+    "Investigate, verify and document precisely the requested targets, judging if the piece requires a more informal or technical approach based on its likely intended target audience: if non-technically knowledgeable of the subject, use simpler language and enrich it with examples where more complex concepts need to be explained; if technically knowledgeable, make it detailed and deep, and leave examples only for very complex sections. Write so the documentation reads naturally, as if a person wrote it for this reader: lead with what the reader needs, use plain specific wording and simple verbs (is, are, has), vary sentence rhythm, and use lists only for real steps or comparisons. Cut sales language, inflated claims, stock AI phrases (such as delve, crucial, robust, landscape, showcase, testament, underscore), forced triads, staged openers, one-line closers, repeated sentence openings, stacked hedges, decorative bold or emoji headings, chatbot residue and commentary about the document itself. Keep code blocks, commands, paths, links, names, dates, numbers, quotations and warnings exact, and never trade away accuracy or a needed next step for style.",
   "multi-step":
     "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any ambiguous possibilities in doing so.",
 };
@@ -4308,6 +4313,16 @@ function normalizeWorkflowTaskType(value: unknown): WorkflowTaskType | null {
   if (normalized === "work" || normalized === "task" || normalized === "direct-work") {
     return "work";
   }
+  if (
+    normalized === "documentation" ||
+    normalized === "doc" ||
+    normalized === "docs" ||
+    normalized === "document" ||
+    normalized === "doc-writing" ||
+    normalized === "technical-writing"
+  ) {
+    return "documentation";
+  }
   if (normalized.startsWith("multi-step") || normalized === "multistep") {
     return "multi-step";
   }
@@ -4359,11 +4374,13 @@ export function workflowTaskPrompt(summary: string): {
         instructions: "Which workflow should the agent follow for this request? Choose exactly one option.",
         criteria: {
           information:
-            "The user asks for information or research from the web, documents, images or other sources, including explanations, summaries and comparisons. The agent only gathers and presents it; no edits, creation or other changes are required.",
+            "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews and how-to answers delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable.",
           work:
-            "A direct, small, self-contained task with one clear goal that needs no plan: a single file or artifact, or a single focused edit. Examples: create a README file, add a README section, update one documentation page, write a blog post, fix a typo, rename a variable, add a settings toggle, add one unit test, make one logo.",
+            "A direct, small, self-contained task with one clear goal needing no plan: a single small file, artifact or focused mechanical edit. Includes small scripts, even one generating docs or a table of contents, plus typo, broken-link, heading, formatting, version or metadata fixes. Not authoring documentation content.",
+          documentation:
+            "Authoring or improving documentation content for a subject: creating, rewriting, proofreading, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Multi-step, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Writing docs plus any code, script, generator, site configuration or theme change is Multi-step. Explaining in chat is Information.",
           multi_step:
-            "A larger job that needs a plan before acting: several dependent steps or requirements, more than one file or area touched, a new module or subsystem with several behaviors, or exploration plus implementation plus verification. Examples: refactor the auth module and update its callers; add tests and verify the API; audit the codebase, implement fixes and run the full suite; build a CI/CD pipeline with staging and rollback. If the request lists multiple requirements or deliverables, or needs more than about three actions, it is Multi-step even when the output is a single file.",
+            "A code, config or tooling job needing a plan: several dependent steps or requirements, multiple files or areas, a new module or subsystem, or exploration plus implementation. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Multi-step even in one file, unless every change is docs content only (Documentation). A single small script is Work.",
         },
       },
     },
@@ -4427,7 +4444,7 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
 export function buildWorkflowTaskRequestNote(): string {
   return (
     `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
-    `Keep every distinct requirement or deliverable the request names; do not compress a list of requirements into one generic goal, because that detail decides between a Work and a Multi-step job task. ` +
+    `Keep every distinct requirement or deliverable the request names, and state whether the request is only to write or edit documentation or also to change code or configuration; do not compress a list of requirements into one generic goal, because that detail decides between a Documentation, Work and Multi-step job task. ` +
     `Call it now, before any other tool; it is only available on this first model call of the opening request. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );

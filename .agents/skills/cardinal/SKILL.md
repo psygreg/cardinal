@@ -87,10 +87,14 @@ conversation.
 - `decision.fallbackModel`, `decision.contextWindow`, and `decision.apiKey` are
   optional and live in the same block.
 - `decision.workflowTask` (default `true`) classifies the conversation's
-  opening request as Information, Work or Multi-step job and injects the
-  matching workflow instructions on every model call. A conversation keeps its
-  first classification; classifier failure leaves it uninjected. Only the main
-  conversation is classified; subagent child sessions are excluded.
+  opening request as Information, Work, Documentation or Multi-step job and
+  injects the matching workflow instructions on every model call.
+  Documentation covers writing or editing docs for a subject or set of subjects
+  in one or many files, with investigation and fact verification but no code,
+  config or product change; Documentation-only work is never promoted to
+  Multi-step job. A conversation keeps its first classification; classifier
+  failure leaves it uninjected. Only the main conversation is classified;
+  subagent child sessions are excluded.
 - OpenCode Go uses the account signed in through the OpenCode integration; no
   separate key is needed. An explicit `decision.apiKey` (prefer `{env:NAME}`)
   still wins.
@@ -126,8 +130,8 @@ availability can change; the automatic selection reads the live catalog.
 
 The optional `burst` block registers two native subagents, `burst-explore`
 (read-only exploration) and `burst-worker` (file edits), that the main agent
-launches with the host's `subagent` tool for work and multi-step-job
-conversations. The main agent plans first, groups the reads and writes it needs
+launches with the host's `subagent` tool for work, documentation and
+multi-step-job conversations. The main agent plans first, groups the reads and writes it needs
 into independent assignments, and launches one assignment per call; each launch
 returns immediately, so the groups run concurrently. The main session keeps only
 a `read` of one named file, a targeted one-file `grep`, direct `edit`/`write`
@@ -289,10 +293,13 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 - **Workflow task type** (decision model): on a conversation's opening prompt
   the plugin asks the agent to summarize the request in one sentence and call
   `systemone_task_type`. One `choice` question classifies it as Information
-  (gather and present only), Work (direct, few-step tasks) or Multi-step job
-  (planning, deeper verification and careful execution). The matching
-  instruction payload is returned immediately and injected on every later model
-  call; the type stays fixed for the whole conversation. Only the main
+  (gather and present only), Work (direct, few-step tasks that are not
+  documentation), Documentation (writing or editing docs for a subject or set
+  of subjects in one or many files; complex docs-only work stays Documentation
+  and is never promoted) or Multi-step job (planning, deeper verification and
+  careful execution). The matching instruction payload is returned immediately
+  and injected on every later model call; the type stays fixed for the whole
+  conversation. Only the main
   conversation is classified: subagent child sessions receive no nudge, no
   note and no tool. A classifier failure leaves the conversation without a note.
 - **Embedding-driven history compaction**: every model call is checked, not
@@ -332,7 +339,7 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   compared with each skill description and the closest matches are suggested.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
-  Work or Multi-step-job conversation keeps a `.ai/SHORTTERM.md` thought cache
+  Work, Documentation or Multi-step-job conversation keeps a `.ai/SHORTTERM.md` thought cache
   for the current task. Findings are extracted from the agent's reasoning
   blocks and accumulate for the whole task up to a 512,000-character budget
   (oldest dropped first only when exceeded), with a 1,000-finding cap as a

@@ -3799,7 +3799,7 @@ function parseShortTermSnapshot(text: string): ShortTermSnapshot {
   const owner = SHORT_TERM_OWNER_RE.exec(text);
   const taskText = owner?.[2];
   const task: WorkflowTaskType | undefined =
-    taskText === "work" || taskText === "multi-step" || taskText === "information"
+    taskText === "work" || taskText === "documentation" || taskText === "multi-step" || taskText === "information"
       ? (taskText as WorkflowTaskType)
       : undefined;
   const goals: ShortTermGoal[] = [];
