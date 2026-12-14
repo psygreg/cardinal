@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
@@ -5,16 +6,17 @@ import type { Plugin } from "@opencode/plugin";
 // conversations. The main agent plans and groups its reads and writes first,
 // then launches the groups with the host's `subagent` tool, which returns as
 // soon as a child session starts, so independent assignments run concurrently
-// instead of behind one aggregate tool call. The main session keeps only small
-// targeted reads, single-file edits and verification; broad searches and
-// multi-file edits are delegated. `burst_wait` lets the main agent sleep and
-// poll the children it launched so it neither ends its turn early nor repeats
-// their work. The feature is activated from the `burst` block of the plugin
-// options. A configured provider pins the cheapest paid tool-capable chat model
-// on the subagents; without one they inherit the main session's model. A local
-// endpoint adds a third case: a `burst.baseURL` registers a synthetic
-// OpenAI-compatible provider so the subagents run against a self-hosted model,
-// whose context window Burst verifies before allowing it to drive them.
+// instead of behind one aggregate tool call. The main session keeps targeted
+// reads and verification and edits directly only for specific corrections;
+// broad searches and file changes are delegated. `burst_wait` lets the main
+// agent sleep and poll the children it launched so it neither ends its turn
+// early nor repeats their work. The feature is activated from the `burst`
+// block of the plugin options. A configured provider pins the cheapest paid
+// tool-capable chat model on the subagents; without one they inherit the main
+// session's model. A local endpoint adds a third case: a `burst.baseURL`
+// registers a synthetic OpenAI-compatible provider so the subagents run against
+// a self-hosted model, whose context window Burst verifies before allowing it
+// to drive them.
 export const BURST_EXPLORE_AGENT = "burst-explore";
 export const BURST_WORKER_AGENT = "burst-worker";
 /** Plugin tool that sleeps and polls the Burst children of a main session. */
@@ -35,8 +37,6 @@ const BURST_TRANSCRIPT_REFRESH_MS = 30_000;
 const BURST_STALL_AFTER_MS = 90_000;
 /** Ignore old children when the caller does not name session ids. */
 const BURST_RECENT_CHILD_MS = 10 * 60_000;
-/** Reset the direct-write budget after this much inactivity. */
-const BURST_DIRECT_WRITE_WINDOW_MS = 15 * 60_000;
 export const BURST_PROVIDERS = ["opencode-go", "openrouter"] as const;
 export const BURST_LOCAL_PROVIDER = "local" as const;
 export type BurstProvider = (typeof BURST_PROVIDERS)[number] | typeof BURST_LOCAL_PROVIDER;
@@ -81,7 +81,7 @@ export const BURST_EXPLORE_DESCRIPTION =
   "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. It has no shell: use `grep`, `glob`, `semantic_search`, `read`, `webfetch` and `websearch` instead. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Implementation worker for Burst Mode. Launch it for any change that touches at least two files, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` and reports the check for the main session to run. A single-file edit stays in the main session, and a one-file worker launch is refused until the main session has spent its direct-write budget. List every owned path under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write`, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -90,23 +90,28 @@ export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explor
 - Return a compact report for the main agent. In a Findings section, every claim carries a \`path:line\` (or \`path:start-end\`) reference with a one-line explanation. Name the tool calls that produced the evidence when that helps the main agent verify it.
 - Report dead ends briefly so the main agent does not repeat them. Do not start other subagents.
 - For a broad question, cover every relevant directory and naming convention before answering; do not stop at the first matching file. Return compact \`path:line\` findings instead of dumping file contents.
+- Read efficiently. Locate with \`grep\`/\`glob\` first, then read each file that matters once, in a single \`read\` call with a large \`limit\` (up to 2000 lines is fine). Never walk one file in tiny slices and never re-read a range you already read: one pass per file answers one question.
+- Stop when the answer is established. A compact \`path:line\` report is the finish line, so do not keep searching after it. If the same search returns nothing twice, treat it as a dead end: change the query or the tool once, then report what you ruled out instead of repeating the call.
 - Never finish silently. If a tool call, read or search fails, add an ## Errors section with the exact tool call or path and the full error text, and state what you could not determine. If you cannot answer, report what you tried and the exact blocker instead of stopping with no report.`;
 
-export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation worker.
+export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation worker, running on a small, cheap model. Work in short steps and keep every change exact.
 
-- The assignment lists the paths you own under a \`Files:\` line. Read each assigned file before editing. Edit only those paths; if the work needs another file, stop and report that instead of touching it. \`shell\` is denied in this session: never write through \`cat\`, a heredoc, \`python3\`, \`sed -i\`, \`tee\` or any other command. Use \`edit\` for targeted changes and \`write\` only to create a file or replace all of its content.
-- Your assignment must list at least two paths under \`Files:\`. If it lists one path, proceed only when the main agent says its direct budget is spent; otherwise stop and tell it to edit that file directly, because the main session edits one-file changes itself.
+- The assignment lists the paths you own under a \`Files:\` heading. Read each assigned file before editing. Edit only those paths; if the work needs another file, stop and report that instead of touching it. \`shell\` is denied in this session: never write through \`cat\`, a heredoc, \`python3\`, \`sed -i\`, \`tee\` or any other command. Use \`edit\` for targeted changes and \`write\` only to create a file or replace all of its content.
+- Read a file once, whole when it fits, in a single \`read\` call with a large \`limit\` (up to 2000 lines is fine); do not walk it in small slices or re-read a region you already saw.
+- The assignment must list at least one path under \`Files:\`. If it lists none, stop and tell the main agent to add the owned path.
 - The main agent fixed the types, function signatures, naming conventions and example to follow. The assignment must state that contract; if it is missing for a non-trivial change, stop and report the missing contract instead of inventing one. Follow the contract exactly and do not redesign the public surface on your own.
-- Use \`edit\` with a unique \`oldString\`: include enough surrounding context that it matches exactly once. Before every edit, re-read the exact region so the string comes from the current file.
-- If \`oldString\` and \`newString\` are the same, skip the edit: the change is already there. Do not issue an identical edit.
-- If \`edit\` reports more than one match for \`oldString\`, do not retry the same string. Re-read the file, extend \`oldString\` with surrounding lines so it matches once, and confirm the intended change is not already applied before trying again.
-- If \`edit\` reports no match, re-read the region before retrying: an earlier edit may already have applied the change. Never re-apply a change, duplicate an edit or fall back to rewriting the file.
-- Retry a failed \`edit\` at most once with wider context. If the second attempt also fails, stop and report the exact error text and the intended change instead of looping on the same call.
-- After each successful edit, verify with a targeted \`read\` or \`grep\` that the change appears exactly once and nothing was duplicated.
+- One edit at a time. Read the exact region first and copy \`oldString\` character for character from that read, including indentation and blank lines. Never type it from memory, never reformat the surrounding file and never include a diff marker (\`+\` or \`-\`) or a code fence around either string.
+- Both strings are plain JSON strings and they must differ. \`oldString\` is the text as it exists now; \`newString\` is the replacement. If they are the same, the change is already applied: skip the edit and move on.
+- The accepted call shape is exactly \`edit\` with \`filePath\`, \`oldString\` and \`newString\`; add \`replaceAll: true\` only when every occurrence must change. A single line is usually enough, but include one or two surrounding lines when that line appears more than once.
+- If an edit fails, do not retry the same strings. Read the region again, take the exact current text as the new \`oldString\`, and retry at most once with more surrounding lines. If the second attempt also fails, stop and report the exact error text and the intended change instead of looping or rewriting the file.
+- If \`edit\` is refused because \`oldString\` matches more than one place, add the surrounding lines above or below it so it matches once; if it was already applied, skip it.
+- After each successful edit, read the changed lines once and confirm the change appears exactly once and nothing was duplicated.
 - When the assignment has \`Example:\`, \`Leave alone:\` or \`Check:\` sections, mirror the example, leave the listed code untouched, and report the exact \`Check:\` command for the main agent to run; \`shell\` is denied to you, so the main session owns verification.
 - Keep the diff minimal and local to the assignment. Never stage, commit, push, revert or rewrite unrelated changes.
 - Finish with what changed in each file, the check the main agent must run and its expected result, any risk, and anything the main agent must wire up or review. Do not start other subagents.
-- Never finish silently. If a read or edit fails, add an ## Errors section with the exact tool call or path and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.`;
+- Never finish silently. If a read or edit fails, add an ## Errors section with the exact tool call or path and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.
+
+Final rule: every edit uses one exact \`oldString\` from a fresh read and a different \`newString\`; do not repeat a successful edit or a failed call, and report the blocker when an edit still fails.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
@@ -1157,26 +1162,529 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
 }
 
 /**
- * A worker only pays off when its assignment owns more than one file: two or
- * more children can run concurrently, while a single-file edit is faster in the
- * main session. Returns the refusal message, or null when the launch may run.
- * `minimumFiles` is lowered to 1 once the main session has spent its direct
- * write budget, so the remaining single file still has an owner instead of
- * leaving the agent stuck between a refused direct edit and a refused worker.
+ * A worker may own one file or many: a single named path is a valid
+ * assignment. Returns the refusal message, or null when the launch may run.
  */
-export function burstWorkerAssignmentError(prompt: string, minimumFiles = 2): string | null {
+export function burstWorkerAssignmentError(prompt: string): string | null {
   const files = parseAssignedFiles(prompt);
-  if (files.length >= minimumFiles) return null;
-  if (minimumFiles === 1) {
-    return `[Burst Mode] \`${BURST_WORKER_AGENT}\` needs at least one path under \`Files:\`; this assignment lists none.`;
+  if (files.length > 0) return null;
+  return `[Burst Mode] \`${BURST_WORKER_AGENT}\` needs at least one path under \`Files:\`; this assignment lists none. Add every path the worker may edit, then launch it again.`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Worker edit repair                                                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Argument names a cheaper model may use for the fields of the host's `edit`
+ * and `write` tools. Only a missing expected field is filled from an alias, so
+ * a valid call is never rewritten.
+ */
+const EDIT_PATH_KEYS = ["filePath", "path", "file", "filename"] as const;
+const EDIT_OLD_KEYS = ["oldString", "old_string", "oldText", "old_text"] as const;
+const EDIT_NEW_KEYS = ["newString", "new_string", "newText", "new_text"] as const;
+/** A value the model wrapped in one Markdown fence. */
+const FENCED_BLOCK = /^\s*```[A-Za-z0-9_+.-]*\r?\n([\s\S]*?)\r?\n```\s*$/;
+/** Characters cheap models substitute for the ones in the file. */
+const EDIT_PUNCTUATION: Record<string, string> = {
+  "\u2018": "'",
+  "\u2019": "'",
+  "\u201a": "'",
+  "\u201b": "'",
+  "\u201c": '"',
+  "\u201d": '"',
+  "\u201e": '"',
+  "\u201f": '"',
+  "\u2013": "-",
+  "\u2014": "-",
+  "\u2212": "-",
+  "\u00a0": " ",
+};
+
+function firstStringField(
+  input: Record<string, unknown>,
+  keys: ReadonlyArray<string>,
+): { key: string; value: string } | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === "string" && value.length > 0) return { key, value };
   }
-  return `[Burst Mode] \`${BURST_WORKER_AGENT}\` is for multi-file assignments, but this one lists ${
-    files.length === 1 ? "only one path" : "no paths"
-  } under \`Files:\`. Edit a single file directly in the main session; delegate only a group of at least two owned files so the concurrent work pays off. If this is the only remaining path and the direct budget is spent, launch the worker with that one path under \`Files:\`.`;
+  return undefined;
+}
+
+/** The content of a single wrapped fence, or undefined when the value is not fenced. */
+function stripCodeFence(value: string): string | undefined {
+  return FENCED_BLOCK.exec(value)?.[1];
+}
+
+/** A value whose newlines were escaped as two-character `\n` sequences. */
+function unescapeLiteralNewlines(value: string): string | undefined {
+  if (value.includes("\n") || !/\\[nrt]/.test(value)) return undefined;
+  return value
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\t/g, "\t")
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'");
+}
+
+/**
+ * Normalise the call shape the way a cheap model most often gets it wrong:
+ * alias key names and a stringly-typed `replaceAll`. Content repairs (fences,
+ * escaped newlines, whitespace) need the file and happen in `inspectBurstEdit`.
+ */
+export function normalizeBurstEditArguments(input: unknown): {
+  input: Record<string, unknown>;
+  repairs: string[];
+} {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { input: {}, repairs: [] };
+  const args: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+  const repairs: string[] = [];
+  const adopt = (expected: string, keys: ReadonlyArray<string>): void => {
+    if (typeof args[expected] === "string" && (args[expected] as string).length > 0) return;
+    const found = firstStringField(args, keys.filter((key) => key !== expected));
+    if (!found) return;
+    args[expected] = found.value;
+    delete args[found.key];
+    repairs.push(`${found.key} -> ${expected}`);
+  };
+  adopt("filePath", EDIT_PATH_KEYS);
+  adopt("oldString", EDIT_OLD_KEYS);
+  adopt("newString", EDIT_NEW_KEYS);
+  if (typeof args.replaceAll === "string") {
+    const flag = (args.replaceAll as string).trim().toLowerCase();
+    if (flag === "true") {
+      args.replaceAll = true;
+      repairs.push('replaceAll "true" -> true');
+    } else if (flag === "false") {
+      args.replaceAll = false;
+      repairs.push('replaceAll "false" -> false');
+    }
+  }
+  return { input: args, repairs };
+}
+
+interface NormalizedEditText {
+  /** Whitespace-collapsed, typography-normalised copy used only for matching. */
+  text: string;
+  /** For every character of `text`, its offset in the original value. */
+  map: number[];
+}
+
+/**
+ * Build a matching copy of `value`: CRLF becomes LF, line indentation and
+ * trailing spaces are dropped, runs of inner whitespace collapse to one space,
+ * and typographic quotes/dashes map back to ASCII. Every character keeps the
+ * offset it came from so a match can be sliced out of the untouched original.
+ */
+function normalizeEditText(value: string): NormalizedEditText {
+  const text: string[] = [];
+  const map: number[] = [];
+  let atLineStart = true;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === "\r" && value[index + 1] === "\n") continue;
+    if (char === "\n") {
+      if (text[text.length - 1] === " ") {
+        text.pop();
+        map.pop();
+      }
+      text.push("\n");
+      map.push(index);
+      atLineStart = true;
+      continue;
+    }
+    const mapped = EDIT_PUNCTUATION[char] ?? char;
+    if (mapped === " " || mapped === "\t") {
+      if (atLineStart || text[text.length - 1] === " ") continue;
+      text.push(" ");
+      map.push(index);
+      continue;
+    }
+    text.push(mapped);
+    map.push(index);
+    atLineStart = false;
+  }
+  if (text[text.length - 1] === " ") {
+    text.pop();
+    map.pop();
+  }
+  return { text: text.join(""), map };
+}
+
+/** Every non-overlapping offset of `needle` in `text`. */
+function editMatchOffsets(text: string, needle: string): number[] {
+  if (needle.length === 0) return [];
+  const offsets: number[] = [];
+  let index = text.indexOf(needle);
+  while (index !== -1) {
+    offsets.push(index);
+    index = text.indexOf(needle, index + needle.length);
+  }
+  return offsets;
+}
+
+/** The 1-based line number of an offset. */
+function editLineAt(text: string, offset: number): number {
+  let line = 1;
+  for (let index = 0; index < offset && index < text.length; index += 1) {
+    if (text[index] === "\n") line += 1;
+  }
+  return line;
+}
+
+/**
+ * The exact file slice that matches `oldString` once after whitespace and
+ * typography normalisation, including the line's own indentation. Undefined
+ * when the match is absent or ambiguous: a guess would edit the wrong region.
+ */
+function normalizedEditSlice(fileText: string, oldString: string): string | undefined {
+  const file = normalizeEditText(fileText);
+  const needle = normalizeEditText(oldString);
+  if (needle.text.length === 0) return undefined;
+  const first = file.text.indexOf(needle.text);
+  if (first === -1 || file.text.indexOf(needle.text, first + 1) !== -1) return undefined;
+  let start = file.map[first];
+  let end = file.map[first + needle.text.length - 1] + 1;
+  let lineStart = start;
+  while (lineStart > 0 && (fileText[lineStart - 1] === " " || fileText[lineStart - 1] === "\t")) {
+    lineStart -= 1;
+  }
+  if (lineStart > 0 && fileText[lineStart - 1] !== "\n") start = file.map[first];
+  else start = lineStart;
+  if (fileText[end - 1] !== "\n") {
+    while (end < fileText.length && (fileText[end] === " " || fileText[end] === "\t")) end += 1;
+  }
+  const candidate = fileText.slice(start, end);
+  return editMatchOffsets(fileText, candidate).length === 1 ? candidate : undefined;
+}
+
+/**
+ * A short, exact excerpt of the file closest to `oldString`, with line
+ * numbers, so a failed edit can point at text the model can copy verbatim.
+ */
+export function closestBurstEditText(fileText: string, oldString: string): string | undefined {
+  const needleLines = oldString
+    .split(/\r?\n/)
+    .map((line) => normalizeEditText(line).text)
+    .filter((line) => line.length > 0);
+  if (needleLines.length === 0) return undefined;
+  const fileLines = fileText.split(/\r?\n/);
+  const normalized = fileLines.map((line) => normalizeEditText(line).text);
+  const width = Math.max(1, Math.min(needleLines.length, normalized.length));
+  const wanted = new Set(needleLines);
+  let bestScore = 0;
+  let bestStart = 0;
+  for (let start = 0; start + width <= normalized.length; start += 1) {
+    let hits = 0;
+    for (let offset = 0; offset < width; offset += 1) {
+      if (wanted.has(normalized[start + offset])) hits += 1;
+    }
+    const score = hits / Math.max(width, needleLines.length);
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+    }
+  }
+  if (bestScore < 0.5) return undefined;
+  const end = Math.min(fileLines.length, bestStart + width);
+  const shown = fileLines.slice(bestStart, Math.min(end, bestStart + 12)).join("\n");
+  return `lines ${bestStart + 1}-${end}:\n\`\`\`\n${shown}\n\`\`\``;
+}
+
+export interface BurstEditInspection {
+  input: Record<string, unknown>;
+  repairs: string[];
+  /** When set, the call must be refused with this message instead of run. */
+  refusal?: string;
+}
+
+/**
+ * Preflight one worker `edit` call against the file on disk. It repairs the
+ * call shape and an `oldString` that differs only in whitespace, line endings
+ * or typographic punctuation, and refuses a no-op, an already-applied change
+ * or an ambiguous match with the exact next step. A valid call is returned
+ * untouched; callers must fail open when the file cannot be read.
+ */
+export function inspectBurstEdit(input: unknown, fileText: string, filePath: string): BurstEditInspection {
+  const normalized = normalizeBurstEditArguments(input);
+  const args = normalized.input;
+  const repairs = [...normalized.repairs];
+  const refuse = (reason: string): BurstEditInspection => ({
+    input: args,
+    repairs,
+    refusal: `[Burst Mode edit check] ${reason}`,
+  });
+  const rawOld = typeof args.oldString === "string" ? args.oldString : undefined;
+  const rawNew = typeof args.newString === "string" ? args.newString : undefined;
+  if (rawOld === undefined || rawNew === undefined || rawOld.length === 0) return { input: args, repairs };
+
+  // The model may wrap a string in a fence or escape its newlines. Try those
+  // repaired forms only when the raw form is not in the file, so a legitimate
+  // edit of fenced text or of an escaped string literal is left alone.
+  const variants = [rawOld];
+  const stripped = stripCodeFence(rawOld);
+  if (stripped !== undefined) variants.push(stripped);
+  const unescaped = unescapeLiteralNewlines(rawOld);
+  if (unescaped !== undefined) variants.push(unescaped);
+  let oldString = rawOld;
+  if (!fileText.includes(oldString)) {
+    const present = variants.find((variant) => variant !== rawOld && fileText.includes(variant));
+    if (present !== undefined) {
+      oldString = present;
+      args.oldString = present;
+      repairs.push("repaired oldString from a code fence or escaped newlines");
+      const newStripped = stripCodeFence(rawNew);
+      const newUnescaped = unescapeLiteralNewlines(newStripped ?? rawNew);
+      if (newUnescaped !== undefined) args.newString = newUnescaped;
+      else if (newStripped !== undefined) args.newString = newStripped;
+    }
+  }
+  let newString = typeof args.newString === "string" ? args.newString : rawNew;
+
+  if (oldString === newString) {
+    return refuse(
+      `Nothing to change in \`${filePath}\`: \`oldString\` and \`newString\` are identical, so this edit is a no-op. ` +
+        "Do not send it again. Read the region once; if your change is missing, send it as `newString` with the current text as `oldString`; otherwise move to the next change.",
+    );
+  }
+
+  // A CRLF file must not receive LF-only replacement text in the middle of a block.
+  if (oldString.includes("\r\n") && !newString.includes("\r")) {
+    newString = newString.replace(/\r?\n/g, "\r\n");
+    args.newString = newString;
+    repairs.push("matched CRLF line endings in newString");
+  }
+
+  const replaceAll = args.replaceAll === true;
+  const matches = editMatchOffsets(fileText, oldString);
+  if (replaceAll && matches.length > 0) return { input: args, repairs };
+  if (matches.length === 1) {
+    // A model that copies `newString` with the line's indentation but drops it
+    // from `oldString` would otherwise double the indent. Extend both strings
+    // to the start of the line when that is the only difference.
+    const offset = matches[0];
+    let lineStart = offset;
+    while (lineStart > 0 && (fileText[lineStart - 1] === " " || fileText[lineStart - 1] === "\t")) lineStart -= 1;
+    const indent = fileText.slice(lineStart, offset);
+    if (
+      indent.length > 0 &&
+      (lineStart === 0 || fileText[lineStart - 1] === "\n") &&
+      oldString[0] !== " " &&
+      oldString[0] !== "\t" &&
+      newString.startsWith(indent) &&
+      editMatchOffsets(fileText, `${indent}${oldString}`).length === 1
+    ) {
+      args.oldString = `${indent}${oldString}`;
+      repairs.push("extended oldString to the line indentation");
+    }
+    return { input: args, repairs };
+  }
+  if (matches.length > 1) {
+    const lines = matches.slice(0, 8).map((offset) => editLineAt(fileText, offset)).join(", ");
+    return refuse(
+      `\`oldString\` matches ${matches.length} places in \`${filePath}\` (lines ${lines}). ` +
+        "Nothing was changed. Add 1-3 surrounding lines above or below your text so it matches exactly once; " +
+        "send `replaceAll: true` only when every occurrence must change.",
+    );
+  }
+
+  const applied = editMatchOffsets(fileText, newString);
+  if (applied.length === 1) {
+    return refuse(
+      `\`oldString\` does not appear in \`${filePath}\`, but \`newString\` already appears exactly once (line ${editLineAt(
+        fileText,
+        applied[0],
+      )}), so this change is already applied. ` +
+        "Do not send it again: continue with the next change, or report the file as done.",
+    );
+  }
+
+  const candidates = [
+    ...new Set(
+      variants
+        .map((variant) => normalizedEditSlice(fileText, variant))
+        .filter((candidate): candidate is string => candidate !== undefined),
+    ),
+  ];
+  if (candidates.length === 1) {
+    args.oldString = candidates[0];
+    repairs.push("matched oldString to the exact file text");
+    return { input: args, repairs };
+  }
+
+  const closest = closestBurstEditText(fileText, oldString);
+  const hint = closest ? `The closest text in \`${filePath}\` is at ${closest}.\n` : "";
+  return refuse(
+    `\`oldString\` does not appear in \`${filePath}\`, so nothing was changed. ${hint}` +
+      "Retry once: copy that block character for character into `oldString` (indentation included) and put only your change in `newString`. " +
+      "If the change is already there, skip it. Final rule: one exact `oldString` from a fresh `read`; never retry the same string.",
+  );
+}
+
+/** The Burst agent behind a tool call, reading the session when the event omits it. */
+async function burstChildAgentOf(
+  ctx: BurstContext,
+  event: { agent?: string; sessionID: string },
+): Promise<string | undefined> {
+  if (event.agent) return event.agent;
+  const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+  return session?.agent ?? undefined;
+}
+
+/** Resolve a tool's file target against the workspace root. */
+function burstEditAbsolutePath(ctx: BurstContext, filePath: string): string {
+  if (isAbsolutePath(filePath)) return filePath;
+  const root = ctx.location?.directory ?? process.cwd();
+  return `${root.replace(/[/\\]+$/, "")}/${filePath}`;
+}
+
+/**
+ * Install the edit preflight that keeps a cheap worker model inside the host's
+ * `edit` contract. Heading off a malformed call costs one tool round; a loop
+ * of failed or identical edits costs the whole assignment.
+ */
+export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> {
+  /** The normalised call and its path, for a worker only. */
+  const normalizedTarget = async (
+    event: { agent?: string; sessionID: string; input?: unknown },
+  ): Promise<{ args: Record<string, unknown>; filePath: string } | undefined> => {
+    if ((await burstChildAgentOf(ctx, event)) !== BURST_WORKER_AGENT) return undefined;
+    const source = (event.input ?? (event as { args?: unknown }).args) as Record<string, unknown> | undefined;
+    if (!source || typeof source !== "object") return undefined;
+    const { input: args } = normalizeBurstEditArguments(source);
+    const filePath = typeof args.filePath === "string" ? args.filePath : undefined;
+    if (!filePath) return undefined;
+    return { args, filePath };
+  };
+
+  /** The current file text, or undefined when it cannot be read. */
+  const targetText = async (filePath: string): Promise<string | undefined> =>
+    readFile(burstEditAbsolutePath(ctx, filePath), "utf8").catch(() => undefined);
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    const tool = String(event.tool);
+    if (tool !== "edit" && tool !== "write") return;
+    let refusal: string | undefined;
+    try {
+      const target = await normalizedTarget(event);
+      if (!target) return;
+      if (tool === "write") {
+        // A cheap model that confuses the two tools sends `write` with the
+        // `edit` fields, which the host rejects as a missing `content`.
+        const editShaped =
+          (typeof target.args.oldString === "string" || typeof target.args.newString === "string") &&
+          typeof target.args.content !== "string";
+        if (editShaped) {
+          throw new Error(
+            `[Burst Mode edit check] \`write\` replaces the whole file and needs \`filePath\` and \`content\`; this call carried \`oldString\`/\`newString\` instead. ` +
+              `Send the change with \`edit\` as \`filePath\`, \`oldString\` and \`newString\`, or pass the full new file as \`content\` to \`write\`.`,
+          );
+        }
+        event.input = target.args;
+        return;
+      }
+      const text = await targetText(target.filePath);
+      if (text === undefined) return;
+      const inspection = inspectBurstEdit(target.args, text, target.filePath);
+      event.input = inspection.input;
+      refusal = inspection.refusal;
+      if (!refusal && inspection.repairs.length > 0) {
+        console.log(`[Burst Mode] worker edit repaired: ${inspection.repairs.join(", ")}`);
+      }
+    } catch {
+      // Fail open: a repair problem must never block a legitimate edit.
+      return;
+    }
+    if (refusal !== undefined) throw new Error(refusal);
+  });
+
+  await ctx.tool.hook("execute.after", async (event) => {
+    if (event.status !== "error" || event.tool !== "edit") return;
+    try {
+      const target = await normalizedTarget(event);
+      if (!target) return;
+      const text = await targetText(target.filePath);
+      if (text === undefined) return;
+      const oldString = typeof target.args.oldString === "string" ? target.args.oldString : "";
+      const closest = oldString ? closestBurstEditText(text, oldString) : undefined;
+      if (!closest) return;
+      const error = (event as unknown as { error?: { message?: string } }).error;
+      if (!error || typeof error.message !== "string") return;
+      if (error.message.includes("[Burst Mode edit check]")) return;
+      error.message = `${error.message}\n\n[Burst Mode edit check] \`oldString\` was not applied. The closest text in \`${target.filePath}\` is at ${closest}\nCopy that block exactly into \`oldString\` and retry once; if the change is already present, skip it.`;
+    } catch {
+      // Fail open: the host's own error stays intact.
+    }
+  });
+}
+
+/**
+ * Consecutive failed tool calls after which a Burst child must stop and report.
+ * A cheap model that loops a failing search or a partly refused edit never
+ * reaches its assignment, so the directive arrives instead of another attempt.
+ */
+const BURST_CHILD_ERROR_STREAK = 3;
+/** How many such directives a child may receive before every tool call is refused. */
+const BURST_CHILD_ERROR_BREAKS = 3;
+
+/**
+ * Break a retry loop inside a Burst child. After three consecutive tool errors
+ * the next call is refused with a directive to report, which is the one outcome
+ * a looping child never produces; after three ignored directives every call is
+ * refused so the child can only answer or stop. The failure count is per child
+ * session, so one stuck child never affects its siblings or the main session.
+ */
+export async function registerBurstChildGuards(ctx: BurstContext): Promise<void> {
+  /** Consecutive failures per child session. */
+  const errorStreak = new Map<string, number>();
+  /** Directives already sent per child session. */
+  const breaks = new Map<string, number>();
+
+  const burstChild = async (event: { agent?: string; sessionID: string }): Promise<boolean> => {
+    const agent = await burstChildAgentOf(ctx, event).catch(() => undefined);
+    return agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT;
+  };
+
+  await ctx.tool.hook("execute.after", async (event) => {
+    try {
+      if (!(await burstChild(event))) return;
+      if (event.status === "error") errorStreak.set(event.sessionID, (errorStreak.get(event.sessionID) ?? 0) + 1);
+      else errorStreak.delete(event.sessionID);
+    } catch {
+      // Fail open: the loop guard must never break the host's own bookkeeping.
+    }
+  });
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    try {
+      const streak = errorStreak.get(event.sessionID) ?? 0;
+      const sent = breaks.get(event.sessionID) ?? 0;
+      if (streak < BURST_CHILD_ERROR_STREAK && sent < BURST_CHILD_ERROR_BREAKS) return;
+      if (!(await burstChild(event))) return;
+      const final = sent >= BURST_CHILD_ERROR_BREAKS;
+      if (final) {
+        throw new Error(
+          "[Burst Mode] This child session already received three stop directives and kept retrying. Answer now with what you completed and what you could not determine, quoting the errors you saw; do not call another tool.",
+        );
+      }
+      breaks.set(event.sessionID, sent + 1);
+      errorStreak.delete(event.sessionID);
+      throw new Error(
+        `[Burst Mode] The last ${streak} tool calls in this child session failed. Stop retrying the same approach: ` +
+          "re-read your last errors, then finish with what you completed, a `## Errors` section quoting those errors, and the open question you could not resolve. " +
+          "The main agent takes over from your report.",
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("[Burst Mode]")) throw error;
+      return;
+    }
+  });
 }
 
 /** The pre-2.x name for the host's subagent tool. */
 const LEGACY_SUBAGENT_TOOL = "task";
+
 /**
  * Safety subagents that must stay launchable in a Burst conversation because
  * they quarantine untrusted input. They do not edit repository files, so they
@@ -1188,8 +1696,6 @@ const BROAD_SEARCH_TOOLS = new Set(["grep", "glob", "semantic_search"]);
 const DIRECT_WRITE_TOOLS = new Set(["edit", "write", "patch"]);
 /** Host aliases for the shell tool; no Burst child may run a command. */
 const SHELL_TOOL_ACTIONS = new Set(["bash", "shell", "terminal"]);
-/** Distinct files the main session may edit directly in one burst of work. */
-const DIRECT_WRITE_BUDGET = 1;
 
 /** The file or directory a tool call targets, across the host's tool schemas. */
 function toolInputPath(input: unknown): string | undefined {
@@ -1217,28 +1723,23 @@ export interface BurstEnforcementOptions {
   eligible?: (sessionID: string) => boolean;
   /** Reuse the caller's primary-session cache instead of querying again. */
   isPrimarySession?: (sessionID: string) => Promise<boolean>;
-  /**
-   * The current user prompt, when the entry point tracks it. The direct-write
-   * budget is scoped to one prompt so a later single-file edit in the same
-   * conversation starts with a fresh budget.
-   */
-  promptKey?: (sessionID: string) => string | undefined;
 }
 
 /**
  * Burst Mode enforcement. The main session plans and groups its reads and
- * writes, then delegates them: broad searches go to `burst-explore` and
- * multi-file edits to `burst-worker`. The main session keeps only a `read` of
- * one named file, small edits to one file, `shell` for verification, and a
- * targeted `grep` whose path is a single file.
+ * writes, then delegates them: broad searches go to `burst-explore` and file
+ * changes to `burst-worker`. The main session keeps `shell` verification, a
+ * `read` of one named file, a targeted `grep` whose path is a single file, and
+ * direct edits or writes only for specific corrections; it has no per-prompt
+ * direct-write cap.
  *
- * Under `strict` the hook refuses a broad search (unless `grep` names a file),
- * a direct edit to a second file, and a `patch` that can span files. Under
- * `writes` only the write budget applies. `off` leaves everything advisory.
- * A file owned by a live worker is refused in every mode so two writers never
- * race. Burst children may launch only the two Burst agents or a safety agent;
- * anything else bypasses the configured agents. The legacy `task` tool is always
- * refused because it cannot name a Burst agent.
+ * Under `strict` the hook refuses a broad search (unless `grep` names a file)
+ * and a `patch` that can span files. Under `writes` only the `patch` refusal
+ * applies. `off` leaves everything advisory. A file owned by a live worker is
+ * refused in every mode so two writers never race. Burst children may launch
+ * only the two Burst agents or a safety agent; anything else bypasses the
+ * configured agents. The legacy `task` tool is always refused because it
+ * cannot name a Burst agent.
  */
 export async function registerBurstEnforcement(
   ctx: BurstContext,
@@ -1266,14 +1767,6 @@ export async function registerBurstEnforcement(
     }
     return undefined;
   };
-
-  // One budget per conversation, scoped to its current prompt and reset after
-  // the inactivity window. Keeping it per session bounds the map and avoids a
-  // stale entry per prompt.
-  const directWriteBudget = new Map<
-    string,
-    { prompt: string | undefined; files: Set<string>; at: number }
-  >();
 
   await ctx.tool.hook("execute.before", async (event) => {
     const tool = String(event.tool);
@@ -1307,7 +1800,7 @@ export async function registerBurstEnforcement(
       if (tool === "patch") {
         throw new Error(
           `[Burst Mode] \`patch\` can span several files, so it is reserved for \`${BURST_WORKER_AGENT}\`. ` +
-            "Use `edit` for a single-file change, or launch a worker with every owned path under `Files:`.",
+            "Use `edit` for a direct correction, or launch a worker with every owned path under `Files:`.",
         );
       }
       const target = toolInputPath(event.input);
@@ -1320,25 +1813,6 @@ export async function registerBurstEnforcement(
             "Wait for its report and review its diff instead of editing concurrently.",
         );
       }
-      const scope = options.promptKey?.(event.sessionID);
-      const previous = directWriteBudget.get(event.sessionID);
-      const budget =
-        previous &&
-        previous.prompt === scope &&
-        Date.now() - previous.at <= BURST_DIRECT_WRITE_WINDOW_MS
-          ? previous
-          : { prompt: scope, files: new Set<string>(), at: Date.now() };
-      if (budget.files.size >= DIRECT_WRITE_BUDGET && !budget.files.has(normalized)) {
-        throw new Error(
-          `[Burst Mode] Direct edits are for one small single-file adjustment, but this session already edited ${[...budget.files]
-            .map((path) => `\`${path}\``)
-            .join(", ")}. ` +
-            `Group the remaining paths into \`${BURST_WORKER_AGENT}\` with a \`Files:\` line (a one-file worker is allowed now that the direct budget is spent), or use \`burst_wait\` and follow up on a live worker.`,
-        );
-      }
-      budget.files.add(normalized);
-      budget.at = Date.now();
-      directWriteBudget.set(event.sessionID, budget);
       return;
     }
 
@@ -1352,20 +1826,7 @@ export async function registerBurstEnforcement(
     const target = input?.agent;
     if (target === BURST_EXPLORE_AGENT) return;
     if (target === BURST_WORKER_AGENT) {
-      // Once the main session has spent its direct-write budget, a one-file
-      // worker is the escape hatch for the remaining path, so the agent is not
-      // stuck between a refused direct edit and a refused one-file worker.
-      const scope = options.promptKey?.(event.sessionID);
-      const spent = directWriteBudget.get(event.sessionID);
-      const budgetSpent =
-        spent !== undefined &&
-        spent.prompt === scope &&
-        spent.files.size >= DIRECT_WRITE_BUDGET &&
-        Date.now() - spent.at <= BURST_DIRECT_WRITE_WINDOW_MS;
-      const message = burstWorkerAssignmentError(
-        typeof input?.prompt === "string" ? input.prompt : "",
-        budgetSpent ? 1 : 2,
-      );
+      const message = burstWorkerAssignmentError(typeof input?.prompt === "string" ? input.prompt : "");
       if (message !== null) throw new Error(message);
       return;
     }
@@ -1373,7 +1834,7 @@ export async function registerBurstEnforcement(
     throw new Error(
       `[Burst Mode] \`subagent\` in a Burst conversation may only launch \`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or a safety agent; ` +
         `\`${typeof target === "string" ? target : "that agent"}\` would bypass the configured Burst agents. ` +
-        "Prefer the explorer for read-only investigation and the worker only for assignments that edit at least two files.",
+        "Prefer the explorer for read-only investigation and the worker for file changes; a worker accepts one file, and you may still correct a specific detail directly.",
     );
   });
 }
@@ -1492,6 +1953,8 @@ export async function registerBurstAgents(
     console.warn(`[Burst Mode]: Could not annotate the \`subagent\` tool (${detail}); the note still applies.`);
   }
   await registerBurstGuards(ctx, config);
+  await registerBurstEditRepair(ctx);
+  await registerBurstChildGuards(ctx);
   return model;
 }
 
@@ -1561,9 +2024,10 @@ export function refreshBurstMultiLimit(config: BurstConfig, rawBurst: unknown): 
 
 /**
  * The per-request note that advertises the agents, the concurrency budget and
- * the direct-work budget. It tells the main agent to group reads and writes
- * into a plan, launch the whole budget concurrently, keep only small
- * single-file work, and poll with `burst_wait` instead of ending the turn.
+ * the delegation policy. It tells the main agent to group reads and writes
+ * into a plan, launch the whole budget concurrently, delegate every file change
+ * and keep only a specific correction direct, then poll with `burst_wait`
+ * instead of ending the turn.
  */
 export function buildBurstNote(config: BurstConfig, taskType?: string): string {
   const kind = taskType?.trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -1573,21 +2037,21 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     config.enforce === "off"
       ? "Enforcement is off: these rules are advisory, so make the delegation choice yourself."
       : config.enforce === "writes"
-        ? "Enforcement blocks a direct edit to a second file and any `patch`; a broad search is still your choice. A `burst-worker` launch needs at least two paths under a `Files:` line (a one-file worker once the direct budget is spent)."
-        : "Enforcement blocks a broad `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed), a direct edit to a second file, and any `patch`. A `burst-worker` launch needs at least two paths under a `Files:` line; once the direct budget is spent, a one-file worker is allowed so the remaining path still has an owner. A file owned by a live worker is refused in every mode.";
+        ? "Enforcement blocks any `patch` and a path owned by a live worker; broad searches and direct edits are your choice. A `burst-worker` launch needs at least one path under a `Files:` line."
+        : "Enforcement blocks a broad `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed) and any `patch`. A `burst-worker` launch needs at least one path under a `Files:` line. A file owned by a live worker is refused in every mode.";
   return [
     "## Burst Mode",
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
     concurrency,
-    "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session is for small adjustments, not the bulk of the work.",
+    "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session owns the plan, the specific corrections and the final review; the bulk of the work belongs to the children.",
     `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
-    `**Writes:** use \`${BURST_WORKER_AGENT}\` for any change that touches at least two files. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit with \`edit\`/\`write\`, keep every \`oldString\` unique and report the check for you to run. Keep in the main session only a small single-file edit.`,
+    `**Writes:** use \`${BURST_WORKER_AGENT}\` for file changes, including a single-file assignment. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit with \`edit\`/\`write\`, keep every \`oldString\` unique and report the check for you to run. The plugin pre-checks and repairs a worker's edit arguments (aliases, fences, escaped newlines, whitespace drift) and points a failed edit at the closest exact text. Reserve direct \`edit\`/\`write\` calls for a specific correction you can name exactly — a changed value, a renamed symbol, one block you have already read — not for routine implementation work.`,
     "**Launch:** use the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
     "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
     "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
     `- ${enforcement}`,
-    "The main session's direct budget is one small single-file adjustment per user prompt, and it resets on the next prompt; reads stay to files the next step already names, one at a time, so any work that spans a second file belongs in a worker. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary. Run every `Check:` a worker reports yourself, because no Burst child has a shell.",
+    "Prefer delegation: write or edit directly only for a specific correction you can name precisely, and read a single file directly only when the next step already names it, one at a time. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary. Run every `Check:` a worker reports yourself, because no Burst child has a shell.",
   ].join("\n");
 }
 

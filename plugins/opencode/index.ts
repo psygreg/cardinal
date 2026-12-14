@@ -319,11 +319,6 @@ export default Plugin.define({
     const burstConfig = resolveBurstConfig((ctx.options as Record<string, unknown> | undefined)?.burst, (message) =>
       console.warn(`[Burst Mode]: ${message}`),
     );
-    // Burst enforcement scopes its direct-write budget to one user prompt. The
-    // classifier path reuses `activePromptBySession` (updated by HOOK 0); the
-    // no-classifier path registers its own prompt hook so the budget still
-    // resets on every new user request.
-    const burstPromptBySession = new Map<string, string>();
     let burstActive = false;
     if (burstConfig) {
       try {
@@ -361,14 +356,7 @@ export default Plugin.define({
       console.warn("[System One Orchestrator]: Missing 'decision.model' or 'decision.baseURL' in plugin options. Orchestration disabled.");
       if (activeBurst) {
         await registerBurstNote(ctx, activeBurst, () => (ctx.options as Record<string, unknown> | undefined)?.burst);
-        // Without a classifier every main conversation is a candidate, so the
-        // advisory note and the enforcement agree on their scope.
-        await ctx.session.hook("prompt", (event) => {
-          burstPromptBySession.set(event.sessionID, `id:${event.messageID}`);
-        });
-        await registerBurstEnforcement(ctx, activeBurst, {
-          promptKey: (sessionID) => burstPromptBySession.get(sessionID),
-        });
+        await registerBurstEnforcement(ctx, activeBurst);
       }
       return;
     }
@@ -579,7 +567,6 @@ export default Plugin.define({
       await registerBurstEnforcement(ctx, activeBurst, {
         isPrimarySession,
         eligible: (sessionID) => burstAdvertisedBySession.has(sessionID),
-        promptKey: (sessionID) => activePromptBySession.get(sessionID),
       });
     }
 

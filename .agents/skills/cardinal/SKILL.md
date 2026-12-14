@@ -130,10 +130,11 @@ launches with the host's `subagent` tool for work and multi-step-job
 conversations. The main agent plans first, groups the reads and writes it needs
 into independent assignments, and launches one assignment per call; each launch
 returns immediately, so the groups run concurrently. The main session keeps only
-a `read` of one named file, a targeted one-file `grep`, one small single-file
-edit and `shell` verification. Neither subagent may run `shell` (the permission
-guard denies `shell`/`bash`/`terminal`): explorers inspect through
-`read`/`grep`/`glob`/`semantic_search`, workers write through `edit`/`write`
+a `read` of one named file, a targeted one-file `grep`, direct `edit`/`write`
+calls for specific corrections and `shell` verification; delegation stays the
+default and there is no per-prompt direct-write cap. Neither subagent may run
+`shell` (the permission guard denies `shell`/`bash`/`terminal`): explorers inspect
+through `read`/`grep`/`glob`/`semantic_search`, workers write through `edit`/`write`
 only, and a worker reports the assignment's `Check:` command for the main
 session to run. Before delegating, the main agent fixes the types, function
 signatures and naming conventions; a worker that receives no contract for a
@@ -141,6 +142,13 @@ non-trivial change stops instead of inventing one. A worker keeps every
 `oldString` unique with surrounding context, skips an edit whose `oldString`
 and `newString` are identical, re-reads and extends context instead of
 retrying a multiple-match error, and verifies each change landed exactly once.
+The plugin also pre-checks each worker edit against the file: it repairs alias
+keys, a code fence, escaped newlines and whitespace drift, refuses a no-op, an
+already-applied change or an ambiguous match with the exact next step, and
+points a miss at the closest exact text. A child that keeps failing is cut off
+as well: after three consecutive tool errors its next call is refused with a
+directive to report, and after three ignored directives every tool call is
+refused.
 
 `"provider": "opencode-go"` or `"openrouter"` enables the block and resolves
 the subagent model from that provider's catalog; omit `model` to use the
@@ -189,19 +197,20 @@ child has a shell, a worker reports the check for the main agent to run.
 
 Enforcement plans and delegates instead of merely advising. With the default
 `enforce: "strict"`, the main conversation cannot use a broad
-`grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed), cannot
-edit a second file in the same prompt and cannot call `patch`, which can span
-files. `subagent` may only open the two Burst agents (plus the
-`document-reviewer` and `image-scrubber` safety agents), a one-file worker
-launch is refused, and workers are limited to their assigned files with one
-live worker per path. `multiLimit` caps every live Burst subagent together —
-`burst-explore` and `burst-worker` — so a launch of either kind is refused
-while the cap is reached; the one-worker-per-file rule is a separate conflict
-rule that bounds writers, not the total worker count. The per-request note opens
-with a `**Concurrency: N.**` line giving the current cap, says explorers and
-workers share it, and is rebuilt on every model call and re-read from the
-configured `burst.multiLimit`. `"writes"` keeps only the single-file write
-budget and lets broad searches through; `"off"` leaves the rules advisory.
+`grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed) and
+cannot call `patch`, which can span files; direct edits are not capped and are
+meant for specific corrections. `subagent` may only open the two Burst agents
+(plus the `document-reviewer` and `image-scrubber` safety agents), a worker
+assignment needs at least one path under `Files:`, and workers are limited to
+their assigned files with one live worker per path. `multiLimit` caps every
+live Burst subagent together — `burst-explore` and `burst-worker` — so a launch
+of either kind is refused while the cap is reached; the one-worker-per-file
+rule is a separate conflict rule that bounds writers, not the total worker
+count. The per-request note opens with a `**Concurrency: N.**` line giving the
+current cap, says explorers and workers share it, and is rebuilt on every model
+call and re-read from the configured `burst.multiLimit`. `"writes"` keeps only
+the `patch` refusal and lets broad searches and direct edits through; `"off"`
+leaves the rules advisory.
 Without a `burst` block nothing is registered.
 
 Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and

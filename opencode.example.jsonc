@@ -84,17 +84,18 @@
     //                workers still obey the separate one-worker-per-file rule;
     //                that conflict rule is not a worker cap and does not bound
     //                how many independent workers can run
-    //   enforce      strict (default) keeps broad search and multi-file edits in
-    //                the Burst agents: a broad grep/glob/semantic_search, a
-    //                direct edit to a second file and every patch are refused in
-    //                the main session (a grep with a file path is allowed, so a
-    //                one-file check stays direct). "writes" keeps only the
-    //                single-file write budget; "off" leaves the rules advisory.
+    //   enforce      strict (default) keeps broad search in the Burst agents:
+    //                a broad grep/glob/semantic_search and every patch are
+    //                refused in the main session (a grep with a file path is
+    //                allowed, so a one-file check stays direct). Direct edits
+    //                are not capped and are meant for specific corrections;
+    //                delegation stays the default. "writes" keeps only the
+    //                patch refusal; "off" leaves the rules advisory.
     //                In every mode, `subagent` may open only burst-explore or
     //                burst-worker (plus the document-reviewer and image-scrubber
-    //                safety agents), a one-file worker launch is refused, a path
-    //                owned by a live worker is refused, and the legacy task tool
-    //                is refused.
+    //                safety agents), a worker assignment needs at least one path
+    //                under `Files:`, a path owned by a live worker is refused,
+    //                and the legacy task tool is refused.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -238,12 +239,13 @@
     // rule is separate and still bounds writers.
     //
     // With the default `enforce: "strict"` the main session cannot fall back to
-    // broad searching or multi-file editing: a broad grep/glob/semantic_search,
-    // a direct edit to a second file and every patch are refused (a grep
-    // with a file path is allowed). "writes" keeps only the single-file write
-    // budget; "off" leaves the rules advisory. `subagent` may open only these
-    // two agents or a safety agent, a one-file worker launch is refused, and a
-    // path owned by a live worker is refused in every mode. The turn stays open
+    // broad searching: a broad grep/glob/semantic_search and every patch are
+    // refused (a grep with a file path is allowed). "writes" keeps only the
+    // patch refusal; "off" leaves the rules advisory. Direct edits are not
+    // capped, and are meant for specific corrections while delegation stays the
+    // default. `subagent` may open only these two agents or a safety agent, a
+    // worker assignment needs at least one path under `Files:`, and a path
+    // owned by a live worker is refused in every mode. The turn stays open
     // while the children run (an `experimental.idle` wait, whose 10-minute
     // synthetic resume names the child ids and relays the child-transcript
     // errors when it can read them, or the reason a transcript could not be

@@ -11,3 +11,6 @@
 ## 2026-12-06 21:54 — session ses_db2b
 - The shell guardrail blocked the direct database path.
 - The DB confirms all prior sessions and their part structure.
+
+## 2026-12-14 17:12 — session ses_d8aa
+- Burst child resilience (2026-12-14): registerBurstChildGuards in plugins/opencode/burst.ts refuses a Burst child's next tool call after 3 consecutive execute.after errors (directive to report), and refuses every tool call after 3 ignored directives. Burst child prompts require one large read per file (no slice-walking or re-reads) and stopping on repeated empty searches; registerBurstEditRepair refuses a `write` that carries oldString/newString instead of content, telling the model to use `edit`…
