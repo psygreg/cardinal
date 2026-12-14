@@ -504,13 +504,15 @@ export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boo
   return type === "work" || type === "multi-step";
 }
 
-export function buildShortTermMemoryNote(): string {
-  return (
+export function buildShortTermMemoryNote(noGoalInProgress = false): string {
+  const note =
     `[Short-term task memory] This task has a short-term memory file, .ai/SHORTTERM.md, that persists across tool calls and turns for the whole task. ` +
     `Call ${SHORT_TERM_REMINDER_TOOL} to revisit the plan, recorded facts/findings, user decisions and progress before extending the work, or after a long run of tool calls. ` +
-    `The plan you submit to the confidence check is captured automatically; after the user approves or changes it, record the final goals with ${SHORT_TERM_PLAN_TOOL} and track each one with ${SHORT_TERM_PROGRESS_TOOL} as soon as its status changes. ` +
-    `Put durable, project-wide knowledge in .ai/LONGTERM.md (cardinal_remember), not here.`
-  );
+    `The plan you submit to the confidence check is captured automatically; after the user approves or changes it, record the final goals with ${SHORT_TERM_PLAN_TOOL} and track each one with ${SHORT_TERM_PROGRESS_TOOL} the moment it starts (in-progress) and the moment it finishes (done), before starting the next step; never batch the updates at the end. ` +
+    `Put durable, project-wide knowledge in .ai/LONGTERM.md (cardinal_remember), not here.`;
+  return noGoalInProgress
+    ? `${note} No goal is marked in progress: call ${SHORT_TERM_PROGRESS_TOOL} with the goal you are starting before the next step.`
+    : note;
 }
 
 // Messages whose content is entirely structural: tool results (role "tool"),
@@ -3511,6 +3513,37 @@ export function createConfidenceRequestState(promptKey: string): ConfidenceReque
     count: 0,
     completed: new Set(),
     lastByKind: new Map(),
+    finalGate: "open",
+    finalAccepted: false,
+    finalFails: 0,
+    finalWorkKey: "",
+    grantedChecks: 0,
+  };
+}
+
+// A new user prompt starts a new request budget, but it does not invalidate a
+// plan and draft this task already checked. Replacing the state wholesale sent
+// an approved, executed plan back to the plan stage on every follow-up. Carry
+// the completed plan/draft stages and their stored verdicts forward, and drop
+// only the final: it is tied to the previous deliverable, so a new prompt asks
+// for a new final instead of repeating plan or draft.
+export function resumeConfidenceRequestState(
+  previous: ConfidenceRequestState,
+  promptKey: string,
+): ConfidenceRequestState {
+  if (previous.promptKey === promptKey) return previous;
+  const completed = new Set(previous.completed);
+  completed.delete("final");
+  const lastByKind = new Map<ConfidenceWorkKind, string>();
+  for (const kind of completed) {
+    const summary = previous.lastByKind.get(kind);
+    if (summary !== undefined) lastByKind.set(kind, summary);
+  }
+  return {
+    promptKey,
+    count: 0,
+    completed,
+    lastByKind,
     finalGate: "open",
     finalAccepted: false,
     finalFails: 0,

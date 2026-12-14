@@ -134,12 +134,20 @@ the cheapest paid tool-capable chat model (free promotional models are skipped
 because they are rate-limited), or pin one. `"enabled": true` without a
 provider uses the main session's model. `multiLimit` (positive integer) caps how
 many explorers are in flight; file workers are limited by the rule that a path
-belongs to one live worker at a time. Enforcement is on by default
-(`enforce: "strict"`): the main conversation cannot edit or run broad searches
-itself, and `subagent` may only open the two Burst agents (plus the
-`document-reviewer` and `image-scrubber` safety agents). `"writes"` keeps
-searches available and `"off"` makes the rules advisory again. Without a
-`burst` block nothing is registered.
+belongs to one live worker at a time. Enforcement is a delegation policy, not a
+write/search block (`enforce: "strict"`): the main conversation keeps its own
+edit/write/patch and broad search tools, `subagent` may only open the two Burst
+agents (plus the `document-reviewer` and `image-scrubber` safety agents), a
+one-file worker launch is refused, and workers are limited to their assigned
+files. The guidance strongly recommends `burst-explore` for broad searches and
+`burst-worker` only for assignments that own at least two files; `"writes"` is a
+legacy alias for `"strict"` and `"off"` makes the delegation rules advisory. The
+main turn is held open while children run (an `experimental.idle` wait, with a
+10-minute synthetic resume naming the child ids and relaying the exact errors
+observed in the child transcripts, or the reason a transcript could not be read),
+and each child must report an `## Errors` section with the exact failed
+command/path, the exit code when the tool reports one and the full error text
+instead of stopping silently. Without a `burst` block nothing is registered.
 
 Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and
 defaults inside `embeddings`: `skillMinScore` (`0.2`, one global
@@ -198,7 +206,12 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   whether to keep going (two more attempts) or stop and summarize; a stop
   refuses further checks and the model reports what was accomplished and
   what remains. Plans and drafts are not final deliveries and never open the
-  gate; their check behavior is unchanged. Typed `choice` questions grade
+  gate; their check behavior is unchanged. A follow-up prompt is not a fresh
+  check round: the request key and budget reset, but completed plan/draft
+  verdicts and stages are carried forward, so a user follow-up after an
+  approved and executed plan does not redo the plan or draft checks; only the
+  final tied to the old deliverable is dropped and rechecked. Typed `choice`
+  questions grade
   coverage (complete/partial/missing) and quality (sound/weak/flawed for plans;
   strong/usable/weak for drafts and finals), while `noul` questions add
   concrete-detail, verification and circularity signals grounded in the
@@ -254,15 +267,19 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
   Work or Multi-step-job conversation keeps a `.ai/SHORTTERM.md` thought cache
   for the current task. Findings are extracted from the agent's reasoning
-  blocks and accumulate for the whole task up to a 64,000-character budget
-  (oldest dropped first only when exceeded), with restatements filtered
+  blocks and accumulate for the whole task up to a 512,000-character budget
+  (oldest dropped first only when exceeded), with a 1,000-finding cap as a
+  safety valve, and restatements filtered
   lexically and by embedding similarity so distinct findings survive. Answers
   to the agent's `question` tool are stored as user decisions, and the plan
   submitted to the confidence check is captured automatically; the agent
   revisits the cache through `cardinal_reminder`, replaces the captured plan
   with `cardinal_plan` after approval, and tracks goal status with
-  `cardinal_progress`. The cache persists for the whole session instead of
-  being wiped on completion. Durable project knowledge belongs in
+  `cardinal_progress`. The reminder text tells the agent to call
+  `cardinal_progress` as soon as a goal starts and again when it finishes, before
+  the next step and never in a batch at the end, and warns when no goal is in
+  progress. The cache persists for the whole session instead of being wiped on
+  completion. Durable project knowledge belongs in
   `.ai/LONGTERM.md` instead.
 - **Long-term project memory** (with embeddings): in a repository with a
   `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable

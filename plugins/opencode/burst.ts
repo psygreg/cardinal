@@ -6,12 +6,19 @@ import type { Plugin } from "@opencode/plugin";
 // which returns as soon as a child session starts, so independent assignments
 // run concurrently instead of waiting behind one aggregate tool call.
 //
-// The feature is activated from the `burst` block of the plugin options. A
-// configured provider pins the cheapest paid tool-capable chat model on the
-// subagents; without one they inherit the main session's model.
+// Delegation here is advisory: the main agent may read and edit the repository
+// directly, and broad investigation or multi-file edits are delegated to the
+// Burst agents for token savings and concurrency. The feature is activated from
+// the `burst` block of the plugin options. A configured provider pins the
+// cheapest paid tool-capable chat model on the subagents; without one they
+// inherit the main session's model.
 export const BURST_EXPLORE_AGENT = "burst-explore";
 export const BURST_WORKER_AGENT = "burst-worker";
 
+/**
+ * Ceiling for holding the main execution open while a Burst child reports.
+ */
+const BURST_CHILD_WAIT_TIMEOUT_MS = 10 * 60_000;
 export const BURST_PROVIDERS = ["opencode-go", "openrouter"] as const;
 export type BurstProvider = (typeof BURST_PROVIDERS)[number];
 export type BurstContext = Plugin.Context;
@@ -36,26 +43,30 @@ export interface BurstModel {
 }
 
 export const BURST_EXPLORE_DESCRIPTION =
-  "Read-only explorer for Burst Mode. The main agent must delegate broad searches (grep, glob, semantic_search, directory listings) to it: those calls are refused in the main session while enforcement is on. Launch one per independent question; each returns compact `path:line` findings.";
+  "Read-only explorer for Burst Mode. Prefer it for broad searches, multi-file investigation and any \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. Reading one file the next step already names is fine directly. Launch one per independent question.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Implementation worker for Burst Mode. The main agent must delegate file edits to it: its own edit, write and patch calls are refused while enforcement is on. Launch one per independent file group after fixing the types and signatures yourself; list owned paths under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. Use it only when an assignment edits at least two files, after fixing the types and signatures yourself; a single-file change is faster to edit directly and a one-file worker launch is refused. List every owned path under `Files:` in the prompt and never share a path between live workers.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
 - Work from the repository and answer exactly the question in the assignment. Follow the strongest useful lead until the question has an evidence-backed answer.
 - Do not edit, create, delete, move, stage or commit files. Use the shell only for read-only inspection.
 - Return a compact report for the main agent. In a Findings section, every claim carries a \`path:line\` (or \`path:start-end\`) reference with a one-line explanation. Name the searches or commands that produced the evidence when that helps the main agent verify it.
-- Report dead ends briefly so the main agent does not repeat them. Do not start other subagents.`;
+- Report dead ends briefly so the main agent does not repeat them. Do not start other subagents.
+- For a broad question, cover every relevant directory and naming convention before answering; do not stop at the first matching file. Return compact \`path:line\` findings instead of dumping file contents.
+- Never finish silently. If a tool call, read or search fails, add an ## Errors section with the exact command or path, the exit code and the full error text, and state what you could not determine. If you cannot answer, report what you tried and the exact blocker instead of stopping with no report.`;
 
 export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation worker.
 
 - The assignment lists the paths you own under a \`Files:\` line. Read each assigned file before editing. Edit only those paths; if the work needs another file, stop and report that instead of touching it. The host blocks editing tools outside your list, so never work around that with shell redirection or a script.
+- Your assignment must list at least two paths under \`Files:\`. If it lists one path, stop and tell the main agent to edit that file directly; the main session edits one-file changes itself.
 - The main agent fixed the types, function signatures, naming conventions and example to follow. Follow that contract exactly and do not redesign the public surface on your own.
 - When the assignment has \`Example:\`, \`Leave alone:\` or \`Check:\` sections, mirror the example, leave the listed code untouched and run the named check.
 - Keep the diff minimal and local to the assignment. Never stage, commit, push, revert or rewrite unrelated changes.
 - After editing, run the lightest useful check. Fix failures caused by your changes; report checks you could not run and why.
-- Finish with what changed in each file, the exact check and its result, any risk, and anything the main agent must wire up or review. Do not start other subagents.`;
+- Finish with what changed in each file, the exact check and its result, any risk, and anything the main agent must wire up or review. Do not start other subagents.
+- Never finish silently. If a command, test, edit or file read fails, add an ## Errors section with the exact command or path, the exit code and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
@@ -482,10 +493,19 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
   });
 }
 
-/** Tool names that write files in the host; all are refused in the main session. */
-const PRIMARY_WRITE_TOOLS = new Set(["edit", "write", "patch"]);
-/** Broad-search tools that the explorer owns under the default strict policy. */
-const PRIMARY_SEARCH_TOOLS = new Set(["grep", "glob", "semantic_search", "list"]);
+/**
+ * A worker only pays off when its assignment owns more than one file: two or
+ * more children can run concurrently, while a single-file edit is faster in the
+ * main session. Returns the refusal message, or null when the launch may run.
+ */
+export function burstWorkerAssignmentError(prompt: string): string | null {
+  const files = parseAssignedFiles(prompt);
+  if (files.length >= 2) return null;
+  return `[Burst Mode] \`${BURST_WORKER_AGENT}\` is for multi-file assignments, but this one lists ${
+    files.length === 1 ? "only one path" : "no paths"
+  } under \`Files:\`. Edit a single file directly in the main session; delegate only a group of at least two owned files so the concurrent work pays off.`;
+}
+
 /** The pre-2.x name for the host's subagent tool. */
 const LEGACY_SUBAGENT_TOOL = "task";
 /**
@@ -507,12 +527,17 @@ export interface BurstEnforcementOptions {
 }
 
 /**
- * Enforce the Burst contract in the main conversation instead of leaving it to
- * the model's goodwill. The main agent keeps planning, targeted `read`, shell
- * verification and review, but its own write tools are refused so edits go to
- * `burst-worker`, and under the default `strict` policy its broad searches are
- * refused so investigation goes to `burst-explore`. Child sessions and the two
- * Burst agents are exempt.
+ * Advisory Burst Mode enforcement. Only `subagent` calls are inspected: the
+ * main session keeps its own `read`, `shell`, `edit`, `write`, `patch`,
+ * `grep`, `glob`, `semantic_search` and directory-listing tools, so it may
+ * read and edit directly and use a child only when it is worth it.
+ *
+ * A Burst child may launch only the two Burst agents (an explorer for
+ * investigation, a worker for multi-file groups) or a safety agent such as
+ * `document-reviewer`; anything else would bypass the configured agents. The
+ * legacy `task` tool is always refused, because it does not accept a Burst
+ * agent. The pre-2.x `"writes"` policy is an alias for `"strict"`; both mean
+ * the delegation policy and neither blocks the main session's own tools.
  */
 export async function registerBurstEnforcement(
   ctx: BurstContext,
@@ -530,44 +555,32 @@ export async function registerBurstEnforcement(
 
   await ctx.tool.hook("execute.before", async (event) => {
     const tool = String(event.tool);
-    const write = PRIMARY_WRITE_TOOLS.has(tool);
-    const search = PRIMARY_SEARCH_TOOLS.has(tool);
-    const subagent = tool === "subagent";
-    const legacySubagent = tool === LEGACY_SUBAGENT_TOOL;
-    if (!write && !subagent && !legacySubagent && !(config.enforce === "strict" && search)) return;
+    if (tool !== "subagent" && tool !== LEGACY_SUBAGENT_TOOL) return;
     if (options.eligible && !options.eligible(event.sessionID)) return;
 
     const agent = await agentOf(event);
     if (agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT) return;
     if (!(await isPrimarySession(event.sessionID))) return;
 
-    if (subagent) {
-      // Delegating to a general-purpose agent would bypass the configured Burst
-      // model and its file-ownership guards, so the main session may only open
-      // the two Burst children and the safety agents that quarantine untrusted
-      // input.
-      const target = (event.input as { agent?: unknown } | undefined)?.agent;
-      if (target === BURST_EXPLORE_AGENT || target === BURST_WORKER_AGENT) return;
-      if (typeof target === "string" && SAFETY_SUBAGENTS.has(target)) return;
-      throw new Error(
-        `[Burst Mode] \`subagent\` in a Burst conversation may only launch \`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or a safety agent; ` +
-          `\`${typeof target === "string" ? target : "that agent"}\` would bypass the configured Burst agents. Pick the explorer for read-only investigation or the worker for edits.`,
-      );
-    }
-    if (legacySubagent) {
+    if (tool === LEGACY_SUBAGENT_TOOL) {
       throw new Error(
         `[Burst Mode] \`${LEGACY_SUBAGENT_TOOL}\` bypasses the configured Burst agents. Use \`subagent\` with \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` instead.`,
       );
     }
-    if (write) {
-      throw new Error(
-        `[Burst Mode] \`${tool}\` is reserved for \`${BURST_WORKER_AGENT}\` in this main session. ` +
-          "Fix the types, signatures and naming first, then launch the worker with the precise change and every owned path under a `Files:` line; review its report and diff yourself.",
-      );
+
+    const input = event.input as { agent?: unknown; prompt?: unknown } | undefined;
+    const target = input?.agent;
+    if (target === BURST_EXPLORE_AGENT) return;
+    if (target === BURST_WORKER_AGENT) {
+      const message = burstWorkerAssignmentError(typeof input?.prompt === "string" ? input.prompt : "");
+      if (message !== null) throw new Error(message);
+      return;
     }
+    if (typeof target === "string" && SAFETY_SUBAGENTS.has(target)) return;
     throw new Error(
-      `[Burst Mode] \`${tool}\` is reserved for \`${BURST_EXPLORE_AGENT}\` in this main session. ` +
-        "Launch one explorer per independent question; it returns compact `path:line` findings. Use `read` for a specific file the next step already names.",
+      `[Burst Mode] \`subagent\` in a Burst conversation may only launch \`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or a safety agent; ` +
+        `\`${typeof target === "string" ? target : "that agent"}\` would bypass the configured Burst agents. ` +
+        "Prefer the explorer for read-only investigation and the worker only for assignments that edit at least two files.",
     );
   });
 }
@@ -703,24 +716,301 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
       ? "Launch as many independent explorers as the task can use well; they run concurrently."
       : `Keep at most ${config.multiLimit} explorer subagent${config.multiLimit === 1 ? "" : "s"} in flight; another explorer launch is refused until one reports.`;
   const enforcement =
-    config.enforce === "strict"
-      ? "Enforcement is on: this main session's own `edit`/`write`/`patch` and `grep`/`glob`/`semantic_search`/`list` calls are refused, and `subagent` may only launch the two Burst agents (or a safety agent such as `document-reviewer`); the legacy `task` tool is refused. Delegate edits to the worker and broad searches to the explorer; `read` and `shell` remain available for planning, verification and review."
-      : config.enforce === "writes"
-        ? "Enforcement is on: this main session's own `edit`/`write`/`patch` calls are refused, and `subagent` may only launch the two Burst agents (or a safety agent such as `document-reviewer`); the legacy `task` tool is refused. Delegate edits to the worker; broad searches remain available but the explorer is still the better choice."
-        : "Enforcement is off: the rules above are advisory; make the delegation choice yourself.";
+    config.enforce === "off"
+      ? "Enforcement is off: these rules are advisory, so make the delegation choice yourself."
+      : "Enforcement is on, but only for `subagent` calls: a main session may launch the two Burst agents (plus safety agents such as `document-reviewer`); a legacy `task` call is refused. A `burst-worker` launch needs at least two paths under a `Files:` line. The main session's own `read`, `shell`, `edit`, `write`, `patch`, `grep`, `glob`, `semantic_search` and `list` calls are not blocked, so read and edit directly when that is faster.";
   return [
     "## Burst Mode",
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
-    "Launch them with the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks.",
-    "Each child posts its reply to you as a `<background-result kind=\"subagent\">` message and wakes you when it finishes. If you need that report to decide the next step, end your response after the launches instead of polling, sleeping or repeating the child's work yourself; the message arrives and you continue with every child's progress preserved.",
+    "Launch them with the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Burst Mode holds the turn open while children run (an `experimental.idle` wait on the pending children), so never end your turn just because a subagent was launched, and do not poll, sleep in prose or repeat the child's work; each `<background-result>` arrives when a child reports.",
+    "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate.",
     "Reuse the `sessionID` a launch returned to send that child a follow-up instead of relaunching an identical assignment.",
-    `- Exploration: use \`${BURST_EXPLORE_AGENT}\` once per independent question. It works read-only and returns findings that carry \`path:line\` references, so use its map instead of re-running the search.`,
-    `- Implementation: fix the types, function signatures, naming conventions and example to follow before delegating. Use \`${BURST_WORKER_AGENT}\` and list every path it owns under a \`Files:\` line in the prompt; put the precise change in the prompt, the pattern to mirror under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`.`,
+    `- Exploration (default): launch \`${BURST_EXPLORE_AGENT}\` before a repo-wide \`grep\`/\`glob\`/\`semantic_search\` or a multi-file read, including every "where is this handled" question. Do not investigate broadly in the main context when the explorer can return \`path:line\` findings; read a single named file directly only when the next step already names it.`,
+    `- Implementation: use \`${BURST_WORKER_AGENT}\` only when the change touches at least two files; a single-file edit is faster in the main session and a one-file worker launch is refused. Fix the types, function signatures, naming conventions and example to follow before delegating, list every path it owns under a \`Files:\` line, and put the precise change in the prompt, the pattern to mirror under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`.`,
     "- A file may belong to only one live worker. Never assign the same path to two `burst-worker` calls in flight; sequence workers that would share a path. The host blocks edits outside a worker's `Files:` list and edits to a path another live worker owns.",
     `- ${limit}`,
     `- ${enforcement}`,
     "Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary.",
   ].join("\n");
+}
+
+/**
+ * Register the idle hooks that keep a main conversation from ending while a
+ * Burst child runs or finishes silently.
+ *
+ * The wait hook keeps the turn open until a child reports, with a 10 minute
+ * ceiling that bounds the wait when a child dies silently. The nudge hook
+ * inspects a child that has stopped and, when its final message does not carry
+ * a usable report plus every failure text it observed, resumes it with a nudge.
+ * Both hooks fire once per plugin setup, so the classifier-enabled path and
+ * the classifier-disabled path keep the children under observation either way.
+ */
+export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
+  const isPrimarySession = createPrimarySessionResolver(ctx);
+  // Keep the execution open while Burst children run. A session would otherwise
+  // go idle right after the launch calls returned, and an idle session stops
+  // starting new work; waiting on the pending child keeps the turn alive until
+  // its report arrives. One report is enough to wake the parent, and the 10
+  // minute ceiling bounds the wait when a child dies silently.
+  const waitingChildren = new Set<string>();
+  // Children already asked for a report. A child is nudged at most once per
+  // plugin setup, so a resumed child that stops again cannot loop the nudge.
+  const nudgedChildren = new Set<string>();
+  type BurstChild = { id: string; agent: string };
+
+  /** A tool failure observed in a transcript, with the tool that produced it. */
+  type TranscriptFailure = { tool: string; message: string };
+
+  /**
+   * Read a child transcript and split the tail after its last user message into
+   * prose (the agent's report) and the tool failures in that same tail. The
+   * message/part filters mirror the nudge hook, so both paths agree on what
+   * counts as the assignment's output. The caller must fail open: a read
+   * failure is reported by the caller, not thrown here.
+   */
+  const readChildTranscript = async (
+    sessionID: string,
+  ): Promise<{ text: string; failures: TranscriptFailure[] }> => {
+    const messages = await ctx.session.context({ sessionID });
+    // Only the tail after the last user message is this assignment's output.
+    let lastUserIndex = -1;
+    messages.forEach((message, index) => {
+      if (message.type === "user") lastUserIndex = index;
+    });
+    const text: string[] = [];
+    const failures: TranscriptFailure[] = [];
+    for (const message of messages.slice(lastUserIndex + 1)) {
+      if (message.type !== "assistant") continue;
+      for (const part of message.content) {
+        if (part.type === "text") {
+          if (part.text.length > 0) text.push(part.text);
+        } else if (part.type === "tool" && part.state.status === "error") {
+          failures.push({ tool: part.name, message: part.state.error.message });
+        }
+      }
+    }
+    return { text: text.join("\n"), failures };
+  };
+
+  /** The child session a background entry represents, if it is a Burst subagent. */
+  const burstChildOf = (background: unknown): BurstChild | undefined => {
+    if (!background || typeof background !== "object") return undefined;
+    const child = background as {
+      kind?: unknown;
+      childSessionID?: unknown;
+      agent?: unknown;
+    };
+    if (child.kind !== "subagent") return undefined;
+    if (typeof child.childSessionID !== "string" || typeof child.agent !== "string") return undefined;
+    return { id: child.childSessionID, agent: child.agent };
+  };
+
+  // The idle background entry carries the child to wait on in childSessionID;
+  // read it defensively because the hook event is structurally typed.
+  await ctx.session.hook("experimental.idle", async (event) => {
+    try {
+      if (!(await isPrimarySession(event.sessionID))) return;
+      const children = (event.background ?? [])
+        .map(burstChildOf)
+        .filter(
+          (child): child is BurstChild =>
+            child !== undefined &&
+            (child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT) &&
+            !waitingChildren.has(child.id),
+        );
+      if (children.length === 0) return;
+      for (const child of children) waitingChildren.add(child.id);
+      const message = [
+        "Burst subagent(s) are still running:",
+        ...children.map((child) => `  - \`${child.id}\` (${child.agent})`),
+        "",
+        "Do not end this turn while they run: Burst Mode holds it open with an `experimental.idle` wait on the pending children, and the parent wakes with each `<background-result>` when one reports.",
+        "Inspect each child's exact error through its `subagent` sessionID before retrying, and do not launch a duplicate.",
+        "Continue once the results arrive, or report the blocker if a child cannot finish.",
+      ].join("\n");
+      type WaitOutcome =
+        | { kind: "reported"; child: BurstChild }
+        | { kind: "failed"; child: BurstChild; detail: string }
+        | { kind: "timeout" };
+      const report = Promise.race(
+        children.map(async (child): Promise<WaitOutcome> => {
+          try {
+            await ctx.session.wait({ sessionID: child.id });
+            return { kind: "reported", child };
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { kind: "failed", child, detail: `Waiting on \`${child.id}\` (${child.agent}) failed: ${detail}` };
+          }
+        }),
+      );
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<WaitOutcome>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "timeout" }), BURST_CHILD_WAIT_TIMEOUT_MS);
+      });
+      try {
+        const outcome = await Promise.race([report, timeout]);
+        // The synthetic message names the children; relay what their
+        // transcripts already record so the main agent does not have to guess.
+        // A transcript that cannot be read is named too, and neither read
+        // failure nor the synthetic call itself may break the hook.
+        const errorLines: string[] = [];
+        const hasProse: boolean[] = [];
+        const targets = outcome.kind === "timeout" ? children : [outcome.child];
+        for (const child of targets) {
+          try {
+            const transcript = await readChildTranscript(child.id);
+            hasProse.push(transcript.text.trim().length > 0);
+            for (const failure of transcript.failures) {
+              if (transcript.text.includes(failure.message)) continue;
+              errorLines.push(`- \`${child.id}\` (${child.agent}) — ${failure.tool}: ${failure.message}`);
+            }
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            errorLines.push(`Could not read transcript for \`${child.id}\` (${child.agent}): ${detail}`);
+            hasProse.push(false);
+          }
+        }
+        const reportedWithProse = outcome.kind === "reported" && hasProse.every(Boolean);
+        // A reported child normally carried its report in the
+        // `<background-result>` that woke the parent, so only a child that stopped
+        // with an empty transcript (or a full timeout) needs the synthetic wake
+        // with the reason below. A reported child whose report omitted a tool error
+        // recorded in its transcript still needs that error relayed, so early return
+        // only when every target has prose and no failure text is missing.
+        if (reportedWithProse && errorLines.length === 0) return;
+        const observedErrors =
+          errorLines.length > 0
+            ? `Observed child errors:\n${errorLines.join("\n")}`
+            : "No tool error is recorded in the child transcript(s); inspect the child session before retrying.";
+        const reason = (() => {
+          switch (outcome.kind) {
+            case "timeout":
+              return `The ${BURST_CHILD_WAIT_TIMEOUT_MS / 60_000}-minute wait timed out.`;
+            case "failed":
+              return `${outcome.detail}\n\nThe other children may still be running; inspect this child's session before retrying or relaunching it.`;
+            case "reported":
+              return reportedWithProse
+                ? `\`${outcome.child.id}\` (${outcome.child.agent}) reported without relaying every error recorded in its transcript. Inspect its session before retrying.`
+                : `\`${outcome.child.id}\` (${outcome.child.agent}) stopped without a final report. Inspect its session before retrying or relaunching it.`;
+          }
+        })();
+        try {
+          await ctx.session.synthetic({
+            sessionID: event.sessionID,
+            text: `${message}\n\n${reason}\n\n${observedErrors}`,
+            description:
+              outcome.kind === "reported"
+                ? reportedWithProse
+                  ? "Burst subagent report omitted errors"
+                  : "Burst subagent stopped without a report"
+                : outcome.kind === "timeout"
+                  ? "Burst subagent wait timed out"
+                  : "Burst subagent wait failed",
+            resume: true,
+          });
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          console.warn(`[Burst Mode] synthetic wake failed: ${detail}`);
+        }
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        for (const child of children) waitingChildren.delete(child.id);
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`[Burst Mode] idle wait failed: ${detail}`);
+    }
+  });
+
+  // A child may stop silently (crash, model error, a truncated final message)
+  // and never post a background result. Idle fires for the child too, so the
+  // hook reads the child's transcript and nudges it once to report its failures
+  // in the exact shape the main agent expects. The nudge is idempotent per
+  // child and the hook must never break the host.
+  await ctx.session.hook("experimental.idle", async (event) => {
+    try {
+      const session = await ctx.session.get({ sessionID: event.sessionID });
+      if (!session.parentID) return;
+      if (session.agent !== BURST_EXPLORE_AGENT && session.agent !== BURST_WORKER_AGENT) return;
+      // A child that still owns a shell or subagent is waiting on work, not
+      // stopped silently; its own notice will fire this hook again.
+      if ((event.background ?? []).length > 0) return;
+      if (nudgedChildren.has(session.id)) return;
+
+      // Re-read through the shared helper: prose plus the tool failures in the
+      // tail after the last user message. A read failure is not a stop signal,
+      // so it is reported in the nudge instead of being swallowed.
+      let report: string;
+      let failures: TranscriptFailure[];
+      try {
+        const transcript = await readChildTranscript(session.id);
+        report = transcript.text;
+        failures = transcript.failures;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        nudgedChildren.add(session.id);
+        try {
+          await ctx.session.synthetic({
+            sessionID: session.id,
+            description: "Burst child report required",
+            resume: true,
+            text: [
+              "Your last stop did not include a complete report. Do not end without one now.",
+              "Rewrite your final message as:",
+              "## Result — what you completed, what you could not, and the files or paths involved.",
+              "## Errors — for every tool call that failed: the tool or command, the path, the exit code when the tool reported one, and the exact error text. Write \"None\" only if nothing failed. Never omit, summarize or paraphrase an error.",
+              "## Next — exactly what the main agent must do next, or \"Nothing\".",
+              "",
+              "The child transcript could not be read, so no failure text is available from it: exact error",
+              `- \`${detail}\``,
+            ].join("\n"),
+          });
+        } catch (nudgeError) {
+          const nudgeDetail = nudgeError instanceof Error ? nudgeError.message : String(nudgeError);
+          console.warn(`[Burst Mode] child report nudge failed: ${nudgeDetail}`);
+          // The child never received the nudge, so it must not stay excluded
+          // from the next idle: let a later idle retry it.
+          nudgedChildren.delete(session.id);
+        }
+        return;
+      }
+      const missingErrorText = failures.filter((failure) => !report.includes(failure.message));
+      if (report.trim().length > 0 && missingErrorText.length === 0) return;
+
+      nudgedChildren.add(session.id);
+      const nudge = [
+        "Your last stop did not include a complete report. Do not end without one now.",
+        "Rewrite your final message as:",
+        "## Result — what you completed, what you could not, and the files or paths involved.",
+        "## Errors — for every tool call that failed: the tool or command, the path, the exit code when the tool reported one, and the exact error text. Write \"None\" only if nothing failed. Never omit, summarize or paraphrase an error.",
+        "## Next — exactly what the main agent must do next, or \"Nothing\".",
+      ];
+      if (missingErrorText.length > 0) {
+        nudge.push(
+          "",
+          "Failures observed in this turn:",
+          ...missingErrorText.map((failure) => `- ${failure.tool}: ${failure.message}`),
+        );
+      }
+      try {
+        await ctx.session.synthetic({
+          sessionID: session.id,
+          description: "Burst child report required",
+          resume: true,
+          text: nudge.join("\n"),
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[Burst Mode] child report nudge failed: ${detail}`);
+        // The child never received the nudge, so it must not stay excluded
+        // from the next idle: let a later idle retry it.
+        nudgedChildren.delete(session.id);
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`[Burst Mode] child report nudge failed: ${detail}`);
+    }
+  });
 }
 
 /**

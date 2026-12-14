@@ -42,13 +42,14 @@
     //   multiLimit   optional cap on concurrent explorer subagents; a further
     //                explorer launch is refused until one reports. File workers
     //                are limited by the one-worker-per-file rule instead.
-    //   enforce      strict (default) refuses the main session's own writes and
-    //                broad searches, writes refuses only its writes, off keeps
-    //                the old advisory behaviour. While enforcing, the main
-    //                session may open only burst-explore or burst-worker
-    //                through `subagent` (plus the document-reviewer and
-    //                image-scrubber safety agents); direct edit/write/patch
-    //                calls and the legacy task tool are refused.
+    //   enforce      strict (default) and the legacy "writes" alias both apply
+    //                only the delegation policy, never a write/search block:
+    //                "off" makes the delegation rules advisory. While enforcing,
+    //                `subagent` may open only burst-explore or burst-worker
+    //                (plus the document-reviewer and image-scrubber safety
+    //                agents); the main session keeps its own edit/write/patch
+    //                and broad search tools, and a one-file worker launch is
+    //                refused. The legacy task tool is refused.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -177,10 +178,22 @@
     // exploration and file work runs concurrently; explorers report path:line
     // findings and workers edit only their assigned files. Add this block to
     // the entry above to enable it. `model` is optional (cheapest paid
-    // tool-capable model of the provider is used) and `multiLimit` caps how many explorer
-    // subagents may be in flight; workers follow the one-worker-per-file rule.
-    // With the default `enforce: "strict"` the main session cannot edit or run
-    // broad searches itself: it must delegate to these two agents.
+    // tool-capable model of the provider is used) and `multiLimit` caps
+    // how many explorer subagents may be in flight; workers follow the
+    // one-worker-per-file rule.
+    // With the default `enforce: "strict"` (or the legacy `"writes"` alias) only
+    // the delegation policy is enforced: `subagent` may open only these two
+    // agents or a safety agent, a one-file worker launch is refused, and
+    // workers are limited to their assigned files — the main session keeps its
+    // own edit/write/patch and broad search tools, though it is strongly
+    // advised to use `burst-explore` for broad searches and `burst-worker` only
+    // for assignments that own at least two files. The turn stays open while
+    // the children run (an `experimental.idle` wait, whose 10-minute synthetic
+    // resume names the child ids and relays the child-transcript errors when
+    // it can read them, or the reason a transcript could not be read), and
+    // each child must report an `## Errors` section with the exact failed
+    // command/path, the exit code when the tool reports one and the full
+    // error text.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {

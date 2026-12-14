@@ -91,6 +91,7 @@ import {
   recentProseContext,
   recordConfidenceResult,
   requiredConfidenceStage,
+  resumeConfidenceRequestState,
   shortTermMemoryEligible,
   scoreCommandDanger,
   SHELL_GUARD_THRESHOLD,
@@ -102,6 +103,7 @@ import {
   createPrimarySessionResolver,
   registerBurstAgents,
   registerBurstEnforcement,
+  registerBurstIdle,
   registerBurstNote,
   resolveBurstConfig,
 } from "./burst";
@@ -335,6 +337,17 @@ export default Plugin.define({
       }
     }
     const activeBurst = burstActive ? burstConfig : null;
+    // The idle hooks live with the Burst setup, so they fire for every
+    // classifier path. Registering them here, before the `!config` early return,
+    // is what keeps the turn open once a child is launched.
+    if (activeBurst) {
+      try {
+        await registerBurstIdle(ctx);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[Burst Mode] idle hooks unavailable: ${detail}`);
+      }
+    }
 
     const config = resolveConfig((ctx.options ?? {}) as Record<string, unknown>);
     if (!config) {
@@ -652,10 +665,12 @@ export default Plugin.define({
       const activePromptKey = activePromptBySession.get(event.sessionID) ?? "";
       const confidenceKey = activePromptKey || promptKey;
       let confidenceState = confidenceStateBySession.get(event.sessionID);
-      if (!confidenceState || confidenceState.promptKey !== confidenceKey) {
+      if (!confidenceState) {
         confidenceState = createConfidenceRequestState(confidenceKey);
-        confidenceStateBySession.set(event.sessionID, confidenceState);
+      } else {
+        confidenceState = resumeConfidenceRequestState(confidenceState, confidenceKey);
       }
+      confidenceStateBySession.set(event.sessionID, confidenceState);
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
       // True exactly for the first model call of a user request. Request-level
       // semantic decisions (memory retrieval, skill matching) are computed once
@@ -1379,9 +1394,13 @@ export default Plugin.define({
           // Only advertise the cache after the file was actually ensured: a
           // project without .ai/ (or a read-only one) should not tempt the
           // model into calling tools that cannot work.
-          if (await ensureShortTermMemory(shortTermRoot, event.sessionID, shortTermTask)) {
+          const shortTerm = await ensureShortTermMemory(shortTermRoot, event.sessionID, shortTermTask);
+          if (shortTerm) {
             scheduleShortTermCapture(embeddings, shortTermRoot, event.sessionID, shortTermTask, messages);
-            event.system.push({ type: "text", text: buildShortTermMemoryNote() });
+            const noGoalInProgress =
+              shortTerm.goals.some((goal) => goal.status === "pending") &&
+              !shortTerm.goals.some((goal) => goal.status === "in-progress");
+            event.system.push({ type: "text", text: buildShortTermMemoryNote(noGoalInProgress) });
           }
         }
       }
@@ -2228,7 +2247,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PLAN_TOOL,
           description:
-            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Include every goal on each call. Track status with cardinal_progress.",
+            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Include every goal on each call. Track status with cardinal_progress. After approval, mark the first goal in-progress with cardinal_progress before starting it.",
           input: {
             type: "object",
             properties: {
@@ -2267,7 +2286,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PROGRESS_TOOL,
           description:
-            "Update one goal's status in .ai/SHORTTERM.md. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on.",
+            "Update one goal's status in .ai/SHORTTERM.md. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on. Call it immediately when a goal starts (in-progress) and again when it finishes (done), before starting the next goal; do not batch the updates at the end.",
           input: {
             type: "object",
             properties: {

@@ -3666,16 +3666,18 @@ export const SHORT_TERM_MAX_GOAL_CHARS = 300;
 // reminder still fits a small model's context. The count is only a safety
 // valve for pathologically short entries.
 //
-// The budget must comfortably exceed one capture pass. At the old
-// 12,000-character budget a modest 12-finding pass (findings are capped at 500
-// characters) filled half the cache, and two or three passes pushed the
-// findings the task started from out of the file: a 500-character finding costs
-// 502 characters, so the file held only 23 lines before the oldest were
-// dropped. 64,000 characters holds over 120 such findings, which is several
-// full passes even at the per-pass cap.
-export const SHORT_TERM_MAX_FINDINGS = 240;
+// The budget must comfortably exceed one capture pass and, more importantly,
+// the requested ~1000-line capacity for a task: 512,000 characters holds
+// roughly 1000 findings at the 500-character cap. These are safety valves, not
+// a rotation window, so the oldest findings are only dropped by the host when
+// a pass genuinely overflows. At the old 12,000-character budget a modest
+// 12-finding pass (findings are capped at 500 characters) filled half the
+// cache, and two or three passes pushed the findings the task started from out
+// of the file: a 500-character finding costs 502 characters, so the file held
+// only 23 lines before the oldest were dropped.
+export const SHORT_TERM_MAX_FINDINGS = 1000;
 export const SHORT_TERM_MAX_FINDING_CHARS = 500;
-export const SHORT_TERM_FINDINGS_MAX_CHARS = 64_000;
+export const SHORT_TERM_FINDINGS_MAX_CHARS = 512_000;
 // One reasoning batch must not flood the cache. The most finding-shaped
 // sentences are kept; the embedding duplicate gate runs afterwards. The cap is
 // generous enough that a rich reasoning block keeps its root causes and
@@ -4774,8 +4776,14 @@ export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
       lines.push(`${index + 1}. [${statusLabel(goal.status)}] ${goal.text}${note}`);
     });
     lines.push(
-      "Update a goal with cardinal_progress as soon as its status changes; the plan and findings persist for the whole task.",
+      "Call cardinal_progress as soon as a goal starts (in-progress) and again when it finishes (done), before starting the next step; never batch the updates at the end.",
     );
+    if (
+      snapshot.goals.some((goal) => goal.status === "pending") &&
+      !snapshot.goals.some((goal) => goal.status === "in-progress")
+    ) {
+      lines.push("No goal is marked in progress. Mark the goal you are working on before continuing.");
+    }
   }
   if (snapshot.findings.length === 0) {
     lines.push("Findings: none recorded yet.");
