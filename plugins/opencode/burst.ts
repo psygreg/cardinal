@@ -21,6 +21,101 @@ export const BURST_EXPLORE_AGENT = "burst-explore";
 export const BURST_WORKER_AGENT = "burst-worker";
 /** Plugin tool that sleeps and polls the Burst children of a main session. */
 export const BURST_WAIT_TOOL = "burst_wait";
+/** A complete child session id: `ses_` plus 12 hex chars and 14 letters/digits. */
+export const BURST_SESSION_ID_PATTERN = "^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$";
+
+/**
+ * Every JSON-schema string node under `properties.sessionID` must carry this
+ * description: a truncated prefix is the exact cause of the host's
+ * "Subagent session not found" refusal.
+ */
+const SESSION_ID_JSON_DESCRIPTION =
+  "A complete child session ID returned by `subagent` or `burst_wait`: 30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN` (4 + 12 hex + 14 letters/digits). Copy it verbatim from the tool result; never pass `ses` or any shortened prefix. Omit `sessionID` to launch a new subagent.";
+
+/** Whether `value` is a full 30-character session id as the host schema expects. */
+const BURST_SESSION_ID_REGEX = new RegExp(`^${BURST_SESSION_ID_PATTERN}$`);
+
+/** Whether `value` is a complete 30-character session id (never a prefix). */
+export function isFullBurstSessionID(value: string): boolean {
+  return typeof value === "string" && BURST_SESSION_ID_REGEX.test(value.trim());
+}
+
+/**
+ * Rewrite every string schema node under `properties.sessionID` of the host's
+ * `subagent` input so it demands a complete session id instead of the `^ses`
+ * prefix. Only that subtree is mutated; returns true when at least one node was
+ * patched, and false on malformed input.
+ */
+export function patchSubagentSessionIDSchema(input: unknown): boolean {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return false;
+  const properties = (input as Record<string, unknown>).properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false;
+  const sessionID = (properties as Record<string, unknown>).sessionID;
+  if (!sessionID || typeof sessionID !== "object") return false;
+  let patched = false;
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const entry of node) walk(entry);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const record = node as Record<string, unknown>;
+    if (record.type === "string") {
+      record.pattern = BURST_SESSION_ID_PATTERN;
+      record.description = SESSION_ID_JSON_DESCRIPTION;
+      patched = true;
+    }
+    for (const key of ["anyOf", "items", "properties", "$defs", "definitions", "oneOf", "allOf"] as const) {
+      const value = record[key];
+      if (value === undefined) continue;
+      if (Array.isArray(value) || (value && typeof value === "object")) walk(value);
+    }
+  };
+  walk(sessionID);
+  return patched;
+}
+
+/**
+ * Resolve a truncated id against a candidate list: an exact hit wins, otherwise
+ * a unique prefix resolves and every prefix hit is returned so the caller can
+ * reject ambiguity.
+ */
+export interface BurstSessionIDResolution {
+  requested: string;
+  resolved?: string;
+  matches: string[];
+}
+
+export function resolveBurstSessionID(requested: string, candidates: ReadonlyArray<string>): BurstSessionIDResolution {
+  const trimmed = requested.trim();
+  if (trimmed.length === 0) return { requested: "", matches: [] };
+  const exact = candidates.find((id) => id === trimmed);
+  if (exact !== undefined) return { requested: trimmed, resolved: trimmed, matches: [trimmed] };
+  const matches = candidates.filter((id) => id.startsWith(trimmed));
+  return trimmed.length === 0
+    ? { requested: trimmed, matches }
+    : { requested: trimmed, ...(matches.length === 1 ? { resolved: matches[0] } : {}), matches };
+}
+
+/** Expand prefixes to every exact or prefix match, keeping unknown ids visible. */
+export function expandBurstSessionIDs(
+  requested: ReadonlyArray<string>,
+  candidates: ReadonlyArray<string>,
+): string[] {
+  const expanded: string[] = [];
+  const seen = new Set<string>();
+  for (const value of requested) {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) continue;
+    const matches = candidates.filter((id) => id === trimmed || id.startsWith(trimmed));
+    for (const id of matches.length > 0 ? matches : [trimmed]) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      expanded.push(id);
+    }
+  }
+  return expanded;
+}
 
 /**
  * Ceiling for holding the main execution open while a Burst child reports.
@@ -778,7 +873,7 @@ function renderBurstWait(
   if (statuses.length === 0) {
     const unknown =
       requested.length > 0
-        ? ` None of the requested sessionIDs (${requested.map((id) => `\`${id}\``).join(", ")}) is a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` child of this conversation, so a launch may have failed or targeted another subagent.`
+        ? ` None of the requested sessionIDs (${requested.map((id) => `\`${id}\``).join(", ")}) is a complete \`ses_...\` ID of a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` child of this conversation (30 characters copied verbatim from a \`subagent\` result, never \`ses\` or a prefix); a launch may have failed or targeted another subagent.`
         : "";
     return (
       `[Burst Mode] \`${BURST_WAIT_TOOL}\` found no live or recent Burst children.${unknown} ` +
@@ -794,7 +889,7 @@ function renderBurstWait(
   const unknown = requested.filter((id) => !statuses.some((status) => status.id === id));
   if (unknown.length > 0) {
     lines.push(
-      `- No Burst child of this conversation has ${unknown.map((id) => `\`${id}\``).join(", ")}; that launch may have failed.`,
+      `- No complete \`ses_...\` ID among the requested (${unknown.map((id) => `\`${id}\``).join(", ")}) matches a ${BURST_EXPLORE_AGENT} or ${BURST_WORKER_AGENT} child of this conversation; that launch may have failed or the ID was shortened. Copy the complete 30-character session ID (never \`ses\` or a prefix) or omit \`sessionIDs\` to poll active children.`,
     );
   }
   let running = 0;
@@ -856,15 +951,19 @@ function renderBurstWait(
  * launch, so the polling contract is restated here on top of the note.
  */
 export async function registerBurstSubagentGuidance(ctx: BurstContext): Promise<void> {
+  const isPrimarySession = createPrimarySessionResolver(ctx);
   const guidance =
     `Burst Mode is on. After launching, call \`${BURST_WAIT_TOOL}\` with the returned sessionIDs and keep polling it while any child runs: ` +
     "it sleeps a few seconds and returns each child as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. " +
     "Do not end the turn, sleep in prose or repeat a child's work before a report arrives. " +
-    "If a child stops without a report or records an error, inspect that sessionID and send a follow-up instead of relaunching a duplicate.";
+    "If a child stops without a report or records an error, inspect that sessionID and send a follow-up instead of relaunching a duplicate. " +
+    `Always pass complete session IDs verbatim: they are 30 characters shaped like \`ses_0123456789abABCDEFGHIJKLMN\` (4 + 12 hex + 14 letters/digits), never the prefix \`ses\` or a shortened id. ` +
+    "Copy the exact ID from the `subagent` result or the `burst_wait` output; omit `sessionID` to launch a new child.";
   await ctx.tool.transform((editor) => {
     // A host without `update` simply keeps its own description; the note covers it.
     if (typeof editor.update !== "function") return;
-    const patch = (tool: { description: string }): void => {
+    const patch = (tool: { description?: string; input?: unknown }): void => {
+      patchSubagentSessionIDSchema(tool.input);
       if (typeof tool.description !== "string") return;
       if (tool.description.includes(BURST_WAIT_TOOL)) return;
       // Drop the host's "do not poll" sentence instead of leaving two rules
@@ -880,6 +979,19 @@ export async function registerBurstSubagentGuidance(ctx: BurstContext): Promise<
       if (tool.name === "subagent" && tool.id !== "subagent") editor.update(tool.id, patch);
     }
   });
+  // Upgrade the outgoing `subagent` schema's `sessionID` pattern so the host
+  // never refuses the bare prefix, and repair a truncated id before the host
+  // validates it. Advisory only: failures must not take the feature down.
+  await ctx.session.hook("context", async (event) => {
+    if (!event.tools) return;
+    if (!(await isPrimarySession(event.sessionID))) return;
+    const patchTool = (tool: unknown): void => {
+      const candidate = tool as { input?: unknown } | undefined;
+      patchSubagentSessionIDSchema(candidate?.input);
+    };
+    patchTool(event.tools["subagent"]);
+    patchTool(event.tools["task"]);
+  });
 }
 
 /**
@@ -894,7 +1006,7 @@ export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
     editor.add({
       name: BURST_WAIT_TOOL,
       description:
-        "Sleep and poll the Burst subagents launched from this main conversation. Call it right after the `subagent` launches and again while any child is running: it waits up to `seconds` (default 20, max 60), polling every few seconds, then returns each child's state (running, reported, failed, stopped without report), last activity and exact transcript errors. Never end the turn while a child runs, and never repeat a child's work. Pass the sessionIDs returned by `subagent` to track one batch, or omit them for every live or recently active Burst child.",
+        "Sleep and poll the Burst subagents launched from this main conversation. Call it right after the `subagent` launches and again while any child is running: it waits up to `seconds` (default 20, max 60), polling every few seconds, then returns each child's state (running, reported, failed, stopped without report), last activity and exact transcript errors. Never end the turn while a child runs, and never repeat a child's work. Pass the complete sessionIDs returned by `subagent` (30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN`, copied verbatim, never the prefix `ses` or a shortened id) to track one batch, or omit them for every live or recently active Burst child.",
       input: {
         type: "object",
         properties: {
@@ -904,9 +1016,14 @@ export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
           },
           sessionIDs: {
             type: "array",
-            items: { type: "string" },
+            items: {
+              type: "string",
+              pattern: BURST_SESSION_ID_PATTERN,
+              description:
+                "Complete child session IDs returned by `subagent` or `burst_wait`: 30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN`, copied verbatim; never `ses` or a shortened prefix. Omit to poll every live or recently active Burst child of this conversation.",
+            },
             description:
-              "Child session IDs returned by `subagent`; omit to poll every live or recently active Burst child of this conversation.",
+              "Child session IDs returned by `subagent`; each is 30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN` (4 + 12 hex + 14 letters/digits). Copy it verbatim and never shorten it to `ses` or a prefix. Omit to poll every live or recently active Burst child of this conversation.",
           },
         },
         additionalProperties: false,
@@ -927,7 +1044,12 @@ export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
             if (typeof value === "string" && value.trim().length > 0) requested.push(value);
           }
         }
-        const uniqueRequested = [...new Set(requested)];
+        const candidateIDs = (
+          (await ctx.session.list({ parentID: sessionID }).catch(() => undefined))?.data ?? []
+        )
+          .filter((child) => child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT)
+          .map((child) => child.id);
+        const uniqueRequested = expandBurstSessionIDs(requested, candidateIDs);
         const rawSeconds =
           typeof input?.seconds === "number" && Number.isFinite(input.seconds)
             ? input.seconds
@@ -1963,9 +2085,115 @@ export async function registerBurstAgents(
     console.warn(`[Burst Mode]: Could not annotate the \`subagent\` tool (${detail}); the note still applies.`);
   }
   await registerBurstGuards(ctx, config);
+  await registerBurstSessionIDRepair(ctx);
   await registerBurstEditRepair(ctx);
   await registerBurstChildGuards(ctx);
   return model;
+}
+
+/**
+ * Keep the `subagent` call on a complete session id. The host validates the
+ * `sessionID` pattern and refuses a bare prefix with "Subagent session not
+ * found", so repair a unique prefix (or expand `burst_wait`) before the host
+ * sees it, and reject an incomplete or ambiguous id with the exact next step.
+ * Runs on every parent session; a child conversation is skipped.
+ */
+export async function registerBurstSessionIDRepair(ctx: BurstContext): Promise<void> {
+  const isPrimarySession = createPrimarySessionResolver(ctx);
+  /** `id` (agent) lines for the conversation's Burst children. */
+  const listChildren = (children: ReadonlyArray<{ id: string; agent?: string }>, ids: ReadonlyArray<string>): string => {
+    if (ids.length === 0) return "no tracked Burst children in this conversation (launch one first)";
+    return ids
+      .map((id) => {
+        const child = children.find((candidate) => candidate.id === id);
+        return `\`${id}\` (${child?.agent ?? "burst"})`;
+      })
+      .join(", ");
+  };
+  const explain = (
+    requested: string,
+    matches: ReadonlyArray<string>,
+    children: ReadonlyArray<{ id: string; agent?: string }>,
+  ): Error => {
+    const listed =
+      matches.length > 0
+        ? matches.map((id) => `\`${id}\` (${children.find((child) => child.id === id)?.agent ?? "burst"})`).join(", ")
+        : listChildren(children, children.map((child) => child.id));
+    return new Error(
+      `[Burst Mode] \`sessionID\` \`${requested}\` ${matches.length > 0 ? `is only a prefix and matches ${matches.length} Burst children in this conversation: ${listed}.` : "is not a complete session ID."} ` +
+        "Retry `subagent` with one complete session ID (30 characters, `ses_...`) copied verbatim from the subagent result or `burst_wait`; never shorten one to `ses` or a prefix, or omit `sessionID` to launch a new subagent.",
+    );
+  };
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    if (event.tool !== "subagent") return;
+    const source = event.input as unknown;
+    if (!source || typeof source !== "object" || Array.isArray(source)) return;
+    const input = source as Record<string, unknown>;
+    const raw = input.sessionID;
+    if (raw === undefined || raw === null) return; // new launch
+    if (typeof raw !== "string") return; // let the host validate non-strings
+    const requested = raw.trim();
+    if (requested.length === 0) {
+      delete input.sessionID;
+      return;
+    }
+    if (raw !== requested) input.sessionID = requested;
+
+    if (!(await isPrimarySession(event.sessionID))) return;
+    const conversation = (await ctx.session.list({ parentID: event.sessionID }).catch(() => undefined))?.data ?? [];
+    const children = conversation.filter(
+      (child) => child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT,
+    );
+    const active = children.filter(
+      (child) =>
+        isLiveBurstSession(child.time) ||
+        Date.now() - (lastActivityOf(child.time) ?? 0) <= BURST_RECENT_CHILD_MS,
+    );
+
+    const activeResolution = resolveBurstSessionID(requested, active.map((child) => child.id));
+    if (activeResolution.resolved !== undefined) {
+      if (activeResolution.resolved !== requested) {
+        input.sessionID = activeResolution.resolved;
+        console.log(`[Burst Mode]: Expanded truncated subagent sessionID '${requested}' to '${activeResolution.resolved}'.`);
+      }
+      return;
+    }
+    if (activeResolution.matches.length > 1) {
+      throw explain(requested, activeResolution.matches, children);
+    }
+
+    const allResolution = resolveBurstSessionID(requested, children.map((child) => child.id));
+    if (allResolution.resolved !== undefined) {
+      if (allResolution.resolved !== requested) {
+        input.sessionID = allResolution.resolved;
+        console.log(`[Burst Mode]: Expanded truncated subagent sessionID '${requested}' to '${allResolution.resolved}'.`);
+      }
+      return;
+    }
+    if (allResolution.matches.length > 1) {
+      throw explain(requested, allResolution.matches, children);
+    }
+
+    // A valid id not listed under this parent may belong to another conversation
+    // (or a resumed session): let the host resolve it.
+    const external = await ctx.session.get({ sessionID: requested }).catch(() => undefined);
+    if (external !== undefined) return;
+
+    if (!isFullBurstSessionID(requested)) {
+      throw new Error(
+        `[Burst Mode] \`sessionID\` \`${requested}\` is not a complete session ID. Session IDs are 30 characters shaped like ` +
+          "`ses_0123456789abABCDEFGHIJKLMN` (4 + 12 hex + 14 letters/digits). A bare prefix such as `ses` or a short id makes the host answer \"Subagent session not found\". " +
+          `Available Burst children in this conversation: ${listChildren(children, children.map((child) => child.id))}. ` +
+          "Copy a complete session ID from the `subagent` result or `burst_wait`. Omit `sessionID` to launch a new subagent.",
+      );
+    }
+    throw new Error(
+      `[Burst Mode] No Burst child session of this conversation has ID \`${requested}\`. ` +
+        `Available Burst children in this conversation: ${listChildren(children, children.map((child) => child.id))}. ` +
+        "Copy a complete session ID from the `subagent` result or `burst_wait`, or omit `sessionID` to launch a new subagent.",
+    );
+  });
 }
 
 /**
@@ -2063,7 +2291,7 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
     `**Writes:** use \`${BURST_WORKER_AGENT}\` for file changes, including a single-file assignment. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit with \`edit\`/\`write\`, keep every \`oldString\` unique and report the check for you to run. The plugin pre-checks and repairs a worker's edit arguments (aliases, fences, escaped newlines, whitespace drift) and points a failed edit at the closest exact text. Reserve direct \`edit\`/\`write\` calls for a specific correction you can name exactly — a changed value, a renamed symbol, one block you have already read — not for routine implementation work.`,
     "**Launch:** use the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
-    "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
+    "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. Pass the complete session IDs verbatim: they are 30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN`, copied from the `subagent` result or `burst_wait` output; never shorten one to `ses` or a prefix. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
     "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
     `- ${enforcement}`,
