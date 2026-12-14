@@ -1,8 +1,8 @@
 // Decision safety/confidence client and shared orchestration primitives.
 //
 // The System One client (shell guardrail and confidence tool), context-window
-// budgeting, transcript utilities, compaction mechanics, tool-exposure planning,
-// loop fingerprints and edit-check parsers.
+// budgeting, transcript utilities, compaction mechanics, loop fingerprints and
+// edit-check parsers.
 
 import { isLocalHost, systemOneEndpoint, systemOneHeaders } from "./provider";
 import type { SystemOneConfig } from "./provider";
@@ -433,7 +433,6 @@ export const SHELL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 
 export const CONFIDENCE_TOOL = "systemone_check_confidence";
 export const TASK_TYPE_TOOL = "systemone_task_type";
-export const TOOL_EXPOSURE_TOOL = "systemone_reveal_tools";
 export const SEMANTIC_SEARCH_TOOL = "semantic_search";
 export const MEMORY_TOOL = "cardinal_remember";
 export const MEMORY_FORGET_TOOL = "cardinal_forget";
@@ -527,8 +526,6 @@ export function isStructuralMessage(msg: any): boolean {
   return proseOfMessage(msg).length === 0;
 }
 
-// Stable key for the active user request, used to scope explicit tool-exposure
-// overrides to that request rather than disabling automatic exposure forever.
 export function latestUserMessage(messages: any[]): any | undefined {
   for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
     if (messages[i]?.role === "user") return messages[i];
@@ -545,6 +542,9 @@ export function promptMessageKey(message: any): string {
   }
 }
 
+// Stable key for the active user request. Request-level caches (history scores,
+// memory retrieval, skill suggestions) are keyed to it so a new prompt starts
+// fresh instead of reusing an earlier request's verdicts.
 export function latestUserPromptKey(messages: any[]): string {
   return promptMessageKey(latestUserMessage(messages));
 }
@@ -1070,57 +1070,6 @@ export function loadedSkillIds(messages: any[]): Set<string> {
   }
   return ids;
 }
-
-// ============ TOOL EXPOSURE (give the model only the tools a task needs) ============
-// Tool schemas (description + JSON schema) are part of the model's input, so
-// dropping tools the task cannot use saves input tokens. The selection is driven
-// by embeddings (embed.ts) and lives in the context hook, which owns the mutable
-// event.tools map (a Record<name, {description, input}>); deleting a key removes
-// the tool from the outgoing request. Without an embeddings endpoint automatic
-// exposure stays off and every tool remains visible.
-//
-// Always-keep core: these are never removed regardless of retrieval, so the
-// model can always find/read/search/edit/shell out. The Code Mode meta-tools
-// (execute, search, skill, question) belong here too: they are harness
-// infrastructure the model calls EVERYTHING through, so dropping one does not
-// trim the request — it strands the whole tool surface. Anything the model has
-// already invoked this session is also kept, so a multi-step task never loses a
-// tool mid-flight. The confidence tool is kept too: the context hook
-// may explicitly instruct the model to call it, while retrieval only sees the
-// user prompt and could otherwise remove it as irrelevant. The tool-exposure
-// recovery tool is also core so it can restore the tools removed by this hook.
-// The semantic search, memory and short-term task-memory tools stay exposed
-// whenever they are registered, so the model can act on the orientation,
-// retrieval and short-term reminder notes.
-export const TOOL_CORE = new Set([
-  "read",
-  "grep",
-  "glob",
-  "edit",
-  "write",
-  "bash",
-  "shell",
-  "task",
-  "execute",
-  "search",
-  SKILL_TOOL,
-  "question",
-  CONFIDENCE_TOOL,
-  TASK_TYPE_TOOL,
-  TOOL_EXPOSURE_TOOL,
-  SEMANTIC_SEARCH_TOOL,
-  MEMORY_TOOL,
-  MEMORY_FORGET_TOOL,
-  USER_MEMORY_TOOL,
-  USER_MEMORY_FORGET_TOOL,
-  SHORT_TERM_REMINDER_TOOL,
-  SHORT_TERM_PLAN_TOOL,
-  SHORT_TERM_PROGRESS_TOOL,
-  // Native subagent launches stay exposed: Burst Mode registers its explorers
-  // and workers as agents, and even outside Burst a subagent must not be
-  // removed by an automatic tool trim.
-  "subagent",
-]);
 
 // Renders a nested tool result into plain text the model can read. OpenCode tool
 // results carry a `content` string (or content parts); this flattens it and falls
@@ -4731,20 +4680,6 @@ export function dropOrphanToolParts(messages: any[]): any[] {
   return out;
 }
 
-// Names of tools the model has already invoked in this session's transcript.
-// These are kept no matter what, so a task that has already reached for a tool
-// never loses it on a later turn of the same task.
-export function usedToolNames(messages: any[]): Set<string> {
-  const used = new Set<string>();
-  for (const msg of messages ?? []) {
-    for (const call of toolCallsOf(msg)) {
-      const name = toolCallName(call);
-      if (name) used.add(name);
-    }
-  }
-  return used;
-}
-
 // ============ LOOP DETECTION (break repetitive tool call cycles) ============
 // Long autonomous runs can drift into a loop: the model reissues the same tool
 // call (or the same edit to the same file) over and over because it never
@@ -5004,20 +4939,8 @@ export function buildLoopWarning(candidate: LoopCandidate, window: LoopCall[], r
   );
 }
 
-export interface ToolExposurePlan {
-  allNames: string[];
-  candidates: string[];
-}
-
 export interface RequestDecisionCache {
   promptKey: string;
-  // Semantic tool retrieval verdicts for this user request. `scores` is kept
-  // for continuations; `failed` means the embeddings endpoint was unavailable
-  // and every tool must stay exposed for the request.
-  toolSemanticResolved: boolean;
-  toolSemanticScores: Map<string, number> | null;
-  toolSemanticKeep: Set<string>;
-  toolSemanticFailed: boolean;
   historyScores: Map<string, number | null>;
   // Retrieved .ai/LONGTERM.md block for this user request ("" = nothing
   // relevant). Resolved once on the first model call, then reused.
@@ -5032,10 +4955,6 @@ export interface RequestDecisionCache {
 export function createRequestDecisionCache(promptKey: string): RequestDecisionCache {
   return {
     promptKey,
-    toolSemanticResolved: false,
-    toolSemanticScores: null,
-    toolSemanticKeep: new Set(),
-    toolSemanticFailed: false,
     historyScores: new Map(),
     memoryResolved: false,
     memoryBlock: "",
@@ -5045,7 +4964,7 @@ export function createRequestDecisionCache(promptKey: string): RequestDecisionCa
 }
 
 // Prose from the most recent user/assistant turns, used as the retrieval query
-// for semantic tool selection and project memory. A follow-up like "do it"
+// for skill matching and project memory. A follow-up like "do it"
 // carries little signal on its own; the immediately preceding turns describe
 // the step the model is actually on. Structural turns (tool results, reasoning)
 // contribute nothing.
@@ -5080,31 +4999,6 @@ export function isFoldBlock(message: any): boolean {
   return contentToText(message?.content).startsWith("Earlier context in this session, compacted");
 }
 
-export function planToolExposure(
-  toolExposure: "auto" | "all",
-  event: { tools: Record<string, unknown>; messages: any[] },
-  forceAll: boolean,
-  userPrompt: string,
-): ToolExposurePlan | null {
-  if (toolExposure !== "auto" || forceAll || !event.tools || !userPrompt.trim()) return null;
-  const allNames = Object.keys(event.tools);
-  const used = usedToolNames(event.messages);
-  const candidates = allNames.filter((name) => !TOOL_CORE.has(name) && !used.has(name));
-  return candidates.length > 0 ? { allNames, candidates } : null;
-}
-
-// Restores the request's captured tool snapshot after the model called the
-// recovery tool. Automatic exposure resumes on the next user request.
-export function restoreToolExposure(
-  tools: Record<string, unknown>,
-  availableTools: Record<string, unknown>,
-): void {
-  for (const name of Object.keys(tools)) {
-    if (!(name in availableTools)) delete tools[name];
-  }
-  Object.assign(tools, availableTools);
-  console.log(`[System One Tools]: Restored all ${Object.keys(tools).length} tools for this user request.`);
-}
 export const EDIT_TOOLS = new Set(["edit", "write"]);
 
 // Tool calls kept verbatim across a mid-turn compaction. Editing/writing is

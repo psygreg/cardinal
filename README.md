@@ -7,7 +7,7 @@
 - **Workflow task type**: on the first model call of a conversation's opening prompt the plugin asks the model to summarize the request in one sentence and call `systemone_task_type`. One typed `choice` question classifies it as Information (gather and present, no further action), Work (a small single-goal task that needs no plan) or Multi-step job (several dependent steps or deliverables, multiple files or areas, a new subsystem, or exploration plus implementation plus verification). The summary is asked to keep every distinct requirement, because a compressed goal hides the multiple steps. A Work verdict within 0.15 of Multi-step job is promoted to Multi-step job: an unplanned multi-step job strands the agent in a loop, while an over-planned small task still completes. The matching instruction payload is then injected on every model call of that conversation, and later prompts stay on the first classification because a conversation keeps one task type. The tool is hidden after the first tool call or follow-up prompt, so classification cannot be requested after work has started. Subagents do not classify, and a classifier failure simply leaves the conversation without a note (`workflowTask` option)
 - **Tiny local-model enhancer** (default on, `tinyEnhancer`): when the main model is served from a loopback/LAN endpoint, the plugin adds a compact task contract for code/terminal work, document writing, web research or tool use, leaves a short reminder on tool continuations, compacts history on **every model call** with a keep window sized to the model's real context, and extractively compresses long web/search/shell outputs with the embeddings model. Task routing uses embeddings first, then a lexical signal, with the typed decision model only as a guarded fallback. Remote models are never touched; `tinyEnhancer: false` disables the whole feature
 - **Burst Mode** (off until the `burst` block is present): Work and Multi-step-job conversations get two native subagents, `burst-explore` (read-only exploration) and `burst-worker` (file edits), registered through the host agent API. The main agent launches them with the native `subagent` tool, which starts a child session and returns immediately, so it can issue several independent assignments in one turn and keep working while they run concurrently; when it needs an assignment's findings it waits for that child's report while the others keep running, instead of blocking all of them behind one call. Explorers report a compact map where each finding carries a `path:line` reference, so the main agent uses the map instead of repeating the search. Workers receive the types, signatures, naming conventions, example to follow, what to leave alone and the basic check the main agent fixed beforehand; the assignment lists the paths the worker owns and a path belongs to only one live worker, so two workers never race on the same file. `burst.multiLimit` caps how many explorer subagents are in flight, while workers run in parallel under that one-worker-per-file rule. The agent instructions carry the same read-only, ownership, no-recursion and review rules as before. A configured provider (`opencode-go` or `openrouter`) enables the feature automatically and the subagent model resolves to the cheapest paid tool-capable text model unless `burst.model` names one; `"enabled": true` without a provider reuses the main session's model. Without any `burst` option nothing is registered and the main agent keeps working alone
-- **Embedding-driven tool exposure**: with `embeddings.tools: "auto"` (implied when embeddings + tool retrieval are configured and `embeddings.tools` is unset), each tool is represented by its name and description, the prompt is embedded, and only the top-k closest long-tail tools are kept. The common core (read/search/edit/shell/task, plus the `execute`/`search`/`skill`/`question` meta-tools where the harness routes everything through them) and any tool already used in the session are never removed, so a multi-step task never loses a tool mid-flight. If a needed tool was trimmed, `systemone_reveal_tools` lists the agent's tool pool and restores all schemas for the current user request. Automatic exposure requires embeddings; without them every tool stays exposed
+- **On-demand tool search**: most tool definitions are deferred. A small always-visible core (basic read/search/edit/shell/task tools, the Code Mode meta-tools, and Cardinal's workflow, memory and search tools) keeps its full description and JSON schema; every other tool keeps only its name and a one-token `[d]` description stub, with a valid placeholder schema so providers never reject an empty definition. When the model needs a capability, it calls `cardinal_tool_search` with a natural-language query or an exact tool name, gets the matching full descriptions and parameter schemas in the tool result, and those tools stay fully visible for the rest of the session. The catalog and the revealed set are per session, the lookup is lexical (name, description and schema text), and nothing depends on the embeddings model; set top-level `"toolSearch": false` to keep every definition visible
 - **Embedding-driven skill suggestions**: on a conversation's initial prompt, the task and each available skill's description are embedded and every candidate above the similarity threshold is suggested for the model to load through the `skill` tool. Follow-up prompts are not re-checked, and a skill drops out of the nudge once the model has loaded it. Suggestions always use the full policy; a suggestion is optional help and stays silent when the catalog or embeddings endpoint is unavailable
 - **Project agent-docs nudge**: on a conversation's initial prompt the plugin checks the project root for `AGENTS.md` and a non-empty `.ai/` directory, and, when found, injects a one-line note telling the model to read them before starting. The note is only sent on the opening prompt; the check is a filesystem stat, not a model call (`agentDocs` option)
 - **Short-term task memory / thought cache** (with embeddings): Work and Multi-step-job conversations keep a `.ai/SHORTTERM.md` for the current task. In the background the plugin extracts the findings from the agent's reasoning blocks — root causes, decisions, constraints and observations, several per pass — and appends them to the cache, which accumulates for the whole task instead of rotating a small window: the oldest entries are dropped only when the 64,000-character budget is exceeded. Answers to the agent's `question` tool are stored as user decisions, and the plan submitted to the confidence check is captured automatically, so the cache is populated even when the model never calls `cardinal_plan`. The agent reads it through `cardinal_reminder`, replaces the captured plan after user approval with `cardinal_plan`, and tracks goal status with `cardinal_progress`. A reminder note rides every model call of an eligible task, so the cache is revisited instead of re-reading the same files. Restatements are filtered lexically and by embedding similarity, while findings that merely share a sentence shape stay distinct, so the summary stays clean without losing knowledge. The cache persists for the whole session instead of being wiped on completion, so later turns can still consult what the task established; a different session takes ownership by replacing it. Durable project knowledge still belongs in `.ai/LONGTERM.md` (`embeddings.shortTerm`)
@@ -21,7 +21,7 @@
 - **Classifier context-window safety**: every System One request (state plus questions) is fitted to the decision model's context window. The window is read from `decision.contextWindow` when set, otherwise discovered once from `<baseURL>/models` on local/LAN endpoints, with a conservative fallback. Decision models generate no completion text, so only a small protocol margin is reserved and the state gets all the room the questions do not need; sets are split by the 4-question cap and by serialized request size, and an oversized state or question is truncated instead of overflowing the model
 
 ### Requirements
-Most capabilities need an OpenAI-compatible text embeddings endpoint (`POST <embeddings.baseURL>/embeddings`, `{ model, input }`): llama.cpp, Ollama, LM Studio, OpenCode Go and OpenRouter all serve that shape. The embeddings model drives tool retrieval, history compaction, skill suggestions, long-term memory, short-term task memory, semantic search and loop detection.
+Most capabilities need an OpenAI-compatible text embeddings endpoint (`POST <embeddings.baseURL>/embeddings`, `{ model, input }`): llama.cpp, Ollama, LM Studio, OpenCode Go and OpenRouter all serve that shape. The embeddings model drives history compaction, skill suggestions, long-term memory, short-term task memory, semantic search and loop detection; tool search is lexical and works without embeddings.
 
 The System One decision model at `<baseURL>/systemone` (OpenRouter serves the same typed questions at its `/api/alpha/decisions` route) is still required, but it is only asked narrow questions: the shell guardrail, the staged confidence tool, and one workflow classification per conversation. The guardrail first runs a local command analyzer: provably safe development traffic never reaches the model, a command with a concrete dangerous shape is confirmed by the `noul` block question plus the typed `choice` risk question, and an unknown command is escalated only when it carries a concrete structural risk marker (credential/device paths, uploads, privilege, system control, deletion, history rewrites). Read-only traversal and searches are allowed outside the workspace unless they name credentials or devices, and words inside search patterns or ordinary arguments are never treated as risk markers. The confidence check grounds typed coverage and quality questions in the user's current request, falling back to one legacy circularity question only when the backend cannot answer typed `choice`, and the report separates completion from quality so a long but weak result cannot look ready. The workflow check asks one `choice` question over a one-sentence summary of the opening request and returns the Information, Work or Multi-step job instruction set for the rest of the conversation. The summary must keep every distinct requirement, and a Work verdict within 0.15 of Multi-step job is promoted to Multi-step job so a large request cannot be stranded without a plan. Every classifier request is fitted to the model's context window before it is sent (see `decision.contextWindow` below), so a small local model is never sent a prompt larger than it can hold.
 
@@ -98,6 +98,21 @@ The safety-critical decision model is configured in the `decision` block:
   after the first tool call or follow-up prompt. A conversation keeps its first
   classification; classifier failure leaves it uninjected.
 
+### Tool search
+
+Non-core tool definitions are deferred by default (`"toolSearch": true`). Their
+names stay in the request, their descriptions become `[d]`, and a valid
+placeholder schema keeps strict providers happy. When the model needs one, it
+calls `cardinal_tool_search` with what it wants to do:
+
+```jsonc
+{ "query": "create or move a git worktree", "limit": 3 }
+```
+
+The result carries the matching tools' full descriptions and JSON schemas, and
+they stay fully visible for the rest of the session. Pass a bare tool name to
+look it up directly. Set `"toolSearch": false` to keep every definition visible.
+
 ### Embeddings
 
 The workflow features above are enabled by adding an `embeddings` object
@@ -117,7 +132,6 @@ with `{ model, input }`; llama.cpp, Ollama and LM Studio all serve that shape):
       "baseURL": "http://127.0.0.1:1118/v1",
       "model": "/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
       "userMemoryPath": "/home/you/Documents/USER_CARDINAL.md",
-      "toolRetrieval": true,
       "memory": true,
       "shortTerm": true,
       "search": true,
@@ -159,13 +173,13 @@ endpoint, `model` may be omitted to auto-discover the first model served at
 Go or OpenRouter, omitting `model` (or using `"auto"` / `"cheapest"`) picks the
 cheapest advertised embeddings model instead. An explicit model ID always wins.
 `apiKey` is optional and supports `{env:NAME}`. The endpoint sees every text it
-is asked to embed — prompts, tool descriptions, memory chunks and code chunks —
+is asked to embed — prompts, skill descriptions, memory chunks and code chunks —
 so keep it on the local machine when the source must not leave it.
 
 The only top-level options are general features that do not depend on either
-model endpoint: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`
-and `tinyEnhancer`. Everything that configures or depends on a model lives in
-the `decision`, `embeddings` or `burst` block. Legacy top-level
+model endpoint: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`,
+`tinyEnhancer` and `toolSearch`. Everything that configures or depends on a
+model lives in the `decision`, `embeddings` or `burst` block. Legacy top-level
 decision/embedding options are still accepted with a deprecation warning, but
 new configurations should use the blocks.
 
@@ -175,9 +189,6 @@ Feature switches and tuning (defaults in parentheses):
 | --- | --- | --- |
 | `provider` | none (generic endpoint) | Set to `opencode-go` or `openrouter` to use that provider's embeddings surface, credential and automatic cheapest-model selection. Any other endpoint keeps `baseURL` / `apiKey` as written |
 | `model` | auto | Explicit embeddings model ID. When omitted (or `"auto"` / `"cheapest"`), OpenCode Go and OpenRouter resolve the cheapest advertised embeddings model from their live catalog; other endpoints use the first model from `<baseURL>/models` |
-| `tools` / `toolExposure` | `auto` when tool retrieval is on, otherwise `all` | `auto` narrows the exposed tool set with embeddings; `all` keeps every schema. Lives in the embeddings block because automatic exposure depends on the embeddings endpoint |
-| `toolRetrieval` | `true` | Semantic top-k tool exposure. When `tools` is unset, configuring embeddings also opts into automatic tool exposure; an explicit `"tools": "all"` still wins |
-| `toolTopK` / `toolMinScore` | `8` / `0.18` | Long-tail tools kept per request, and the cosine floor for a match |
 | `skillMinScore` | `0.2` | Cosine floor for skill suggestions; one global floor for every embedder |
 | `memory` | `true` | Read/write `.ai/LONGTERM.md`; inert when the repository has no `.ai/` directory. Automatic writes keep only durable facts (a lexical plus embedding gate rejects session-bound narration, progress, commands and task state), skip guidance copies and near-duplicates, and startup auto-heals existing duplicates and transient prose |
 | `memoryTopK` / `memoryMinScore` | `4` / `0.3` | Memory chunks injected per request, and the cosine floor |
@@ -191,8 +202,8 @@ Feature switches and tuning (defaults in parentheses):
 | `cacheThreshold` / `cacheMaxEntries` | `0.95` / `200` | Similarity needed for a cache hit, and the in-memory entry bound |
 | `timeoutMs` | `20000` | Per-request timeout for the embeddings endpoint |
 
-The semantic path fails open: if the endpoint is down, tool exposure keeps
-every tool, history is preserved within the cap, memory injects nothing,
+The semantic path fails open: if the endpoint is down, history is preserved
+within the cap, memory injects nothing,
 `semantic_search` says so, and the answer cache simply misses. On a new user
 request, the query and its stable documents are prefetched in one shared batch;
 the individual features then join that in-flight work or the cache instead of

@@ -20,6 +20,9 @@
     //   tinyEnhancer          true (default) enables the tiny local-model
     //                         enhancer for loopback/LAN main models; false
     //                         disables it. Remote models are never touched.
+    //   toolSearch            true (default) defers non-core tool definitions
+    //                         behind cardinal_tool_search; false keeps every
+    //                         tool description and schema visible.
     //
     // The `burst` block enables Burst Mode: work and multi-step-job
     // conversations get `burst-explore` (read-only) and `burst-worker` (file
@@ -107,10 +110,6 @@
     //   timeoutMs      per-request timeout (20000)
     //   batchSize      texts per request (4 local, 16 remote)
     //   maxInputChars  per-text character cap (2000 local, 8000 remote)
-    //   tools / toolExposure
-    //                  "auto" (default when toolRetrieval is on) narrows the
-    //                  tool set with embeddings; "all" keeps every schema
-    //   toolRetrieval (true), toolTopK (8), toolMinScore (0.18)
     //   skillMinScore  cosine floor for skill suggestions (0.2); one global
     //                  floor for every embedder
     //   skillSuggestions / skills
@@ -129,12 +128,9 @@
     //   appended), userMemoryTopK (4), userMemoryMinScore (0.3)
     //   search (true), cache (false; opt-in), cacheThreshold (0.95),
     //   cacheMaxEntries (200)
-    //   Configuring embeddings also opts into automatic tool exposure when
-    //   tools is unset; an explicit "tools": "all" still keeps every schema.
-
     // Local decision model plus the local embeddings endpoint that drives
-    // orchestration: tool retrieval, history compaction, skill
-    // suggestions, loop detection, .ai/LONGTERM.md project memory, cross-project
+    // orchestration: history compaction, skill suggestions, loop detection,
+    // .ai/LONGTERM.md project memory, cross-project
     // USER_CARDINAL.md user-preference memory, the semantic_search tool and (when
     // "cache": true) the semantic answer cache.
     {
@@ -151,7 +147,6 @@
           "userMemoryPath": "~/Documents/USER_CARDINAL.md",
           "batchSize": 4,
           "maxInputChars": 2000,
-          "toolRetrieval": true,
           "memory": true,
           "memoryPrune": true,
           "shortTerm": true,
@@ -204,6 +199,7 @@
     //     "loopDetection": "auto",
     //     "agentDocs": "auto",
     //     "tinyEnhancer": true,
+    //     "toolSearch": true,
     //     "burst": { "provider": "opencode-go" }
     //   }
     // },

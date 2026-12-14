@@ -39,7 +39,6 @@ import {
   SKILL_SUGGEST_MAX,
   SKILL_TOOL,
   TASK_TYPE_TOOL,
-  TOOL_EXPOSURE_TOOL,
   USER_MEMORY_FORGET_TOOL,
   USER_MEMORY_TOOL,
   applyConfidenceFinalAnswer,
@@ -87,13 +86,11 @@ import {
   parseConfidenceFinalGateAnswer,
   partitionCompactionTail,
   planConfidenceStageCall,
-  planToolExposure,
   preservedVerbatimCopy,
   proseOfMessage,
   recentProseContext,
   recordConfidenceResult,
   requiredConfidenceStage,
-  restoreToolExposure,
   shortTermMemoryEligible,
   scoreCommandDanger,
   SHELL_GUARD_THRESHOLD,
@@ -125,7 +122,6 @@ import {
   SEARCH_MAX_TOP_K,
   appendProjectMemoryFacts,
   appendUserMemoryFacts,
-  applySemanticToolExposure,
   buildHistoryDigest,
   captureShortTermPlanFromThought,
   createEmbeddingClient,
@@ -153,15 +149,20 @@ import {
   scheduleProjectMemoryCapture,
   scheduleUserMemoryCapture,
   selectSkillsSemantically,
-  selectToolsSemantically,
   semanticSearchProject,
   skillEmbeddingDocument,
-  toolEmbeddingDocument,
   userMemoryEmbeddingTexts,
   userPreferenceEmbeddingTexts,
   wrapLanguageModelWithSemanticCache,
 } from "./embed";
 import type { EmbeddingRole, EmbeddingTask, MemoryForgetOutcome, MemoryWriteResult } from "./embed";
+import {
+  TOOL_SEARCH_DEFAULT_LIMIT,
+  TOOL_SEARCH_NAME_PREVIEW,
+  TOOL_SEARCH_TOOL,
+  createToolSearch,
+  isCoreTool,
+} from "./search";
 import {
   buildTinyEnhancerBlock,
   buildTinyReminder,
@@ -433,7 +434,6 @@ export default Plugin.define({
     let preferenceExemplarsWarmed = false;
     if (config.embeddings) {
       const features = [
-        config.embeddings.toolRetrieval ? "tool retrieval" : null,
         config.embeddings.memory ? "project memory" : null,
         config.embeddings.userMemory ? "user memory" : null,
         config.embeddings.shortTerm ? "short-term task memory" : null,
@@ -495,10 +495,10 @@ export default Plugin.define({
     // is retried on the next user request instead of pinning fail-open "preserve"
     // for the session.
     const historyScoresBySession = new Map<string, Map<string, number | null>>();
-    // Snapshot the unfiltered tool map per user request so the recovery tool can
-    // restore tools removed by auto exposure on the next model call.
-    const availableToolsBySession = new Map<string, { promptKey: string; tools: Record<string, unknown> }>();
-    const exposeAllToolsBySession = new Map<string, string>();
+    // Per-session tool catalog and discovered tools for the on-demand tool
+    // search. Non-core tool definitions are replaced by a one-token stub on
+    // every model request and restored after `cardinal_tool_search` names them.
+    const toolSearch = createToolSearch();
     // Judged skill suggestions per session, keyed to the user request they were
     // computed from (the conversation's initial prompt, see the check-once gate
     // below). Injected into the model input on every call of that request, minus
@@ -640,8 +640,8 @@ export default Plugin.define({
       }
       let decisionCache = promptKey ? requestDecisionsBySession.get(event.sessionID) : undefined;
       // True exactly for the first model call of a user request. Request-level
-      // semantic decisions (tool selection, memory retrieval, skill matching)
-      // are computed once here. Compaction is deliberately NOT gated on this
+      // semantic decisions (memory retrieval, skill matching) are computed once
+      // here. Compaction is deliberately NOT gated on this
       // flag: OpenCode V2 rebuilds `event.messages` from the session store for
       // every model call, so a compacted list produced on the first call is
       // not carried into tool continuations. The flag only selects the
@@ -712,35 +712,9 @@ export default Plugin.define({
         event.system.push({ type: "text", text: decision });
       }
 
-      const previousTools = availableToolsBySession.get(event.sessionID);
-      const previousOverride = exposeAllToolsBySession.get(event.sessionID);
-      if (
-        promptKey &&
-        ((previousTools && previousTools.promptKey !== promptKey) || (previousOverride && previousOverride !== promptKey))
-      ) {
-        availableToolsBySession.delete(event.sessionID);
-        exposeAllToolsBySession.delete(event.sessionID);
-      }
-
-      const forceAllTools = Boolean(promptKey && exposeAllToolsBySession.get(event.sessionID) === promptKey);
-      if (promptKey && event.tools && !forceAllTools) {
-        const currentSnapshot = availableToolsBySession.get(event.sessionID);
-        availableToolsBySession.set(event.sessionID, {
-          promptKey,
-          // Union within the same request so a reused event.tools object cannot
-          // make an earlier auto-filter permanently lose tool definitions.
-          tools: {
-            ...(currentSnapshot?.promptKey === promptKey ? currentSnapshot.tools : {}),
-            ...event.tools,
-          },
-        });
-      }
-      const availableTools = availableToolsBySession.get(event.sessionID);
-
-      // Every request-level decision is now an embedding operation: tool
-      // retrieval, history relevance and skill matching all compare the same
-      // semantic query against their own candidate sets. The work starts here
-      // and is awaited below; each feature fails open on its own when the
+      // Every request-level decision below is an embedding operation: history
+      // relevance and skill matching compare the same semantic query against
+      // their own candidate sets. Each feature fails open on its own when the
       // embeddings endpoint is unavailable.
       //
       // Prefer the latest user prompt: appending recent assistant prose adds
@@ -748,15 +722,6 @@ export default Plugin.define({
       // still fall back to the recent prose context so their meaning is not lost.
       const recentQuery = recentProseContext(messages) || userPrompt0;
       const requestQuery = userPrompt0.trim().length >= 24 ? userPrompt0 : recentQuery;
-      const exposurePlan = planToolExposure(
-        config.embeddings?.toolExposure ?? "all",
-        event,
-        forceAllTools,
-        userPrompt0,
-      );
-      const semanticToolRetrieval = Boolean(
-        embeddings && config.embeddings?.toolRetrieval && config.embeddings?.toolExposure === "auto",
-      );
       const memoryRoot = ctx.location?.directory;
 
       // History relevance: only prose that has never been scored in this
@@ -829,14 +794,6 @@ export default Plugin.define({
         }
       }
 
-      const wantsToolSelection = Boolean(
-        semanticToolRetrieval &&
-        embeddings &&
-        exposurePlan &&
-        isNewUserRequest &&
-        !decisionCache.toolSemanticResolved &&
-        requestQuery.trim(),
-      );
       const wantsProjectMemory = Boolean(
         isNewUserRequest &&
         embeddings &&
@@ -863,7 +820,7 @@ export default Plugin.define({
         isNewUserRequest &&
         embeddings &&
         requestQuery.trim() &&
-        (wantsToolSelection || wantsProjectMemory || wantsUserMemory || wantsHistory || wantsSkills)
+        (wantsProjectMemory || wantsUserMemory || wantsHistory || wantsSkills)
       ) {
         const prefetchTexts: string[] = [];
         const prefetchStable: boolean[] = [];
@@ -885,14 +842,6 @@ export default Plugin.define({
         };
 
         addPrefetch([requestQuery], false, "search", "query");
-        if (wantsToolSelection && exposurePlan) {
-          addPrefetch(
-            exposurePlan.candidates.map((name) => toolEmbeddingDocument(name, event.tools ?? {})),
-            true,
-            "search",
-            "document",
-          );
-        }
         const [projectMemoryTexts, userMemoryTexts] = await Promise.all([
           wantsProjectMemory && memoryRoot
             ? projectMemoryEmbeddingTexts(memoryRoot).catch(() => [] as string[])
@@ -921,17 +870,6 @@ export default Plugin.define({
           });
         }
       }
-
-      const semanticSelectionPromise =
-        wantsToolSelection && embeddings && exposurePlan
-          ? selectToolsSemantically(
-              embeddings,
-              event.tools ?? {},
-              requestQuery,
-              exposurePlan.candidates,
-              config.embeddings as EmbeddingsConfig,
-            ).catch(() => ({ scores: new Map<string, number>(), keep: new Set<string>(), failed: true }))
-          : null;
 
       const memoryPromise =
         wantsProjectMemory && embeddings && config.embeddings && memoryRoot
@@ -967,14 +905,12 @@ export default Plugin.define({
 
       // ---- AWAIT THE PARALLEL SEMANTIC WORK ----
       const [
-        selection,
         memoryBlockValue,
         userMemoryBlockValue,
         historyRanks,
         skillScores,
         tinyTaskClassification,
       ] = await Promise.all([
-        semanticSelectionPromise ?? Promise.resolve(null),
         memoryPromise ?? Promise.resolve(null),
         userMemoryPromise ?? Promise.resolve(null),
         historyRankingPromise ?? Promise.resolve(null),
@@ -1027,13 +963,6 @@ export default Plugin.define({
           messages,
           historyFoldBySession.get(event.sessionID)?.folded,
         );
-      }
-
-      if (selection) {
-        decisionCache.toolSemanticResolved = true;
-        decisionCache.toolSemanticScores = selection.scores;
-        decisionCache.toolSemanticKeep = selection.keep;
-        decisionCache.toolSemanticFailed = selection.failed;
       }
 
       if (memoryPromise && memoryBlockValue !== null) {
@@ -1500,25 +1429,6 @@ export default Plugin.define({
         if (fullContract) tinyContractPromptBySession.set(event.sessionID, promptKey);
       }
 
-      // ---- SUB-ROUTINE C: TOOL EXPOSURE (only the tools this task needs) ----
-      // Drops long-tail tools the prompt is not semantically close to, so the
-      // model's input carries fewer tool definitions. The always-keep core and
-      // any tool already used this session are untouched; a failed selection
-      // keeps every tool. `systemone_reveal_tools` restores the captured
-      // snapshot after an automatic trim, and automatic filtering resumes on the
-      // next user request.
-      if (forceAllTools) {
-        if (availableTools?.promptKey === promptKey) {
-          restoreToolExposure(event.tools ?? {}, availableTools.tools);
-        }
-      } else if (semanticToolRetrieval && exposurePlan && decisionCache.toolSemanticResolved) {
-        applySemanticToolExposure(event.tools ?? {}, exposurePlan, {
-          keep: decisionCache.toolSemanticKeep,
-          scores: decisionCache.toolSemanticScores ?? new Map(),
-          failed: decisionCache.toolSemanticFailed,
-        });
-      }
-
       // The task-type tool is only exposed while its one-call offer stands.
       // Hiding it (rather than only rejecting a later call) keeps a follow-up
       // or tool continuation from inviting the model to classify work already
@@ -1533,6 +1443,22 @@ export default Plugin.define({
         !workflowTaskAttemptedBySession.has(event.sessionID);
       if (!taskTypeToolVisible && event.tools) {
         delete event.tools[TASK_TYPE_TOOL];
+      }
+
+      // ---- SUB-ROUTINE C: TOOL SEARCH (defer non-core tool definitions) ----
+      // Runs last so it sees the final tool surface for this request. Non-core
+      // tools keep their name but advertise a one-token description and a
+      // placeholder schema; `cardinal_tool_search` reveals the full definition
+      // on demand for the rest of the session. The catalog is remembered even
+      // when the host hands back already-stubbed definitions, so repeated model
+      // calls keep resolving matches.
+      if (config.toolSearch && event.tools) {
+        const outcome = toolSearch.apply(event.sessionID, event.tools);
+        if (outcome.stubbed > 0 && config.debugLog) {
+          console.log(
+            `[Tool Search]: ${outcome.visible} tools visible, ${outcome.stubbed} deferred (${outcome.total} total).`,
+          );
+        }
       }
     });
 
@@ -1860,49 +1786,114 @@ export default Plugin.define({
       });
     }
 
-    // ==========================================
-    // TOOL: RECOVER THE FULL TOOL SET FOR THIS USER REQUEST
-    // ==========================================
-    await ctx.tool.transform((editor) => {
-      editor.add({
-        name: TOOL_EXPOSURE_TOOL,
-        description:
-          "Recovery path when the visible tool schemas are not enough for the current step or you need a different direct tool. Lists the tools available to this agent and restores all their tool schemas for the rest of this user request. This tool does not execute another tool; choose one from the returned inventory and call it directly.",
-        input: {
-          type: "object",
-          properties: {},
-          additionalProperties: false,
-        },
-        execute: async (_input: any, context: any) => {
-          const sessionID = String(context?.sessionID ?? "");
-          if (!sessionID) {
-            return { content: `[${TOOL_EXPOSURE_TOOL}] Cannot identify the current session; automatic tool exposure was not changed.` };
-          }
-
-          const snapshot = availableToolsBySession.get(sessionID);
-          if (!snapshot) {
-            return { content: `[${TOOL_EXPOSURE_TOOL}] No tool snapshot was captured for this user request, so I could not restore the request's original tool set.` };
-          }
-
-          exposeAllToolsBySession.set(sessionID, snapshot.promptKey);
-          const inventory = Object.entries(snapshot.tools)
-            .map(([name, value]) => {
-              const description = String((value as any)?.description ?? "").replace(/\s+/g, " ").trim();
-              const summary = description.length > 240 ? `${description.slice(0, 237)}...` : description;
-              return `- \`${name}\`${summary ? `: ${summary}` : ""}`;
-            })
-            .join("\n");
-
-          console.log(`[System One Tools]: Full tool exposure requested for session ${sessionID}.`);
-          return {
-            content:
-              `[${TOOL_EXPOSURE_TOOL}] Restored all ${Object.keys(snapshot.tools).length} tools for the rest of this user request. ` +
-              `Their complete schemas will be included on the next model turn. No tool was executed. Choose a tool from this inventory and call it directly; automatic filtering resumes on the next user request.\n\n` +
-              (inventory || "(No tools were available in the captured request.)"),
-          };
-        },
+    // A deferred tool has only a placeholder schema until it is revealed. If the
+    // model calls one anyway, fail that call with a pointer to the search tool
+    // instead of executing it with meaningless arguments.
+    if (config.toolSearch) {
+      await ctx.tool.hook("execute.before", async (event: any) => {
+        const sessionID = String(event?.sessionID ?? "");
+        const toolName = String(event?.tool ?? "");
+        if (!toolName || toolName === TOOL_SEARCH_TOOL || !toolSearch.isDeferred(sessionID, toolName)) return;
+        throw new Error(
+          `[${TOOL_SEARCH_TOOL}] \`${toolName}\` is deferred and its parameters are not loaded yet. ` +
+            `Call ${TOOL_SEARCH_TOOL} with query "${toolName}" first, then call it with the returned parameters.`,
+        );
       });
-    });
+    }
+
+    // ==========================================
+    // TOOL: SEARCH THE DEFERRED TOOL CATALOG
+    // ==========================================
+    if (config.toolSearch) {
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: TOOL_SEARCH_TOOL,
+          description:
+            "Find tools that are not currently described in full. Tools outside a small always-visible core are deferred: their names are listed with a [d] description and a placeholder schema. Call this tool with a natural-language capability query (for example 'create or move a worktree' or 'send an HTTP request') to receive the matching tools' full descriptions and parameter schemas; they become fully visible for the rest of the session. Pass a bare tool name to look it up directly.",
+          input: {
+            type: "object",
+            properties: {
+              query: {
+                type: "string",
+                description: "What you need to do, in natural language, or the exact name of a tool.",
+              },
+              limit: {
+                type: "number",
+                description: `Maximum number of matches to return (default ${TOOL_SEARCH_DEFAULT_LIMIT}, max 20).`,
+              },
+            },
+            required: ["query"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const sessionID = String(context?.sessionID ?? "");
+            const query = String(input?.query ?? "").trim();
+            if (!query) {
+              return {
+                content: `[${TOOL_SEARCH_TOOL}] No query provided. Describe the capability you need in \`query\`.`,
+              };
+            }
+            if (!sessionID) {
+              return {
+                content: `[${TOOL_SEARCH_TOOL}] Cannot identify the current session, so the tool catalog is unavailable.`,
+              };
+            }
+            if (isCoreTool(query.toLowerCase())) {
+              return {
+                content: `[${TOOL_SEARCH_TOOL}] \`${query}\` is always visible; call it directly.`,
+              };
+            }
+
+            const limit = Number(input?.limit);
+            const outcome = toolSearch.search(
+              sessionID,
+              query,
+              Number.isFinite(limit) ? limit : TOOL_SEARCH_DEFAULT_LIMIT,
+            );
+            if (outcome.matches.length === 0) {
+              const preview = outcome.availableNames.slice(0, TOOL_SEARCH_NAME_PREVIEW).join(", ");
+              const more =
+                outcome.availableNames.length > TOOL_SEARCH_NAME_PREVIEW
+                  ? ` (first ${TOOL_SEARCH_NAME_PREVIEW} of ${outcome.availableNames.length})`
+                  : "";
+              return {
+                content:
+                  `[${TOOL_SEARCH_TOOL}] No deferred tool matched "${outcome.query}". ` +
+                  `Available deferred tools${more}: ${preview || "(none)"}.`,
+              };
+            }
+
+            const rendered = outcome.matches
+              .map((match) => {
+                const schema = JSON.stringify(match.input, null, 2);
+                return (
+                  `## ${match.name}${match.alreadyVisible ? " (already visible)" : ""}\n` +
+                  `${match.description || "(no description)"}\n\n` +
+                  "Parameters:\n```json\n" +
+                  `${schema}\n\`\`\``
+                );
+              })
+              .join("\n\n");
+            const matchedNames = new Set(outcome.matches.map((match) => match.name));
+            const remaining = outcome.availableNames.filter((name) => !matchedNames.has(name));
+            const remainingNames = remaining.slice(0, TOOL_SEARCH_NAME_PREVIEW).join(", ");
+            const remainingNote = remaining.length
+              ? `\n\nStill deferred${remaining.length > TOOL_SEARCH_NAME_PREVIEW ? ` (first ${TOOL_SEARCH_NAME_PREVIEW} of ${remaining.length})` : ""}: ` +
+                `${remainingNames}. Pass one of these names as \`query\` to reveal it.`
+              : "";
+            console.log(
+              `[Tool Search]: "${outcome.query}" revealed ${outcome.matches.length} tool(s) in session ${sessionID}.`,
+            );
+            return {
+              content:
+                `[${TOOL_SEARCH_TOOL}] ${outcome.matches.length} match(es) for "${outcome.query}". ` +
+                `Their full definitions are now visible for the rest of the session; call them directly with the parameters below. ` +
+                `${outcome.deferred} deferred tool(s) remain hidden.\n\n${rendered}${remainingNote}`,
+            };
+          },
+        });
+      });
+    }
 
     // ==========================================
     // TOOL: SEMANTIC SEARCH OVER PROJECT DOCS/CODE (embeddings)

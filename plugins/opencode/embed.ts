@@ -1,9 +1,10 @@
 // Embedding-model features.
 //
 // The OpenAI-compatible embeddings client plus every feature built on it:
-// semantic tool retrieval, history relevance and digest extraction, skill
-// matching, loop-output similarity, memory and supersession, semantic search
-// and the semantic answer cache.
+// history relevance and digest extraction, skill matching, loop-output
+// similarity, memory and supersession, semantic search and the semantic answer
+// cache. Tool discovery is lexical and lives in search.ts, so it does not need
+// this endpoint.
 
 import {
   EMBEDDINGS_LOCAL_MAX_BATCH,
@@ -33,7 +34,7 @@ import {
   proseOfMessage,
   reasoningOfMessage,
 } from "./decision";
-import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan, WorkflowTaskType } from "./decision";
+import type { LoopCall, LoopCandidate, SkillCandidate, WorkflowTaskType } from "./decision";
 
 // One shared limit across every feature. A laptop runs the embeddings and
 // decision models on the same memory; the shared inference gate serializes
@@ -41,7 +42,7 @@ import type { LoopCall, LoopCandidate, SkillCandidate, ToolExposurePlan, Workflo
 // small enough that one request cannot dominate memory.
 export const EMBEDDINGS_PREFETCH_MAX_TEXTS = 24;
 // Transient vectors (prompts, history, loop outputs, search chunks) are bounded
-// tightly; stable document vectors (tool/skill descriptions, exemplars, memory
+// tightly; stable document vectors (skill descriptions, exemplars, memory
 // chunks, digest buckets) get a separate, larger cache so indexing or a long
 // session cannot evict metadata that is reused on every request.
 export const EMBEDDINGS_CACHE_MAX = 2_000;
@@ -967,8 +968,8 @@ export const SEARCH_INDEX_MAX_CHUNKS_PER_REFRESH = 48;
 // ============ EMBEDDINGS CLIENT ============
 // One small OpenAI-compatible client shared by every semantic feature. Vectors
 // are L2-normalized on arrival, so cosine similarity is a plain dot product.
-// Embeddings are cached by text content in two tiers: stable documents (tool,
-// skill, exemplar, memory and digest metadata) are protected from the transient
+// Embeddings are cached by text content in two tiers: stable documents (skill,
+// exemplar, memory and digest metadata) are protected from the transient
 // prompt/history/search traffic that would otherwise evict them.
 
 // Stable non-cryptographic key for cache lookups (FNV-1a, two accumulators so
@@ -1096,7 +1097,7 @@ export function createEmbeddingClient(
     ),
   );
   // Texts currently being embedded. Concurrent features routinely ask for the
-  // same query (tool retrieval, memory, skills), so sharing the
+  // same query (memory, skills), so sharing the
   // in-flight promise prevents duplicate requests before the result is cached.
   const pending = new Map<string, Promise<number[] | null>>();
   let resolvedModel: string | undefined = isAutoModelSelection(config.model) ? undefined : config.model;
@@ -5119,115 +5120,5 @@ export async function semanticSearchProject(
       ? "\n\nThe project index is still being built in bounded batches; repeat the search later for full coverage."
       : "") +
     "\n\nFor exact identifiers, prefer grep; for whole files, use read."
-  );
-}
-
-// ============ SEMANTIC TOOL RETRIEVAL ============
-// Replaces the classifier's purpose-group questions when an embeddings model is
-// configured: every candidate tool is represented by its name + description,
-// the user prompt is embedded, and only the top-k closest tools survive the
-// request. The always-keep core and tools already used in the session are not
-// part of the competition (the caller filters them out), so the model never
-// loses its direct read/search/edit/shell surface or a tool it is mid-use in.
-// Fail-open: if the embeddings endpoint is down, every tool stays exposed.
-
-export interface SemanticToolSelection {
-  scores: Map<string, number>;
-  keep: Set<string>;
-  failed: boolean;
-}
-
-// Exact text used to represent a tool. Shared by retrieval and the request
-// prefetch so both hit the same cache entry.
-export function toolEmbeddingDocument(name: string, tools: Record<string, any>): string {
-  const description = String(tools?.[name]?.description ?? "").replace(/\s+/g, " ").trim();
-  return `${name}: ${description || "(no description)"}`.slice(0, 1_200);
-}
-
-export async function selectToolsSemantically(
-  client: EmbeddingClient,
-  tools: Record<string, any>,
-  prompt: string,
-  candidates: string[],
-  cfg: EmbeddingsConfig,
-): Promise<SemanticToolSelection> {
-  const scores = new Map<string, number>();
-  const keep = new Set<string>();
-  if (candidates.length === 0 || !prompt.trim()) return { scores, keep, failed: false };
-
-  const documents = candidates.map((name) => toolEmbeddingDocument(name, tools));
-
-  let promptVector: number[] | null = null;
-  let toolVectors: Array<number[] | null> = [];
-  try {
-    const vectors = await client.embed([prompt, ...documents], {
-      stable: (_text, index) => index > 0,
-      task: "search",
-      role: firstTextIsQuery,
-    });
-    promptVector = vectors[0] ?? null;
-    toolVectors = vectors.slice(1);
-  } catch {
-    return { scores, keep, failed: true };
-  }
-  if (!promptVector) return { scores, keep, failed: true };
-  // A partially answered batch must not silently drop the tools whose vectors
-  // are missing: fail open for the whole selection instead.
-  if (toolVectors.some((vector) => !vector)) return { scores, keep, failed: true };
-
-  const ranked: Array<{ name: string; score: number }> = [];
-  candidates.forEach((name, index) => {
-    const vector = toolVectors[index];
-    if (!vector) return;
-    const score = cosineSimilarity(promptVector as number[], vector);
-    scores.set(name, score);
-    ranked.push({ name, score });
-  });
-
-  // A tool named verbatim in the prompt is always kept, even when the semantic
-  // score is low (the user explicitly asked for it by name).
-  const lowerPrompt = prompt.toLowerCase();
-  for (const name of candidates) {
-    if (name.length >= 3 && new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(lowerPrompt)) {
-      keep.add(name);
-    }
-  }
-
-  ranked.sort((a, b) => b.score - a.score);
-  let added = 0;
-  for (const item of ranked) {
-    if (added >= cfg.toolTopK) break;
-    if (item.score >= cfg.toolMinScore) {
-      keep.add(item.name);
-      added++;
-    }
-  }
-
-  return { scores, keep, failed: false };
-}
-
-// Applies the embedding-based tool selection. Only the candidate (non-core,
-// unused) tools are affected; `keep` names the ones the prompt is closest to.
-// A failed selection fails open by touching nothing.
-export function applySemanticToolExposure(
-  tools: Record<string, unknown>,
-  plan: ToolExposurePlan,
-  selection: { keep: Set<string>; scores: Map<string, number>; failed: boolean },
-): void {
-  if (selection.failed) {
-    console.log(`[System One Tools]: Embeddings unavailable; keeping all ${Object.keys(tools).length} tools (fail-open).`);
-    return;
-  }
-  const ranked = [...selection.scores.entries()].sort((a, b) => b[1] - a[1]);
-  for (const name of plan.candidates) {
-    if (name in tools && !selection.keep.has(name)) delete tools[name];
-  }
-  const top = ranked
-    .filter(([name]) => selection.keep.has(name))
-    .slice(0, 6)
-    .map(([name, score]) => `${name}=${score.toFixed(2)}`)
-    .join(", ");
-  console.log(
-    `[System One Tools]: Exposed ${Object.keys(tools).length}/${plan.allNames.length} tools (semantic top-k${top ? `: ${top}` : ""}).`,
   );
 }

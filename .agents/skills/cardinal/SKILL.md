@@ -6,8 +6,8 @@ description: Brief on the Cardinal plugin's capabilities and the options that co
 # Cardinal plugin
 
 An OpenCode plugin that puts an embeddings model in the agent loop for
-orchestration (tool exposure, compaction, skills, memory, search,
-loop detection) and keeps a System One decision model for command-risk
+orchestration (compaction, skills, memory, search, loop detection) and adds a
+lexical tool-search layer, while keeping a System One decision model for command-risk
 guarantees, confidence checks and one workflow classification per
 conversation. This skill briefs the user on its capabilities and explains how
 to configure it. It does not install anything itself.
@@ -137,9 +137,8 @@ many explorers are in flight; file workers are limited by the rule that a path
 belongs to one live worker at a time. Without a `burst` block nothing is
 registered.
 
-Feature switches and defaults inside `embeddings`: `tools` / `toolExposure`
-(`auto` when tool retrieval is on, otherwise `all`), `toolRetrieval` (`true`),
-`toolTopK` (`8`), `toolMinScore` (`0.18`), `skillMinScore` (`0.2`, one global
+Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and
+defaults inside `embeddings`: `skillMinScore` (`0.2`, one global
 floor for every embedder), skill suggestions always use the full
 `suggest` policy (`skillSuggestions` / `skills` are accepted but ignored),
 `memory` (`true`), `memoryTopK` (`4`), `memoryMinScore` (`0.3`),
@@ -156,9 +155,9 @@ remote).
 The plugin uses two local or remote models:
 
 - An OpenAI-compatible **embeddings endpoint** (`POST <baseURL>/embeddings`,
-  `{ model, input }`) drives orchestration: tool retrieval, history
-  compaction, skill suggestions, long-term and short-term memory, semantic
-  search and the answer cache.
+  `{ model, input }`) drives orchestration: history compaction, skill
+  suggestions, long-term and short-term memory, semantic search and the
+  answer cache.
 - A **System One decision model** at `<baseURL>/systemone` is kept for the
   safety-critical checks and one advisory workflow classification: the shell
   guardrail, the confidence tool, and the conversation's task type. Local llama.cpp
@@ -238,12 +237,13 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   pin applies), and extractively compresses long web/search/shell outputs
   against the user's request. `read`/`edit` payloads are never compressed.
   Remote main models are never touched; failures leave the session unchanged.
-- **Embedding-driven tool exposure**: tools are ranked by embedding their name
-  and description against the prompt (top-k long-tail tools kept). The common
-  core (read/search/edit/shell/task, plus `execute`/`search`/`skill`/`question`)
-  and any tool already used this session are never removed.
-  `systemone_reveal_tools` restores the full pool for the current request.
-  Auto exposure requires embeddings; without them every tool stays exposed.
+- **On-demand tool search** (top-level `toolSearch`, default `true`): basic host
+  tools and Cardinal's workflow, memory and search tools keep full definitions;
+  every other tool shows only its name and a `[d]` description stub with a valid
+  placeholder schema. `cardinal_tool_search` takes a natural-language query or
+  an exact tool name, returns the matching full descriptions and JSON schemas,
+  and keeps those tools visible for the rest of the session. The lookup is
+  lexical and needs no embeddings model.
 - **Embedding-driven skill suggestions**: on the opening prompt, the task is
   compared with each skill description and the closest matches are suggested.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
@@ -307,8 +307,8 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 
 Cardinal is an OpenCode plugin; OpenCode is the only supported harness.
 Every capability above works there: the guardrail is a hard block, post-edit
-parser checks run inline, compaction is embedding-driven, and tool exposure can
-remove schemas from the request.
+parser checks run inline, compaction is embedding-driven, and tool search can
+defer most schemas from the request.
 
 ## Credentials
 

@@ -4,15 +4,15 @@
 
 ## 1. What Cardinal is
 
-Cardinal is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks and workflow classification. The embeddings model drives orchestration: tool exposure, history compaction, skill suggestions, loop detection, memory, semantic search and answer caching. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger, the confidence tool and the one-time conversation task type, and every classifier request is fitted to that model's context window before it is sent.
+Cardinal is an **OpenCode V2 plugin** that puts an **embeddings model** in the agent loop and keeps a small **System One decision model** for safety-critical checks and workflow classification. The embeddings model drives history compaction, skill suggestions, loop detection, memory, semantic search and answer caching; a lexical **tool-search layer** defers most tool definitions and needs no embeddings. The decision model is asked typed `noul`/`choice` questions at `<baseURL>/systemone` for command danger, the confidence tool and the one-time conversation task type, and every classifier request is fitted to that model's context window before it is sent.
 
-The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider and embeddings configuration; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints and edit-check parsers; `embed.ts` holds the embeddings client and every semantic feature; `enhancer.ts` holds the tiny local-model layer (local gate, task router, contracts, compaction plan and extractive tool-output compression); `burst.ts` holds Burst Mode (option resolution, subagent model choice, the two native agent definitions and their per-request note). The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
+The runtime plugin is a small set of ESM modules loaded directly by OpenCode through `plugins/opencode/index.ts` — there is no build step. `index.ts` wires the hooks and tools; `provider.ts` holds provider and embeddings configuration; `decision.ts` holds the System One client, context-window budgeting, transcript utilities, compaction mechanics, loop fingerprints and edit-check parsers; `embed.ts` holds the embeddings client and every semantic feature; `search.ts` holds the per-session tool catalog and lexical tool search; `enhancer.ts` holds the tiny local-model layer (local gate, task router, contracts, compaction plan and extractive tool-output compression); `burst.ts` holds Burst Mode (option resolution, subagent model choice, the two native agent definitions and their per-request note). The repository also ships an annotated configuration reference and an agent skill that briefs other agents and explains the plugin options; installation is handled only by OpenCode's plugin manager.
 
 | Capability | Trigger | Input | Effect |
 |---|---|---|---|
 | History compaction | Every model call: 48-message threshold on a new prompt, 80 on a tool continuation | Embedding similarity per old prose message, embedding-selected digest facts | Keeps a fixed 40-message window (context-sized for tiny local models), pins the active user request and the current turn's edit/write/cardinal tool calls and results, preserves bounded high-relevance prose, folds the rest into a compact structured digest |
 | Tiny local-model enhancer | Every model call whose main model is served locally (`tinyEnhancer`, default on) | Provider/observed base URL, embeddings task routing, lexical rules, typed decision fallback, embeddings passage scoring | Injects a task contract with a final output rule (reminder on continuations), compacts every round with a 16k-capped plan, and extractively compresses long web/search/shell outputs; remote models are untouched |
-| Tool exposure | Each user request | Embedding top-k over tool name + description | Removes tool schemas the task cannot use while keeping the core toolset |
+| Tool search | Each model call | Lexical match over deferred tool names, descriptions and schema text | Keeps a small core fully visible, reduces every other definition to a `[d]` stub, and reveals full definitions in groups on request |
 | Skill suggestions | Initial prompt of a conversation | Embedding similarity per skill description | Injects the top matching skills for the model to load through the `skill` tool |
 | Project orientation note | Initial prompt of a conversation | Filesystem stat + configured features | Points the model at `AGENTS.md` / `.ai/` and advises `semantic_search`, once before work starts |
 | Workflow task type | First model call of a conversation | Agent-written one-sentence request summary plus one `choice` classifier question | Fixes the conversation's task type (Information, Work or Multi-step job) and injects that type's workflow instructions on every later model call; the request summary must keep every distinct requirement, and a Work verdict within `WORKFLOW_MULTI_STEP_MARGIN` of Multi-step job is promoted to Multi-step job; the offer and tool are hidden after the first tool call or follow-up prompt |
@@ -39,6 +39,7 @@ cardinal/
 │   ├── provider.ts           # Presets, options, credentials, model catalog
 │   ├── runtime.ts            # Shared inference gate across decision and embedding clients
 │   ├── decision.ts           # System One client, workflow classification, context budget and transcript primitives
+│   ├── search.ts             # Per-session tool catalog, deferred descriptors and lexical tool search
 │   ├── embed.ts              # Embeddings client and every semantic feature
 │   ├── enhancer.ts           # Tiny local-model gate, task contracts, aggressive compaction and output compression
 │   └── burst.ts              # Burst Mode: native explorer/worker subagents, one worker per file
@@ -76,7 +77,7 @@ OpenCode loads the package entry
               ctx.aisdk.hook("language")         # optional answer-cache wrapper
               ctx.session.hook("model.request")  # tiny-model endpoint tracking (when enabled)
               ctx.session.hook("http.request")   # endpoint tracking + optional debug log
-              ctx.tool.transform(...)            # confidence, workflow task type, reveal, search, memory
+              ctx.tool.transform(...)            # confidence, workflow task type, tool search, semantic search, memory
               ctx.permission.hook("evaluate")    # shell guardrail
               ctx.tool.hook("execute.after")     # loop guard + edit checks + tiny output compression
 ```
@@ -88,29 +89,30 @@ First model call of a user request (context hook):
   1. Resolve the tiny local-model gate (provider base URL, observed endpoint; unknown = remote)
   2. Derive promptKey from the latest user message; create a new RequestDecisionCache
   3. Inject any armed loop warning
-  4. Snapshot the unfiltered tool map
-  5. Prefetch the request's embedding texts in one shared batch, then start the
+  4. Prefetch the request's embedding texts in one shared batch, then start the
        feature work in parallel:
-       semantic tool retrieval + history relevance + project memory
-       + user-preference memory + skill matching
-       + tiny task routing (embeddings, lexical fallback, guarded decision fallback)
+       history relevance + project memory + user-preference memory
+       + skill matching + tiny task routing (embeddings, lexical fallback,
+       guarded decision fallback)
        (features join the prefetched in-flight entries or the cache)
-  6. Await the embedding work, write verdicts into the request cache
-  7. Compact history on every model call when it exceeds the request-kind threshold (new prompt: 48; tool continuation: 80; tiny: window-sized), pinning the current turn's write/edit/cardinal tool context
-  8. Add the pending confidence-stage note on every model call (plan, then
+  5. Await the embedding work, write verdicts into the request cache
+  6. Compact history on every model call when it exceeds the request-kind threshold (new prompt: 48; tool continuation: 80; tiny: window-sized), pinning the current turn's write/edit/cardinal tool context
+  7. Add the pending confidence-stage note on every model call (plan, then
        draft, then final) so a tool continuation cannot bury it; on the first
        model call of a conversation, add the one-call workflow task-type request
        note (it disappears once the transcript has an assistant or tool message)
-  9. Inject skill suggestions, retrieved memory, the project orientation note,
+  8. Inject skill suggestions, retrieved memory, the project orientation note,
        the fixed workflow instruction set (once classified) and the tiny
        contract; for Work/Multi-step-job tasks ensure `.ai/SHORTTERM.md` for the
        current session, preserve a cache owned by the same session (even when
        the task kind is upgraded mid-job), replace one owned by another session,
        and add the short-term reminder note
- 10. Apply tool exposure last, so it has the final word on event.tools
+  9. Apply tool search last: rebuild the session catalog from the full tool
+       definitions, then replace every non-core, undiscovered definition with
+       its `[d]` stub and placeholder schema
 
 Tool continuations of the same request:
-  reuse the cached tool/skill/memory/tiny-task verdicts; a tiny session
+  reuse the cached skill/memory/tiny-task verdicts; a tiny session
   still re-checks history and receives the short tiny reminder instead of the full contract
 
 After the opening call's task-type tool runs:
@@ -127,15 +129,16 @@ Per-session decisions live in module-level maps for the lifetime of the plugin p
 
 ## 4. Module map — `plugins/opencode/`
 
-The runtime is split by responsibility. `index.ts` is the only entry point and the orchestration layer; capability dependencies flow one way: `index.ts` → `enhancer.ts` / `provider.ts` / `decision.ts` / `embed.ts` / `runtime.ts`, with `enhancer.ts` → `decision.ts` / `embed.ts` / `provider.ts`, `embed.ts` → `decision.ts` → `provider.ts`, and both `embed.ts` and `decision.ts` → `runtime.ts`. No capability module imports `index.ts`.
+The runtime is split by responsibility. `index.ts` is the only entry point and the orchestration layer; capability dependencies flow one way: `index.ts` → `enhancer.ts` / `provider.ts` / `decision.ts` / `embed.ts` / `search.ts` / `runtime.ts`, with `enhancer.ts` → `decision.ts` / `embed.ts` / `provider.ts`, `embed.ts` → `decision.ts` → `provider.ts`, `search.ts` → `decision.ts` only for the canonical tool-name constants, and both `embed.ts` and `decision.ts` → `runtime.ts`. No capability module imports `index.ts`.
 
 | File | Role |
 |---|---|
 | `index.ts` | `Plugin.define` and `setup`: reads configuration, configures the shared inference gate, creates the shared embedding client, registers every hook and tool, owns per-session state, and keeps the stat-only agent-docs / semantic-search orientation note plus the per-conversation workflow note |
 | `provider.ts` | Provider presets, plugin-option resolution, bearer-token resolution (including the OpenCode Go and OpenRouter account resolvers), embeddings defaults and model catalog helpers |
 | `runtime.ts` | One cross-model inference gate: caps total in-flight requests, gives decision checks priority over embedding batches, and is configured at setup from the endpoint locality |
-| `decision.ts` | System One client (safety, confidence and workflow classification), local shell command analysis, classifier context-window discovery and budgeting, transcript utilities, compaction mechanics, tool-exposure planning, loop fingerprints and edit-check parser helpers |
-| `embed.ts` | OpenAI-compatible embeddings client and every feature built on it: semantic tool retrieval, history relevance and digest extraction, skill matching, semantic answer cache, project and user memory, durable-fact classification, memory supersession, semantic search and loop-output similarity |
+| `decision.ts` | System One client (safety, confidence and workflow classification), local shell command analysis, classifier context-window discovery and budgeting, transcript utilities, compaction mechanics, loop fingerprints and edit-check parser helpers |
+| `search.ts` | Per-session deferred-tool catalog: captures full definitions, applies the visible/deferred split, keeps revealed tools visible, scores lexical matches over names, descriptions and schema text, and provides the placeholder schema that keeps deferred definitions valid for strict providers |
+| `embed.ts` | OpenAI-compatible embeddings client and every feature built on it: history relevance and digest extraction, skill matching, semantic answer cache, project and user memory, durable-fact classification, memory supersession, semantic search and loop-output similarity |
 | `enhancer.ts` | Tiny local-model gate (provider URL, observed request URL, context discovery), task router (embedding exemplars → lexical → typed decision fallback), compact task contracts/reminders, window-sized per-round compaction plan, and extractive web/search/shell output compression with a lexical fallback |
 
 | Area | Module | Key symbols | Role |
@@ -160,7 +163,7 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 | Semantic search | `embed.ts` | `SEARCH_*`, `SEARCH_CODE_SCORE_BOOST`, `SEARCH_INDEX_MAX_CHUNKS_PER_REFRESH`, `isSearchableFile`, `isCodeSearchPath`, `walkSearchableProject`, `chunkSearchText`, `refreshSearchIndex`, `semanticSearchProject` | Incremental in-memory index over project text with credential/vendor filtering, 1,800-character chunks and a code-file score prior; each refresh indexes a bounded number of new chunks and resumes on the next search |
 | Embeddings client | `embed.ts` | `hashText`, `normalizeVector`, `cosineSimilarity`, `embeddingInput`, `embeddingTaskPrefix`, `EmbeddingTask`, `EmbeddingRole`, `createEmbeddingClient`, `prefetch`, `EMBEDDINGS_PREFETCH_MAX_TEXTS`, `EMBEDDINGS_STABLE_CACHE_MAX`, `EMBEDDINGS_BATCH_SENTINEL` | OpenAI-compatible `POST <baseURL>/embeddings` client with model discovery (cheapest OpenCode Go or OpenRouter model on those presets, first `/models` entry elsewhere), task-aware Nomic and LFM2.5 prefixes, capped request-level prefetch, local-safe batching, batch-mode consistency for one-text requests, adaptive oversized-input retry, in-flight text coalescing, the shared inference gate, async account-credential headers, stable/transient cache tiers and cooldown |
 | Semantic cache | `embed.ts` | `SEMANTIC_CACHE_*`, `SemanticCacheEntry`, `cachedRequestInfo`, `syntheticGenerateResult`, `syntheticTextStream`, `wrapLanguageModelWithSemanticCache` | Opening-turn near-duplicate answer reuse through the AISDK language-model wrapper |
-| Tool exposure | `decision.ts`, `embed.ts` | `TOOL_CORE`, `ToolExposurePlan`, `planToolExposure`, `restoreToolExposure`, `SemanticToolSelection`, `selectToolsSemantically`, `applySemanticToolExposure` | Keeps the core, judges long-tail tools by embedding top-k, and restores the captured snapshot on demand |
+| Tool search | `search.ts`, `index.ts` | `TOOL_SEARCH_TOOL`, `TOOL_SEARCH_CORE`, `TOOL_STUB_DESCRIPTION`, `TOOL_SEARCH_DEFAULT_LIMIT`, `TOOL_SEARCH_MAX_LIMIT`, `TOOL_SEARCH_NAME_PREVIEW`, `ToolSearch`, `createToolSearch`, `deferredInputSchema`, `isCoreTool` | Captures the request's full tool definitions, stubs everything outside the core with `[d]` and a valid placeholder schema, and reveals matching full definitions (up to 20) for the rest of the session; exact-name queries rank first |
 | Loop detection | `decision.ts`, `embed.ts` | `LOOP_*`, `LOOP_LEXICAL_*`, `LoopCall`, `LoopCandidate`, `canonicalJson`, `loopCallKey`, `findExactLoop`, `findLoopCandidate`, `loopOutputLexicalSimilarity`, `loopOutputSimilarity`, `buildLoopWarning` | Deterministic repeated-call detection, a local lexical prefilter, and output-embedding similarity only for the ambiguous middle band |
 | Edit checks | `decision.ts` | `EDIT_TOOLS`, `TS_EXTENSIONS`, `COMMAND_PARSERS`, `runParser`, `findSyntaxErrors` | Parser checks after edits (no semantic classifier check) |
 | Tiny enhancer | `enhancer.ts` | `TinyTaskKind`, `TINY_TASK_EXEMPLARS`, `classifyTinyTaskSemantically`, `classifyTinyTaskLexically`, `classifyTinyTaskWithDecision`, `resolveTinyTask`, `resolveTinyModelTarget`, `noteTinyModelEndpoint`, `buildTinyEnhancerBlock`, `buildTinyReminder`, `tinyCompactionPlan`, `TINY_EFFECTIVE_CONTEXT_MAX`, `compressTinyToolOutput`, `enhanceTinyToolResult`, `isTinyCompressionTarget`, `replaceTinyToolResultText` | Local-only gate, task-specific contracts with a final output rule, a 16k effective compaction cap, extractive tool-output compression and result replacement |
@@ -170,11 +173,12 @@ The runtime is split by responsibility. `index.ts` is the only entry point and t
 
 | Hook | When it runs | What this plugin does | Mutations |
 |---|---|---|---|
-| `ctx.session.hook("context")` | Before every model call | Computes request decisions, ensures and injects the short-term task memory note, injects warnings/notes, compacts history and applies tool exposure | `event.messages`, `event.system`, `event.tools` |
+| `ctx.session.hook("context")` | Before every model call | Computes request decisions, ensures and injects the short-term task memory note, injects warnings/notes, compacts history and applies tool search | `event.messages`, `event.system`, `event.tools` |
 | `ctx.session.hook("http.request")` | Before every primary provider request | Notes the observed endpoint and optionally appends the debug log | `event.request` is left untouched |
 | `ctx.aisdk.hook("language")` | When OpenCode resolves a language model | Wraps the model with the semantic answer cache when enabled | `event.language` |
 | `ctx.tool.transform` | Plugin setup | Registers the plugin's tools (below) | Tool registry |
 | `ctx.permission.hook("evaluate")` | Before a permission action executes | Scores shell commands and denies dangerous ones | `event.effect`, `event.message` |
+| `ctx.tool.hook("execute.before")` | Before a deferred tool executes | Rejects a call to a tool that has not been discovered yet and points the model at `cardinal_tool_search` | Throws a tool error with the search hint |
 | `ctx.tool.hook("execute.after")` | After every completed tool call | Feeds the loop guard; runs syntax parser checks after `edit`/`write`; for an active tiny session compresses long web/search/shell output | Appends notes to `event.result.content`; replaces only the text portion of a compressed tool result; arms loop warnings |
 
 The plugin registers up to eleven tools:
@@ -183,7 +187,7 @@ The plugin registers up to eleven tools:
 |---|---|---|
 | `systemone_check_confidence` | Always | Enforces the required plan → draft → final sequence: grades the current plan, draft or final result against the user's request on separate completion and quality axes (legacy circularity only when typed `choice` is unavailable); returns `CONTINUE`, `VERIFY`, `COMPLETE` or `RESTART` with kind-specific thresholds. One actual check runs per plan or draft stage; repeating an earlier stage returns its stored verdict, and an out-of-order call is answered locally with the stage that must come first. A final result is the one re-checkable stage: revised text earns a new check, identical text keeps its verdict, and two failed final checks open a user gate (keep going for two more attempts, or stop and summarize). The schema declares both `kind` and `thought` with neither required, so a mistyped or missing `thought` never trips a host-side argument rejection; execute normalizes aliases and repairs the call with a `<tool-repair>` note |
 | `systemone_task_type` | `decision.workflowTask`, first model call of the opening request only | Classifies the opening request's workflow type from a one-sentence agent summary and returns the fixed workflow instructions for the rest of the conversation. The schema is hidden after the first assistant/tool message or follow-up prompt, and a direct later call is rejected locally. Later calls that still reach execute report the already-classified type instead of reclassifying. The schema declares both `summary` and `thought` with neither required, so an alias-shaped or empty call never trips a host-side argument rejection; execute normalizes `thought` → `summary` with a `<tool-repair>` note, and a missing summary returns a friendly correction |
-| `systemone_reveal_tools` | Always | Lists the request's captured tool pool and restores every schema removed by automatic exposure |
+| `cardinal_tool_search` | `toolSearch` (default on) | Searches the deferred tool catalog by natural-language query or exact tool name and returns the matching full descriptions and JSON schemas; revealed tools stay visible for the rest of the session |
 | `semantic_search` | `embeddings.search` | Semantic code/docs search with file paths and line ranges |
 | `cardinal_remember` | `embeddings.memory` | Appends an explicit durable fact to `.ai/LONGTERM.md`; with `memoryPrune` on, related facts that the new one supersedes (confirmed by embedding plus update/negation language) are removed |
 | `cardinal_forget` | `embeddings.memory` | Removes a stored fact by its text (exact or unique substring); when the wording differs, returns the closest stored facts so the model can retry with the exact text |
@@ -264,13 +268,15 @@ The digest buckets are: goal, architecture, requirements, constraints, interface
 
 
 
-## 9. Tool exposure
+## 9. Tool search and deferral
 
-`TOOL_CORE` is always kept: `read`, `grep`, `glob`, `edit`, `write`, `bash`, `shell`, `task`, the native `subagent` launcher, the Code Mode meta-tools (`execute`, `search`, `skill`, `question`), both System One tools, `semantic_search`, `cardinal_remember`, `cardinal_forget`, `cardinal_remember_user` and `cardinal_forget_user`. Any tool the model has already used in the request's current transcript is also kept, so a multi-step task never loses a tool mid-flight.
+`TOOL_SEARCH_CORE` is always kept in full: the basic host tools (`read`, `grep`, `glob`, `list`, `edit`, `write`, `bash`, `shell`, `webfetch`, `websearch`, `todowrite`, `todoread`, `patch`, `lsp`, `execute`, `search`, `task`, `subagent`, `skill`, `question`), the System One task-type and confidence tools, `semantic_search`, the memory tools and `cardinal_tool_search` itself. Every other definition is replaced on the outgoing request by its name plus `TOOL_STUB_DESCRIPTION` (`[d]`).
 
-Automatic exposure is embedding-only. Each candidate is represented by its name and description; the prompt plus recent prose is embedded; the top `toolTopK` (8) at or above `toolMinScore` (0.18 by default) are kept. A tool named verbatim in the prompt is always kept. If the endpoint fails or embeddings are not configured, every tool stays exposed. There is no classifier tool-group or tier fallback anymore.
+The catalog is per session. `ToolSearch.apply` records each request's full definition and preserves a previously captured entry if the host hands back an already-stubbed map, so repeated model calls keep resolving. `ToolSearch.search` scores deferred entries lexically: exact name, name substring, description and full-schema text (with camelCase splitting), then reveals the best matches by adding them to the session's discovered set. Discovered tools are returned in full on every later request. A bare tool name is an exact-name query and ranks first.
 
-`systemone_reveal_tools` restores the request's captured tool snapshot and lists the agent's full tool pool. Automatic filtering resumes on the next user request.
+A deferred definition is not empty. `deferredInputSchema()` returns `{ type: "object", properties: { _: { type: "string" } }, additionalProperties: true }`. Some providers, notably the OpenAI Responses API, reject a function with no properties and may deliver an empty argument object as `undefined`; one harmless optional property keeps the schema valid while the tool is deferred, without letting the provider reject a call that omitted a placeholder before the guard can explain the real problem. If the model calls a deferred tool anyway, the `execute.before` guard fails that call with the search hint instead of running it with placeholder arguments.
+
+Text search needs no model. `toolSearch: false` disables the layer and leaves every definition visible.
 
 **Tiny tool-output compression.** In an active tiny session, `execute.after` targets web/fetch/search tools and long shell/test logs (never `read`, `edit`, file-dumping shell commands, or arbitrary structured data). The rendered text is split into passages, scored against the latest user prompt with the embeddings model (at most 28 lexical candidates plus head/tail/salient anchors are embedded), and reduced to a context-sized excerpt with head/tail anchors, error lines and URLs retained. A lexical scorer covers an embeddings outage. Only the text portion of `result.content` is replaced; file parts and metadata are preserved. Every failure returns the original result.
 
@@ -294,8 +300,8 @@ The model path uses the short literal `Command: ...` state and an explicit allow
 
 All semantic features share one client; the orchestration features are inert unless `embeddings` is configured.
 
-- **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, an ordinary endpoint uses the first id from `GET <baseURL>/models`, while `embeddings.provider: "opencode-go"` or `"openrouter"` queries that provider's catalog and uses the cheapest advertised embeddings model (`OPENCODE_GO_DEFAULT_EMBEDDING_MODEL` / `OPENROUTER_DEFAULT_EMBEDDING_MODEL` when the catalog is unreachable). Both presets attach their own account resolver, so request headers are built asynchronously and an explicit `apiKey` still wins. Vectors are L2-normalized, batched 4 at a time on local endpoints and 16 on remote ones, and capped at 2,000 input characters locally and 8,000 remotely (`batchSize` / `maxInputChars` override). A one-text request takes a different numeric path in llama.cpp than a multi-text batch: the same text moved by up to ~0.004 (cosine ~0.9993) when it arrived alone. The client therefore appends the short `EMBEDDINGS_BATCH_SENTINEL` to one-text requests so a query and an identical document take the same path (residual batch-shape differences are below ~1e-4); the sentinel is not cached or returned. The local cap matches llama.cpp's default 512-token physical batch; if a server still rejects an oversized text, the client retries that text alone with a proportionally smaller slice, lowers the cap for later calls and keeps the rest of the batch instead of opening the 30-second cooldown. Concurrent calls for the same text share one in-flight request. The bundled nomic-bert embedder is non-causal (`attention.causal = false`), so `-ctk`/`-ctv` cache quantization is inert for it: 75 realistic texts, including long repository prose and all Nomic task prefixes, produced bit-identical vectors on Q8_0 and Q5_1/Q4_1 servers, and downstream tool/skill/history decisions were identical. Every batch goes through `sharedInferenceGate`, so the whole plugin keeps one request in flight when both models are local and decision checks take priority. Nomic Embed v1.5 models are detected from their id and receive their required task prefixes (`search_query:` / `search_document:` / `classification:` / `clustering:`); LFM2.5-Embedding models receive their asymmetric `query:` / `document:` prompts; other embedders keep their exact previous input strings. The cache has two tiers: stable documents (tool/skill descriptions, memory chunks, digest bucket descriptions and preference exemplars) live in an 8,000-entry cache, while prompts, history, loop outputs and search chunks use a separate 2,000-entry transient cache; a stable request promotes a transient hit. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
-- **Request prefetch.** On a new user request, `index.ts` collects the query, candidate tool descriptions, memory chunks, skill descriptions and unscored history texts, then calls `EmbeddingClient.prefetch` once with a mixed stable predicate when the set is at most `EMBEDDINGS_PREFETCH_MAX_TEXTS` (24). A larger set skips prefetch and lets each feature request its own slice through the gate, so one prompt never queues the whole catalog ahead of a shell check. Feature functions start immediately after; each asks for its own slice, joins the prefetched in-flight entries or hits the cache.
+- **Client.** `POST <baseURL>/embeddings` with `{ model, input }`, OpenAI-compatible. If `model` is omitted, an ordinary endpoint uses the first id from `GET <baseURL>/models`, while `embeddings.provider: "opencode-go"` or `"openrouter"` queries that provider's catalog and uses the cheapest advertised embeddings model (`OPENCODE_GO_DEFAULT_EMBEDDING_MODEL` / `OPENROUTER_DEFAULT_EMBEDDING_MODEL` when the catalog is unreachable). Both presets attach their own account resolver, so request headers are built asynchronously and an explicit `apiKey` still wins. Vectors are L2-normalized, batched 4 at a time on local endpoints and 16 on remote ones, and capped at 2,000 input characters locally and 8,000 remotely (`batchSize` / `maxInputChars` override). A one-text request takes a different numeric path in llama.cpp than a multi-text batch: the same text moved by up to ~0.004 (cosine ~0.9993) when it arrived alone. The client therefore appends the short `EMBEDDINGS_BATCH_SENTINEL` to one-text requests so a query and an identical document take the same path (residual batch-shape differences are below ~1e-4); the sentinel is not cached or returned. The local cap matches llama.cpp's default 512-token physical batch; if a server still rejects an oversized text, the client retries that text alone with a proportionally smaller slice, lowers the cap for later calls and keeps the rest of the batch instead of opening the 30-second cooldown. Concurrent calls for the same text share one in-flight request. The bundled nomic-bert embedder is non-causal (`attention.causal = false`), so `-ctk`/`-ctv` cache quantization is inert for it: 75 realistic texts, including long repository prose and all Nomic task prefixes, produced bit-identical vectors on Q8_0 and Q5_1/Q4_1 servers, and downstream skill/history decisions were identical. Every batch goes through `sharedInferenceGate`, so the whole plugin keeps one request in flight when both models are local and decision checks take priority. Nomic Embed v1.5 models are detected from their id and receive their required task prefixes (`search_query:` / `search_document:` / `classification:` / `clustering:`); LFM2.5-Embedding models receive their asymmetric `query:` / `document:` prompts; other embedders keep their exact previous input strings. The cache has two tiers: stable documents (skill descriptions, memory chunks, digest bucket descriptions and preference exemplars) live in an 8,000-entry cache, while prompts, history, loop outputs and search chunks use a separate 2,000-entry transient cache; a stable request promotes a transient hit. After a failure the client waits 30 seconds before retrying; retrieval then contributes nothing.
+- **Request prefetch.** On a new user request, `index.ts` collects the query, memory chunks, skill descriptions and unscored history texts, then calls `EmbeddingClient.prefetch` once with a mixed stable predicate when the set is at most `EMBEDDINGS_PREFETCH_MAX_TEXTS` (24). A larger set skips prefetch and lets each feature request its own slice through the gate, so one prompt never queues the whole catalog ahead of a shell check. Feature functions start immediately after; each asks for its own slice, joins the prefetched in-flight entries or hits the cache.
 - **History relevance and digest.** `rankHistoryMessages` embeds the request query and each old prose message; scores below 0.35 are folded. `buildHistoryDigest` splits folded prose into sentences, narrows each bucket by keyword, embeds the candidates and bucket descriptions, and picks the closest sentence per bucket. A partial embedding failure returns `cacheable: false`, so the fold buffer is retained.
 - **Skill suggestions.** `selectSkillsSemantically` embeds the opening prompt and each skill's description; matches at or above `skillMinScore` (0.2 by default for every embedder) are suggested (max 3). A failed selection leaves the one-shot check pending for the next prompt.
 - **Loop outputs.** `loopOutputSimilarity` embeds the latest output of a repeated call and the earlier outputs of the same call, returning their average cosine similarity.
@@ -324,7 +330,7 @@ All semantic features share one client; the orchestration features are inert unl
 | OpenCode config (`opencode.json` / `opencode.jsonc`) | User or OpenCode plugin CLI | The CLI writes the package entry; the user adds the plugin's `options` object (provider, model, embeddings and feature switches). Comments and formatting are preserved by the user/agent edit |
 | `debugLog` option | Plugin | Optional append-only log of primary request bodies after hook transformations, permission evaluations and guard scores |
 
-Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the request decision cache, history fold state, history scores, available-tool snapshots, skill suggestions, project orientation note, workflow task-type state, loop-guard state and the tiny target/task/contract state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `enhancer.ts` holds the short-lived model-target, observed-endpoint and context-probe caches; `provider.ts` holds only the account-token cache.
+Everything else is process memory. The plugin keeps per-session maps in `index.ts` for the request decision cache, history fold state, history scores, tool-search catalogs, skill suggestions, project orientation note, workflow task-type state, loop-guard state and the tiny target/task/contract state; `embed.ts` holds the semantic answer cache, project and user memory capture state, the shared long-term chunk cache and search indexes; `enhancer.ts` holds the short-lived model-target, observed-endpoint and context-probe caches; `provider.ts` holds only the account-token cache.
 
 ## 13. Installation and configuration
 
@@ -373,6 +379,7 @@ Top-level general options:
 | `loopDetection` | `auto` | `auto` watches completed tool calls (deterministic, lexical prefilter, then output embeddings for the ambiguous band); `off` disables the guard |
 | `agentDocs` | `auto` | `auto` injects the one-shot `AGENTS.md` / `.ai/` pointer; `off` disables it |
 | `tinyEnhancer` | `true` | Activate the tiny local-model layer only when the main model is served from a loopback/LAN endpoint. Adds task contracts with a final output rule, per-round compaction capped at a 16k effective window and extractive tool-output compression; `false` disables the whole feature. Unknown/remote endpoints are never enhanced |
+| `toolSearch` | `true` | Defer non-core tool definitions behind `cardinal_tool_search`. `false` keeps every description and schema visible. Independent of the embeddings endpoint |
 
 `decision` block:
 
@@ -398,10 +405,6 @@ Top-level general options:
 | `timeoutMs` | `20000` | Per-request timeout, clamped to 1,000–120,000 ms |
 | `batchSize` | `4` local / `16` remote | Texts per embeddings request, clamped to 1–64 |
 | `maxInputChars` | `2000` local / `8000` remote | Character cap per embedded text, clamped to 256–32,000. The client adapts downward when a local server reports an oversized input |
-| `tools` / `toolExposure` | `auto` when tool retrieval is on, otherwise `all` | `auto` narrows the exposed tool set with embeddings; `all` keeps every schema |
-| `toolRetrieval` | `true` | Semantic top-k tool exposure; replaces the removed classifier tool-group questions |
-| `toolTopK` | `8` | Long-tail tools kept per request (1–64) |
-| `toolMinScore` | `0.18` | Cosine floor for a tool match |
 | `skillMinScore` | `0.2` | Cosine floor for a skill suggestion (one global floor for every embedder) |
 | `memory` | `true` | Enable `.ai/LONGTERM.md` memory (inert without `.ai/`) |
 | `memoryTopK` | `4` | Memory chunks injected per request (1–16) |
@@ -445,11 +448,14 @@ off instead of breaking setup.
 
 Legacy top-level decision keys (`provider`, `baseURL`, `model`, `decisionModel`,
 `fallbackModel`, `apiKey`, `contextWindow`) and moved embeddings switches
-(`tools`, `toolExposure`, `skillSuggestions`, `skills`, `userMemoryPath`) are
-still accepted with a deprecation warning. `skillSuggestions` / `skills` are
-ignored because skill suggestions always use the full `suggest` policy; the
-other moved switches keep their embeddings-block behavior. The block wins per
-field; legacy values fill only fields the block does not set. `protocol` is
+(`skillSuggestions`, `skills`, `userMemoryPath`) are still accepted with a
+deprecation warning. `skillSuggestions` / `skills` are ignored because skill
+suggestions always use the full `suggest` policy. The retired tool-exposure
+switches (`tools`, `toolExposure`, `toolRetrieval`, `toolTopK`, `toolMinScore`)
+are accepted but ignored, and the resolver warns that tool search replaced
+them. The top-level `toolSearch` switch (default true) controls the deferred
+definitions. The block wins per field; legacy values fill only fields the block
+does not set. `protocol` is
 accepted for compatibility and ignored. The classifier always uses the System
 One shape.
 
@@ -459,7 +465,7 @@ One shape.
 |---|---|
 | Classifier unreachable, rejects, or returns malformed JSON | The primary model's circuit opens for 60 seconds and checks go straight to the configured fallback; with both models open, later checks return null immediately. A 400/422 response is treated as an unsupported question shape (not an outage), so an escalated guardrail check keeps its block score without opening the circuit. The shell guardrail allows the action (fail-open); the confidence tool reports that it is unavailable; the workflow task type remains unset for the conversation. Orchestration is unaffected because it does not use the classifier |
 | Classifier window smaller than the request | The context budget truncates state/questions and splits batches so no request exceeds the window; oversized single questions are truncated rather than dropped |
-| Embeddings endpoint unreachable | Semantic tool selection keeps every tool; history ranking fails open (missing scores count as relevant up to the preservation cap) and folds wait for a later retry; skill suggestions stay pending; loop detection falls back to exact repeats and high-lexical matches; project and user memory inject nothing and both capture passes keep their pending buffers (retried after the cooldown, never written unvetted); `semantic_search` says it is unavailable; `cardinal_forget` / `cardinal_forget_user` fall back to literal matching and return no semantic candidates; the answer cache misses; requests resume after the 30-second cooldown |
+| Embeddings endpoint unreachable | History ranking fails open (missing scores count as relevant up to the preservation cap) and folds wait for a later retry; skill suggestions stay pending; loop detection falls back to exact repeats and high-lexical matches; project and user memory inject nothing and both capture passes keep their pending buffers (retried after the cooldown, never written unvetted); `semantic_search` says it is unavailable; `cardinal_forget` / `cardinal_forget_user` fall back to literal matching and return no semantic candidates; the answer cache misses; requests resume after the 30-second cooldown |
 | An embedding text exceeds the server's physical batch | The client retries that text alone with a smaller slice, lowers the per-text cap for later requests, and keeps the rest of the batch. This is not treated as an endpoint outage, so semantic features stay available |
 | Memory supersession check fails | The new fact is still written and every older fact is kept (fail-open) |
 | Repository has no `.ai/` directory | Project memory is disabled, `.ai/LONGTERM.md` is never created, and no project memory file is written. Cross-project `USER_CARDINAL.md` memory is unaffected |
@@ -476,7 +482,7 @@ The invariant is consistent: classifier and embeddings failures degrade features
 ## 17. Compatibility and development
 
 - **Harness:** OpenCode V2 only. The package declares `@opencode/plugin >=2` as a peer dependency and uses `Plugin.define` plus the V2 context domains; there are no V1 hooks or other-agent shims.
-- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is six ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `enhancer.ts` / `decision.ts` / `embed.ts` / `provider.ts`, with `enhancer.ts` → `decision.ts` / `embed.ts` / `provider.ts` and `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
+- **TypeScript:** ES2022 modules, `strict: true`, `noEmit`. The runtime is eight ESM modules under `plugins/opencode/`; keep the dependency direction `index.ts` → `enhancer.ts` / `decision.ts` / `embed.ts` / `provider.ts` / `search.ts`, with `enhancer.ts` → `decision.ts` / `embed.ts` / `provider.ts` and `embed.ts` → `decision.ts` → `provider.ts`. The runtime imports only the host API and Node/Bun globals; heavy optional parsers such as `typescript` are loaded with dynamic `import()` and their absence degrades the edit check.
 - **Checks:** `bun run check` runs `tsc --noEmit` over `plugins/**/*.ts`. There is no committed test suite; temporary harnesses are required by `AGENTS.md` for every change.
 - **No build:** OpenCode loads the TypeScript entry directly. `package.json` has no build script; the `files` list determines what the package CLI publishes.
 
@@ -487,14 +493,14 @@ The invariant is consistent: classifier and embeddings failures degrade features
 | A new embeddings feature | Add the field to `EmbeddingsConfig` and `resolveEmbeddingsConfig` (`provider.ts`), build it on the shared client in `embed.ts`, keep the failure path silent, and register a tool in `index.ts` only if the feature is user-invoked. Embedding-dependent general switches belong in the block, not at the top level |
 | A new decision-model option | Add it to `DecisionConfig` and `resolveDecisionConfig` (`provider.ts`); update `decision.ts`/`index.ts` consumers and the `decision` examples in the README, skill and example config |
 | A new provider preset | Add to `PRESET_BASE_URLS` (and `EMBEDDINGS_PRESET_BASE_URLS` when it serves embeddings) in `provider.ts`; add any account credential resolver in `index.ts`, update the README, the skill and `opencode.example.jsonc` |
-| A new tool | Register it through `ctx.tool.transform` in `index.ts`; add it to `TOOL_CORE` in `decision.ts` if it must never be trimmed |
+| A new tool | Register it through `ctx.tool.transform` in `index.ts`; add it to `TOOL_SEARCH_CORE` in `search.ts` if it must always stay fully visible |
 | A new file written by the plugin | Keep it inside `.ai/` or at an explicitly configured user path (`debugLog`, `embeddings.userMemoryPath`); document the path here and in the memory feature's opt-in rules |
 
 ## 19. Known limitations
 
 - The semantic answer cache is process memory only and is cleared when OpenCode restarts.
 - The semantic search index is process memory only; it rebuilds after a restart.
-- Tool and skill matching use one global cosine floor calibrated against LFM2.5-Embedding: `toolMinScore` 0.18 and `skillMinScore` 0.2 for every embedder. The calibration deliberately favors recall, because exposing one unneeded tool is preferable to hiding a tool the task needs. On 39 tool tasks, 0.18 kept every intended tool in 38 of them, and lower floors recovered nothing while pulling unrelated schemas into prompts that needed none; the description-only skill document at 0.2 ranked the right skill first on 18 of the 20 skill-bearing prompts (24 total, 4 with no relevant skill), included 25/26 intended skill hits in the top three, and suggested none of those four no-skill prompts. An explicit setting overrides either floor. History and digest matching still use fixed cosine margins primarily calibrated against Qwen3-Embedding-0.6B. All these embedders receive their trained task prompts automatically, but a different model may still need `HISTORY_RELEVANCE_MIN_SCORE`, the digest thresholds or `USER_PREFERENCE_MIN_SCORE`/`USER_PREFERENCE_MIN_MARGIN` retuned.
+- Skill matching uses one global cosine floor calibrated against LFM2.5-Embedding: `skillMinScore` 0.2 for every embedder. The description-only skill document at 0.2 ranked the right skill first on 18 of the 20 skill-bearing prompts (24 total, 4 with no relevant skill), included 25/26 intended skill hits in the top three, and suggested none of those four no-skill prompts. An explicit setting overrides the floor. History and digest matching still use fixed cosine margins primarily calibrated against Qwen3-Embedding-0.6B. All these embedders receive their trained task prompts automatically, but a different model may still need `HISTORY_RELEVANCE_MIN_SCORE`, the digest thresholds or `USER_PREFERENCE_MIN_SCORE`/`USER_PREFERENCE_MIN_MARGIN` retuned.
 - The tiny decision model is only as good as its calibration for a new domain. The guardrail now routes locally first: proven development traffic never reaches the model, a concrete dangerous shape asks both typed questions for confirmation, and an unknown command without a structural risk marker is allowed rather than blocked by a noisy `noul` answer alone. Read-only paths and search patterns cannot masquerade as credential reads. The local analyzer and policy/state were tuned against the bundled Julia-1 / llama.cpp endpoint; an uncalibrated model can still over-block an unusual command that carries a structural risk marker. The guardrail fails open on outage, and the expanded local path covers common development commands.
 - Automatic memory supersession is conservative: a related old fact is kept unless the new fact carries update language or opposes its negation. Use `cardinal_forget` for the remaining cases.
 - Memory maintenance scans the most recent 500 units for `cardinal_forget` / `cardinal_forget_user` candidates and 400 stored bullets for supersession, so very large memory files are cleaned incrementally from the newest end; an older fact can still be removed explicitly by its text.

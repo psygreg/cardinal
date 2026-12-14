@@ -87,12 +87,12 @@ export function systemOneEndpoint(
 }
 
 // ---- EMBEDDINGS (optional retrieval features) ----
-// A text embeddings endpoint enables the semantic features: tool retrieval,
-// long-term project memory, semantic code/docs search and the semantic answer
-// cache. The endpoint is OpenAI-compatible (POST <baseURL>/embeddings with
-// { model, input }); llama.cpp, Ollama and LM Studio all serve that shape.
-// Everything is disabled unless the `embeddings` option is configured, so the
-// default installation never contacts this endpoint.
+// A text embeddings endpoint enables the semantic features: long-term project
+// memory, semantic code/docs search and the semantic answer cache. The endpoint
+// is OpenAI-compatible (POST <baseURL>/embeddings with { model, input });
+// llama.cpp, Ollama and LM Studio all serve that shape. Everything is disabled
+// unless the `embeddings` option is configured, so the default installation
+// never contacts this endpoint.
 export const EMBEDDINGS_DEFAULT_BASE_URL = "http://127.0.0.1:1118/v1";
 export const EMBEDDINGS_TIMEOUT_MS = 20_000;
 // Local inference servers share the machine with the decision model. Small
@@ -111,18 +111,6 @@ export const EMBEDDINGS_MAX_INPUT_CHARS = 8_000;
 // decision endpoint is local, and three when both are remote. A top-level
 // `inferenceConcurrency` option overrides this.
 export const INFERENCE_CONCURRENCY_MAX = 8;
-// Semantic tool retrieval: the prompt is embedded and compared with each exposed
-// tool's name + description. The always-keep core and any tool already used in
-// the session are untouched; only the long-tail candidates compete for the
-// remaining top-k slots.
-export const TOOL_RETRIEVAL_TOP_K = 8;
-// One global floor works across embedder families. It is calibrated on the
-// bundled LFM2.5-Embedding-350M with a deliberate bias toward recall: hiding a
-// tool the task needs is worse than keeping an extra schema. At 0.18 the
-// calibration kept every intended tool in 38 of 39 tasks; the only miss was a
-// paraphrase with no lexical overlap. Lower floors recovered nothing and only
-// pulled unrelated MCP schemas into prompts that needed none.
-export const TOOL_RETRIEVAL_MIN_SCORE = 0.18;
 // Skill suggestion floor. Calibrated against LFM2.5-Embedding-350M with the
 // description-only skill document over 24 opening prompts (20 with a relevant
 // skill, 4 without): at 0.2 the right skill ranked first on 18 of the 20,
@@ -198,14 +186,6 @@ export interface EmbeddingsConfig {
   // laptop never receives several large embedding batches at once.
   batchSize?: number;
   maxInputChars?: number;
-  // Replace the classifier-driven tool-group exposure with semantic top-k.
-  toolRetrieval: boolean;
-  // Tool exposure policy. "auto" narrows the exposed set with embeddings;
-  // "all" keeps every schema. Without embeddings the resolved value is "all".
-  toolExposure: "auto" | "all";
-  toolTopK: number;
-  // Cosine floor for semantic tool retrieval.
-  toolMinScore: number;
   // Cosine floor for skill suggestions.
   skillMinScore: number;
   // Long-term project memory in .ai/LONGTERM.md (only active when .ai exists).
@@ -289,9 +269,12 @@ export interface SystemOneConfig extends DecisionConfig {
   // long tool outputs extractively. Remote models are never touched. Set to
   // false to disable the whole feature.
   tinyEnhancer: boolean;
-  // Optional embeddings endpoint. Absent means every orchestration feature is
-  // disabled (tools stay unfiltered, no memory/search); the decision model is
-  // still used for the shell guardrail and confidence.
+  // Defer non-core tool definitions behind `cardinal_tool_search`: tools keep
+  // their names but carry a one-token description stub until discovered. True
+  // by default and independent of the embeddings endpoint.
+  toolSearch: boolean;
+  // Optional embeddings endpoint. Absent disables memory, semantic search and
+  // the answer cache; the decision model and tool search still work.
   embeddings?: EmbeddingsConfig;
   // Warnings produced while resolving legacy top-level options. index.ts logs
   // them once at setup; an empty or absent array means the config uses the
@@ -664,20 +647,12 @@ export async function resolveOpenRouterModel(
   );
 }
 
-export interface EmbeddingsOptionAliases {
-  tools?: string;
-  toolExposure?: string;
-}
-
 export function resolveEmbeddingsConfig(
   value: unknown,
   // Legacy top-level user-memory location. The current shape puts the path in
   // the embeddings block, but old configurations are still accepted so a move
   // does not silently forget the file.
   fallbackUserMemoryPath?: string,
-  // Deprecated top-level feature switches. They are folded into the block when
-  // the block does not set them, so old configs keep their behavior.
-  aliases: EmbeddingsOptionAliases = {},
 ): EmbeddingsConfig | undefined {
   if (value === undefined || value === null || value === false) return undefined;
 
@@ -703,11 +678,6 @@ export function resolveEmbeddingsConfig(
   const userMemoryPath = resolveEnv(
     (object?.userMemoryPath as string | undefined) ?? fallbackUserMemoryPath,
   );
-  const toolsOpt =
-    (object?.tools as string | undefined) ??
-    (object?.toolExposure as string | undefined) ??
-    aliases.tools ??
-    aliases.toolExposure;
   const resolvedBaseURL = (baseURL || EMBEDDINGS_DEFAULT_BASE_URL).replace(/\/+$/, "");
   const local = isLocalHost(resolvedBaseURL);
 
@@ -733,16 +703,6 @@ export function resolveEmbeddingsConfig(
         32_000,
       ),
     ),
-    toolRetrieval: object?.toolRetrieval !== false,
-    // Configuring embeddings with tool retrieval opts into automatic exposure
-    // unless the block explicitly says "all"; a setup without embeddings keeps
-    // the historical fail-open default in index.ts.
-    toolExposure:
-      toolsOpt === "auto" || (toolsOpt === undefined && object?.toolRetrieval !== false)
-        ? "auto"
-        : "all",
-    toolTopK: Math.round(clampNumber(object?.toolTopK, TOOL_RETRIEVAL_TOP_K, 1, 64)),
-    toolMinScore: clampNumber(object?.toolMinScore, TOOL_RETRIEVAL_MIN_SCORE, 0, 1),
     skillMinScore: clampNumber(object?.skillMinScore, SKILL_SUGGEST_MIN_SCORE, 0, 1),
     memory: object?.memory !== false,
     memoryTopK: Math.round(clampNumber(object?.memoryTopK, MEMORY_TOP_K, 1, 16)),
@@ -768,14 +728,21 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
   const embeddings = resolveEmbeddingsConfig(
     options.embeddings,
     typeof options.userMemoryPath === "string" ? resolveEnv(options.userMemoryPath) : undefined,
-    {
-      tools: typeof options.tools === "string" ? options.tools : undefined,
-      toolExposure: typeof options.toolExposure === "string" ? options.toolExposure : undefined,
-    },
   );
+  // Tool exposure is now driven by the on-demand tool search, not by
+  // embeddings. Keep accepting the old switches so an existing config loads,
+  // but say they do nothing.
+  for (const key of ["tools", "toolExposure", "toolRetrieval", "toolTopK", "toolMinScore"]) {
+    if (Object.prototype.hasOwnProperty.call(options, key)) {
+      deprecations.push(`The "${key}" option is ignored; tool visibility is controlled by the top-level toolSearch option.`);
+    }
+    if (isRecord(options.embeddings) && Object.prototype.hasOwnProperty.call(options.embeddings, key)) {
+      deprecations.push(`The embeddings "${key}" option is ignored; tool visibility is controlled by the top-level toolSearch option.`);
+    }
+  }
   deprecateTopLevelOptions(
     options,
-    ["tools", "toolExposure", "userMemoryPath"],
+    ["userMemoryPath"],
     "embeddings",
     deprecations,
   );
@@ -802,6 +769,7 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
     loopDetection: loopOpt === "off" ? "off" : LOOP_DETECTION_DEFAULT,
     agentDocs: docsOpt === "off" ? "off" : "auto",
     tinyEnhancer: options.tinyEnhancer !== false,
+    toolSearch: options.toolSearch !== false,
     embeddings,
     deprecations,
   };
