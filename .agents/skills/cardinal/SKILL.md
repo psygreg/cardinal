@@ -320,9 +320,10 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   lexically and by embedding similarity so distinct findings survive. Answers
   to the agent's `question` tool are stored as user decisions, and the plan
   submitted to the confidence check is captured automatically; the agent
-  revisits the cache through `cardinal_reminder`, replaces the captured plan
-  with `cardinal_plan` after approval, and tracks goal status with
-  `cardinal_progress`. The reminder text tells the agent to call
+  revisits the findings and user decisions through `cardinal_reminder`,
+  replaces the captured plan with `cardinal_plan` after approval, and tracks
+  goal status with `cardinal_progress`. The plan tools return only the updated
+  plan checklist, never the findings, and their text tells the agent to call
   `cardinal_progress` as soon as a goal starts and again when it finishes, before
   the next step and never in a batch at the end, and warns when no goal is in
   progress. The cache persists for the whole session instead of being wiped on

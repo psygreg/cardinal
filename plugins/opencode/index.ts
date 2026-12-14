@@ -131,7 +131,8 @@ import {
   ensureProjectMemoryFile,
   ensureShortTermMemory,
   flushShortTermCapture,
-  formatShortTermMemory,
+  formatShortTermFindings,
+  formatShortTermPlan,
   scheduleShortTermCapture,
   updateShortTermProgress,
   writeShortTermPlan,
@@ -2240,7 +2241,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_REMINDER_TOOL,
           description:
-            "Read the short-term task memory (.ai/SHORTTERM.md): the plan, goal progress, the user's decisions and facts captured from your reasoning. Use it to reload working context instead of re-reading files. Work and multi-step tasks only.",
+            "Read the findings and user decisions in the short-term task memory (.ai/SHORTTERM.md): the facts captured from your reasoning and the answers to your questions. Use it to reload what the task established instead of re-reading files. The plan and goal statuses are returned by cardinal_plan and cardinal_progress. Work and multi-step tasks only.",
           input: {
             type: "object",
             properties: {},
@@ -2266,7 +2267,7 @@ export default Plugin.define({
             await flushShortTermCapture(sessionID);
             const snapshot = await ensureShortTermMemory(root, sessionID, task);
             if (!snapshot) return { content: `[${SHORT_TERM_REMINDER_TOOL}] Could not read .ai/SHORTTERM.md.` };
-            return { content: formatShortTermMemory(snapshot) };
+            return { content: formatShortTermFindings(snapshot) };
           },
         });
       });
@@ -2275,7 +2276,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PLAN_TOOL,
           description:
-            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Include every goal on each call. Track status with cardinal_progress. After approval, mark the first goal in-progress with cardinal_progress before starting it.",
+            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals and return the updated plan checklist. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Include every goal on each call. Track status with cardinal_progress. After approval, mark the first goal in-progress with cardinal_progress before starting it.",
           input: {
             type: "object",
             properties: {
@@ -2305,7 +2306,7 @@ export default Plugin.define({
                 content: `[${SHORT_TERM_PLAN_TOOL}] No plan recorded: provide at least one goal and a project with a .ai/ directory.`,
               };
             }
-            return { content: formatShortTermMemory(snapshot) };
+            return { content: formatShortTermPlan(snapshot) };
           },
         });
       });
@@ -2314,7 +2315,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PROGRESS_TOOL,
           description:
-            "Update one goal's status in .ai/SHORTTERM.md. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on. Call it immediately when a goal starts (in-progress) and again when it finishes (done), before starting the next goal; do not batch the updates at the end.",
+            "Update one goal's status in .ai/SHORTTERM.md and return the updated plan checklist. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on. Call it immediately when a goal starts (in-progress) and again when it finishes (done), before starting the next goal; do not batch the updates at the end.",
           input: {
             type: "object",
             properties: {
@@ -2365,7 +2366,7 @@ export default Plugin.define({
                 content: `[${SHORT_TERM_PROGRESS_TOOL}] No goal matched "${String(input?.goal ?? "")}".${listed}`,
               };
             }
-            return { content: formatShortTermMemory(result.snapshot) };
+            return { content: formatShortTermPlan(result.snapshot) };
           },
         });
       });

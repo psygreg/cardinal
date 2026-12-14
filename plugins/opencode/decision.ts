@@ -507,7 +507,7 @@ export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boo
 export function buildShortTermMemoryNote(noGoalInProgress = false): string {
   const note =
     `[Short-term task memory] This task has a short-term memory file, .ai/SHORTTERM.md, that persists across tool calls and turns for the whole task. ` +
-    `Call ${SHORT_TERM_REMINDER_TOOL} to revisit the plan, recorded facts/findings, user decisions and progress before extending the work, or after a long run of tool calls. ` +
+    `Call ${SHORT_TERM_REMINDER_TOOL} to revisit the recorded findings and user decisions before extending the work, or after a long run of tool calls; ${SHORT_TERM_PLAN_TOOL} and ${SHORT_TERM_PROGRESS_TOOL} return the current plan. ` +
     `The plan you submit to the confidence check is captured automatically; after the user approves or changes it, record the final goals with ${SHORT_TERM_PLAN_TOOL} and track each one with ${SHORT_TERM_PROGRESS_TOOL} the moment it starts (in-progress) and the moment it finishes (done), before starting the next step; never batch the updates at the end. ` +
     `Put durable, project-wide knowledge in .ai/LONGTERM.md (cardinal_remember), not here.`;
   return noGoalInProgress

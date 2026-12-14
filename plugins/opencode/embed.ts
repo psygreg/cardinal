@@ -4761,16 +4761,15 @@ export function scheduleShortTermCapture(
   void runShortTermCapture(sessionID);
 }
 
-export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
+export function formatShortTermPlan(snapshot: ShortTermSnapshot): string {
   const statusLabel = (status: ShortTermGoalStatus): string =>
     status === "in-progress" ? "in progress" : status;
-  const lines = ["[Short-term task memory] File: .ai/SHORTTERM.md"];
+  const lines = ["[Short-term task memory] Plan: .ai/SHORTTERM.md"];
   if (snapshot.goals.length === 0) {
     lines.push(
-      "Plan: no plan recorded yet. The plan you submit to the confidence check is captured automatically; after the user approves or changes it, call cardinal_plan with the final goals.",
+      "No plan recorded yet. The plan you submit to the confidence check is captured automatically; after the user approves or changes it, call cardinal_plan with the final goals.",
     );
   } else {
-    lines.push("Plan and progress:");
     snapshot.goals.forEach((goal, index) => {
       const note = goal.note ? ` — ${goal.note}` : "";
       lines.push(`${index + 1}. [${statusLabel(goal.status)}] ${goal.text}${note}`);
@@ -4785,10 +4784,18 @@ export function formatShortTermMemory(snapshot: ShortTermSnapshot): string {
       lines.push("No goal is marked in progress. Mark the goal you are working on before continuing.");
     }
   }
+  return lines.join("\n");
+}
+
+// The reminder reads back what the task learned; the plan is deliberately not
+// repeated here, so a long findings list never buries the goal checklist and a
+// goal write never dumps unrelated findings. cardinal_plan and
+// cardinal_progress own the plan output.
+export function formatShortTermFindings(snapshot: ShortTermSnapshot): string {
+  const lines = ["[Short-term task memory] Findings: .ai/SHORTTERM.md"];
   if (snapshot.findings.length === 0) {
-    lines.push("Findings: none recorded yet.");
+    lines.push("No findings recorded yet.");
   } else {
-    lines.push("Findings:");
     for (const finding of snapshot.findings) lines.push(`- ${finding}`);
   }
   lines.push("Durable project-wide knowledge belongs in .ai/LONGTERM.md, not in this task cache.");
