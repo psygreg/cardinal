@@ -134,8 +134,12 @@ the cheapest paid tool-capable chat model (free promotional models are skipped
 because they are rate-limited), or pin one. `"enabled": true` without a
 provider uses the main session's model. `multiLimit` (positive integer) caps how
 many explorers are in flight; file workers are limited by the rule that a path
-belongs to one live worker at a time. Without a `burst` block nothing is
-registered.
+belongs to one live worker at a time. Enforcement is on by default
+(`enforce: "strict"`): the main conversation cannot edit or run broad searches
+itself, and `subagent` may only open the two Burst agents (plus the
+`document-reviewer` and `image-scrubber` safety agents). `"writes"` keeps
+searches available and `"off"` makes the rules advisory again. Without a
+`burst` block nothing is registered.
 
 Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and
 defaults inside `embeddings`: `skillMinScore` (`0.2`, one global

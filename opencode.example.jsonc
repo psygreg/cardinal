@@ -42,6 +42,13 @@
     //   multiLimit   optional cap on concurrent explorer subagents; a further
     //                explorer launch is refused until one reports. File workers
     //                are limited by the one-worker-per-file rule instead.
+    //   enforce      strict (default) refuses the main session's own writes and
+    //                broad searches, writes refuses only its writes, off keeps
+    //                the old advisory behaviour. While enforcing, the main
+    //                session may open only burst-explore or burst-worker
+    //                through `subagent` (plus the document-reviewer and
+    //                image-scrubber safety agents); direct edit/write/patch
+    //                calls and the legacy task tool are refused.
     //
     // Legacy top-level decision/embedding keys are still read with a
     // deprecation warning, but new configurations should use the blocks.
@@ -172,6 +179,8 @@
     // the entry above to enable it. `model` is optional (cheapest paid
     // tool-capable model of the provider is used) and `multiLimit` caps how many explorer
     // subagents may be in flight; workers follow the one-worker-per-file rule.
+    // With the default `enforce: "strict"` the main session cannot edit or run
+    // broad searches itself: it must delegate to these two agents.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {

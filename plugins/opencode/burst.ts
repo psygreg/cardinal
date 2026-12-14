@@ -18,12 +18,16 @@ export type BurstContext = Plugin.Context;
 
 type ModelInfo = Awaited<ReturnType<BurstContext["model"]["list"]>>["data"][number];
 
+/** How strongly Burst Mode keeps work on its subagents in a main session. */
+export type BurstEnforcement = "strict" | "writes" | "off";
+
 /** Resolved `burst` plugin options. `model` stays empty for "cheapest paid". */
 export interface BurstConfig {
   enabled: true;
   provider?: BurstProvider;
   model?: string;
   multiLimit?: number;
+  enforce: BurstEnforcement;
 }
 
 export interface BurstModel {
@@ -32,10 +36,10 @@ export interface BurstModel {
 }
 
 export const BURST_EXPLORE_DESCRIPTION =
-  "Read-only Burst Mode explorer. Use only when the system prompt advertises Burst Mode. Launch one per independent question; several can run at once, and each returns compact `path:line` findings.";
+  "Read-only explorer for Burst Mode. The main agent must delegate broad searches (grep, glob, semantic_search, directory listings) to it: those calls are refused in the main session while enforcement is on. Launch one per independent question; each returns compact `path:line` findings.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Burst Mode implementation worker. Use only when the system prompt advertises Burst Mode. Launch one per independent file group after fixing the types and signatures yourself; list owned paths under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. The main agent must delegate file edits to it: its own edit, write and patch calls are refused while enforcement is on. Launch one per independent file group after fixing the types and signatures yourself; list owned paths under `Files:` in the prompt and never share a path between live workers.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -98,6 +102,15 @@ export function resolveBurstConfig(
       warn("multiLimit must be a positive integer; the main agent will then size each burst itself.");
     }
   }
+  let enforce: BurstEnforcement = "strict";
+  if (options.enforce !== undefined) {
+    if (options.enforce === false || options.enforce === "off") enforce = "off";
+    else if (options.enforce === "writes") enforce = "writes";
+    else if (options.enforce === true || options.enforce === "strict") enforce = "strict";
+    else {
+      warn(`burst.enforce must be "strict", "writes" or "off"; using "strict".`);
+    }
+  }
   if (model && !provider) {
     // A model id means nothing without the provider that serves it: child
     // sessions inherit the main conversation's model in that case.
@@ -109,6 +122,7 @@ export function resolveBurstConfig(
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(multiLimit ? { multiLimit } : {}),
+    enforce,
   };
 }
 
@@ -468,6 +482,96 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
   });
 }
 
+/** Tool names that write files in the host; all are refused in the main session. */
+const PRIMARY_WRITE_TOOLS = new Set(["edit", "write", "patch"]);
+/** Broad-search tools that the explorer owns under the default strict policy. */
+const PRIMARY_SEARCH_TOOLS = new Set(["grep", "glob", "semantic_search", "list"]);
+/** The pre-2.x name for the host's subagent tool. */
+const LEGACY_SUBAGENT_TOOL = "task";
+/**
+ * Safety subagents that must stay launchable in a Burst conversation because
+ * they quarantine untrusted input. They do not edit repository files, so they
+ * cannot bypass the worker contract.
+ */
+const SAFETY_SUBAGENTS = new Set(["document-reviewer", "image-scrubber"]);
+
+export interface BurstEnforcementOptions {
+  /**
+   * Whether the session's task type qualifies for Burst Mode. The entry point
+   * supplies the verdict for the classified conversation; without a predicate
+   * every main session is enforced, matching the advisory note's default.
+   */
+  eligible?: (sessionID: string) => boolean;
+  /** Reuse the caller's primary-session cache instead of querying again. */
+  isPrimarySession?: (sessionID: string) => Promise<boolean>;
+}
+
+/**
+ * Enforce the Burst contract in the main conversation instead of leaving it to
+ * the model's goodwill. The main agent keeps planning, targeted `read`, shell
+ * verification and review, but its own write tools are refused so edits go to
+ * `burst-worker`, and under the default `strict` policy its broad searches are
+ * refused so investigation goes to `burst-explore`. Child sessions and the two
+ * Burst agents are exempt.
+ */
+export async function registerBurstEnforcement(
+  ctx: BurstContext,
+  config: BurstConfig,
+  options: BurstEnforcementOptions = {},
+): Promise<void> {
+  if (config.enforce === "off") return;
+  const isPrimarySession = options.isPrimarySession ?? createPrimarySessionResolver(ctx);
+
+  const agentOf = async (event: { agent?: string; sessionID: string }): Promise<string | undefined> => {
+    if (event.agent) return event.agent;
+    const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+    return session?.agent ?? undefined;
+  };
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    const tool = String(event.tool);
+    const write = PRIMARY_WRITE_TOOLS.has(tool);
+    const search = PRIMARY_SEARCH_TOOLS.has(tool);
+    const subagent = tool === "subagent";
+    const legacySubagent = tool === LEGACY_SUBAGENT_TOOL;
+    if (!write && !subagent && !legacySubagent && !(config.enforce === "strict" && search)) return;
+    if (options.eligible && !options.eligible(event.sessionID)) return;
+
+    const agent = await agentOf(event);
+    if (agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT) return;
+    if (!(await isPrimarySession(event.sessionID))) return;
+
+    if (subagent) {
+      // Delegating to a general-purpose agent would bypass the configured Burst
+      // model and its file-ownership guards, so the main session may only open
+      // the two Burst children and the safety agents that quarantine untrusted
+      // input.
+      const target = (event.input as { agent?: unknown } | undefined)?.agent;
+      if (target === BURST_EXPLORE_AGENT || target === BURST_WORKER_AGENT) return;
+      if (typeof target === "string" && SAFETY_SUBAGENTS.has(target)) return;
+      throw new Error(
+        `[Burst Mode] \`subagent\` in a Burst conversation may only launch \`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or a safety agent; ` +
+          `\`${typeof target === "string" ? target : "that agent"}\` would bypass the configured Burst agents. Pick the explorer for read-only investigation or the worker for edits.`,
+      );
+    }
+    if (legacySubagent) {
+      throw new Error(
+        `[Burst Mode] \`${LEGACY_SUBAGENT_TOOL}\` bypasses the configured Burst agents. Use \`subagent\` with \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` instead.`,
+      );
+    }
+    if (write) {
+      throw new Error(
+        `[Burst Mode] \`${tool}\` is reserved for \`${BURST_WORKER_AGENT}\` in this main session. ` +
+          "Fix the types, signatures and naming first, then launch the worker with the precise change and every owned path under a `Files:` line; review its report and diff yourself.",
+      );
+    }
+    throw new Error(
+      `[Burst Mode] \`${tool}\` is reserved for \`${BURST_EXPLORE_AGENT}\` in this main session. ` +
+        "Launch one explorer per independent question; it returns compact `path:line` findings. Use `read` for a specific file the next step already names.",
+    );
+  });
+}
+
 /**
  * Append rules that are not already present. A transform can run more than
  * once (for example after the host reloads agents), and duplicate rules would
@@ -598,6 +702,12 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     config.multiLimit === undefined
       ? "Launch as many independent explorers as the task can use well; they run concurrently."
       : `Keep at most ${config.multiLimit} explorer subagent${config.multiLimit === 1 ? "" : "s"} in flight; another explorer launch is refused until one reports.`;
+  const enforcement =
+    config.enforce === "strict"
+      ? "Enforcement is on: this main session's own `edit`/`write`/`patch` and `grep`/`glob`/`semantic_search`/`list` calls are refused, and `subagent` may only launch the two Burst agents (or a safety agent such as `document-reviewer`); the legacy `task` tool is refused. Delegate edits to the worker and broad searches to the explorer; `read` and `shell` remain available for planning, verification and review."
+      : config.enforce === "writes"
+        ? "Enforcement is on: this main session's own `edit`/`write`/`patch` calls are refused, and `subagent` may only launch the two Burst agents (or a safety agent such as `document-reviewer`); the legacy `task` tool is refused. Delegate edits to the worker; broad searches remain available but the explorer is still the better choice."
+        : "Enforcement is off: the rules above are advisory; make the delegation choice yourself.";
   return [
     "## Burst Mode",
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
@@ -608,6 +718,7 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     `- Implementation: fix the types, function signatures, naming conventions and example to follow before delegating. Use \`${BURST_WORKER_AGENT}\` and list every path it owns under a \`Files:\` line in the prompt; put the precise change in the prompt, the pattern to mirror under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`.`,
     "- A file may belong to only one live worker. Never assign the same path to two `burst-worker` calls in flight; sequence workers that would share a path. The host blocks edits outside a worker's `Files:` list and edits to a path another live worker owns.",
     `- ${limit}`,
+    `- ${enforcement}`,
     "Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary.",
   ].join("\n");
 }

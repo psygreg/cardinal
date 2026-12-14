@@ -101,6 +101,7 @@ import {
   burstTaskEligible,
   createPrimarySessionResolver,
   registerBurstAgents,
+  registerBurstEnforcement,
   registerBurstNote,
   resolveBurstConfig,
 } from "./burst";
@@ -322,7 +323,8 @@ export default Plugin.define({
         console.log(
           `[Burst Mode]: Enabled via ${burstConfig.provider ?? "the main session's model"}` +
             `${resolved ? ` (${resolved.providerID}/${resolved.id})` : ""}` +
-            `${burstConfig.multiLimit ? `, multiLimit ${burstConfig.multiLimit}` : ", no multiLimit"}.`,
+            `${burstConfig.multiLimit ? `, multiLimit ${burstConfig.multiLimit}` : ", no multiLimit"}` +
+            `, enforce ${burstConfig.enforce}.`,
         );
       } catch (error) {
         // Agent registration is an enhancement: a host that rejects it must not
@@ -337,7 +339,12 @@ export default Plugin.define({
     const config = resolveConfig((ctx.options ?? {}) as Record<string, unknown>);
     if (!config) {
       console.warn("[System One Orchestrator]: Missing 'decision.model' or 'decision.baseURL' in plugin options. Orchestration disabled.");
-      if (activeBurst) await registerBurstNote(ctx, activeBurst);
+      if (activeBurst) {
+        await registerBurstNote(ctx, activeBurst);
+        // Without a classifier every main conversation is a candidate, so the
+        // advisory note and the enforcement agree on their scope.
+        await registerBurstEnforcement(ctx, activeBurst);
+      }
       return;
     }
     for (const warning of config.deprecations ?? []) {
@@ -538,6 +545,17 @@ export default Plugin.define({
     // Whether a session is a main conversation or a subagent child. Burst Mode
     // uses it to keep its note out of children; a failed lookup stays silent.
     const isPrimarySession = createPrimarySessionResolver(ctx);
+    // Sessions whose current conversation actually received the Burst note.
+    // Enforcement keys off this set, so the hard contract never applies to a
+    // conversation that was never told about the agents (for example an
+    // Information prompt or one whose classification is still pending).
+    const burstAdvertisedBySession = new Set<string>();
+    if (activeBurst) {
+      await registerBurstEnforcement(ctx, activeBurst, {
+        isPrimarySession,
+        eligible: (sessionID) => burstAdvertisedBySession.has(sessionID),
+      });
+    }
 
     // Tiny local-model enhancer state. `tinyModelBySession` is set on every
     // model call once the gate has confirmed a loopback/LAN endpoint; it also
@@ -1304,6 +1322,7 @@ export default Plugin.define({
           // Burst Mode is advertised only for Work and Multi-step-job
           // conversations, so simple prompts keep the single-threaded flow.
           if (activeBurst && primarySession && burstTaskEligible(workflowType)) {
+            burstAdvertisedBySession.add(event.sessionID);
             event.system.push({ type: "text", text: buildBurstNote(activeBurst, workflowType) });
           }
         } else if (onOpeningPrompt && openingPromptKey) {
@@ -1337,12 +1356,14 @@ export default Plugin.define({
         // type framing instead of staying invisible for the rest of the
         // conversation.
         if (!workflowType && (!onOpeningPrompt || hasAssistantOrTool) && activeBurst && primarySession) {
+          burstAdvertisedBySession.add(event.sessionID);
           event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
         }
       } else if (activeBurst && primarySession) {
         // Without the task-type classifier there is nothing to gate on, so an
         // explicitly configured Burst Mode advertises itself and the main agent
         // decides whether the request is work or a multi-step job.
+        burstAdvertisedBySession.add(event.sessionID);
         event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
       }
 
