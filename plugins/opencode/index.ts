@@ -1545,7 +1545,7 @@ export default Plugin.define({
       editor.add({
         name: CONFIDENCE_TOOL,
         description:
-          "Ask System One to grade your current work against the user's request. The check is a required three-stage sequence: call it with kind=\"plan\" and your intended approach in thought before you start work, kind=\"draft\" and your partial result in thought before finalizing it, and kind=\"final\" and the exact result in thought before you deliver it. Out-of-order calls return the stage you must check first. Returns separate completion and quality percentages, the evidence used, and a verdict. CONTINUE means the plan, draft or work is good enough to proceed; VERIFY means revise or check unsupported claims before continuing; COMPLETE means a final result is supported; RESTART means discard this line of thought and solve the problem again more directly. One actual check runs per plan or draft stage and repeated calls return the stored verdict, so the tool cannot become a polling loop. A final result may be re-checked after it is revised; identical text keeps its verdict. After two failed final checks the tool stops checking and tells you to ask the user whether to continue with two more attempts or stop and summarize.",
+          "Grade your current work against the user's request before proceeding. Required order: kind=\"plan\" with your approach, kind=\"draft\" with the partial result, kind=\"final\" with the exact result. Returns completion and quality scores plus CONTINUE, VERIFY, COMPLETE or RESTART; repeating a checked plan or draft returns its stored verdict.",
         input: {
           type: "object",
           properties: {
@@ -1553,7 +1553,7 @@ export default Plugin.define({
               type: "string",
               enum: ["plan", "draft", "final"],
               description:
-                "The stage to check: plan before work, draft before finalizing, final before delivery. Omit it to use the stage the request currently requires.",
+                "Stage to check: plan before work, draft before finalizing, final before delivery. Omit to use the required stage.",
             },
             thought: {
               type: "string",
@@ -1568,7 +1568,7 @@ export default Plugin.define({
             summary: {
               type: "string",
               description:
-                "Not part of this tool: the work to evaluate goes in `thought`. If you called this tool with `summary`, the value is still used.",
+                "Not part of this tool: the work goes in `thought`. A value passed here is still used.",
             },
           },
           additionalProperties: false,
@@ -1721,14 +1721,14 @@ export default Plugin.define({
         editor.add({
           name: TASK_TYPE_TOOL,
           description:
-            "Classify this conversation's workflow type from a one-sentence summary of the user's request, passed in the required `summary` parameter (not `thought`; `thought` belongs to the confidence-check tool). Keep every distinct requirement or deliverable the request names in the summary; a compressed goal hides the multiple steps that make a task Multi-step job. Only exposed on the first model call of the opening request: call it before starting work. It is hidden after the first tool call or follow-up prompt. Returns the workflow instructions for the rest of the conversation; the task type is fixed, so do not call it again later.",
+            "Classify the opening request's workflow from a one-sentence summary (pass `summary`, not `thought`). Keep every distinct requirement; a compressed goal hides multi-step work. Only available on the first model call; returns the instructions that apply to the rest of the conversation.",
           input: {
             type: "object",
             properties: {
               summary: {
                 type: "string",
                 description:
-                  "One or two sentences describing what the user asks you to do, including every distinct requirement, deliverable or phase the request names. Summarize the request; do not paste the raw prompt.",
+                  "One or two sentences covering every distinct requirement, deliverable or phase the request names. Summarize the request; do not paste the prompt.",
               },
               // `thought` is not part of the contract, but models keep sending
               // it here because the confidence-check tool uses that key. It is
@@ -1738,7 +1738,7 @@ export default Plugin.define({
               thought: {
                 type: "string",
                 description:
-                  "Not part of this tool: the request summary goes in `summary`. If you called this tool with `thought`, the value is still used.",
+                  "Not part of this tool: the summary goes in `summary`. A value passed here is still used.",
               },
             },
             additionalProperties: false,
@@ -1830,7 +1830,7 @@ export default Plugin.define({
         editor.add({
           name: TOOL_SEARCH_TOOL,
           description:
-            "Find tools that are not currently described in full. Tools outside a small always-visible core are deferred: their names are listed with a [d] description and a placeholder schema. Call this tool with a natural-language capability query (for example 'create or move a worktree' or 'send an HTTP request') to receive the matching tools' full descriptions and parameter schemas; they become fully visible for the rest of the session. Pass a bare tool name to look it up directly.",
+            "Find a tool whose full definition is deferred (listed with a [d] description). Pass a natural-language capability query or the exact tool name; matching tools become fully visible for the rest of the session.",
           input: {
             type: "object",
             properties: {
@@ -1924,7 +1924,7 @@ export default Plugin.define({
         editor.add({
           name: SEMANTIC_SEARCH_TOOL,
           description:
-            "Search the project's code and documentation by meaning, not exact text. Use it when you know what a concept does but not its name, or when grep would need several attempts. Returns the closest chunks with file paths and line ranges. Prefer grep for exact identifiers and read for whole files.",
+            "Search the project's code and documentation by meaning rather than exact text. Returns the closest chunks with file paths and line ranges. Prefer grep for exact identifiers and read for whole files.",
           input: {
             type: "object",
             properties: {
@@ -1974,7 +1974,7 @@ export default Plugin.define({
         editor.add({
           name: MEMORY_TOOL,
           description:
-            "Save a durable project fact to .ai/LONGTERM.md so future sessions can retrieve it: a user preference, a convention, a non-obvious architectural decision, a gotcha, or an environment detail. Do not store transient task state, anything already obvious from the code, or content already documented in AGENTS.md or ARCHITECTURE.md; the memory writer drops such duplicates automatically. A fact saved here supersedes contradicting stored facts when memory pruning is enabled. Only available in projects carrying a .ai/ directory.",
+            "Save a durable project fact to .ai/LONGTERM.md: a convention, architectural decision, gotcha or environment detail future sessions need. Not for transient task state or facts already in the code or AGENTS.md. Requires a project with a .ai/ directory.",
           input: {
             type: "object",
             properties: {
@@ -2028,7 +2028,7 @@ export default Plugin.define({
         editor.add({
           name: MEMORY_FORGET_TOOL,
           description:
-            "Remove a stored project fact from .ai/LONGTERM.md when it is no longer applicable: a decision that was reversed, a convention that changed, an environment detail that is now wrong, or a fact superseded by new work. Pass the stored fact text, or a distinctive phrase from it. If no exact fact matches, the tool lists the closest stored facts so you can retry with the exact text. Use cardinal_remember to save the corrected fact. Only available in projects carrying a .ai/ directory.",
+            "Remove a stored fact from .ai/LONGTERM.md once it no longer applies. Pass the stored text or a distinctive phrase; if nothing matches exactly, the closest facts are returned for a retry. Use cardinal_remember to save the correction.",
           input: {
             type: "object",
             properties: {
@@ -2090,7 +2090,7 @@ export default Plugin.define({
         editor.add({
           name: USER_MEMORY_TOOL,
           description:
-            "Save a durable user preference to USER_CARDINAL.md, the cross-project user memory. Use it for standing preferences the user states: how to communicate (language, tone, length, formatting), how to work (planning, testing, reviews, asking first), tools and conventions they favor, environment details, stable personal context, and boundaries to respect. Do not store project-specific facts (use cardinal_remember), transient task state, or anything already obvious. Project-specific rules belong in the repository's agent documentation (AGENTS.md or .ai/), which takes precedence over this file whenever they conflict. A preference saved here supersedes contradicting stored ones when memory pruning is enabled. This file applies to every project and task, with or without a .ai/ directory.",
+            "Save a standing user preference to USER_CARDINAL.md, the cross-project user memory: communication style, working conventions, favored tools, boundaries. Not for project facts (use cardinal_remember) or transient state; repository agent docs take precedence.",
           input: {
             type: "object",
             properties: {
@@ -2130,7 +2130,7 @@ export default Plugin.define({
         editor.add({
           name: USER_MEMORY_FORGET_TOOL,
           description:
-            "Remove a stored user preference from USER_CARDINAL.md when it is no longer applicable: a changed preference, an outdated tool choice, a boundary the user lifted, or a fact superseded by a new statement. Pass the stored preference text, or a distinctive phrase from it. If no exact preference matches, the tool lists the closest stored ones so you can retry with the exact text. Use cardinal_remember_user to save the corrected preference. This file applies to every project and task.",
+            "Remove a stored preference from USER_CARDINAL.md once it no longer applies. Pass the stored text or a distinctive phrase; if nothing matches exactly, the closest preferences are returned for a retry. Use cardinal_remember_user to save the correction.",
           input: {
             type: "object",
             properties: {
@@ -2193,7 +2193,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_REMINDER_TOOL,
           description:
-            "Read the short-term task memory (.ai/SHORTTERM.md), the thought cache holding the current task's plan, goal progress, the decisions the user made and the deduplicated facts captured from your reasoning and question answers. Use it at the start of a work or multi-step task and whenever you need to revisit what you already established, instead of re-reading the same files or rediscovering the same findings. Pending reasoning is summarized before the answer is returned. The cache accumulates for the whole task; durable project knowledge belongs in .ai/LONGTERM.md (cardinal_remember).",
+            "Read the short-term task memory (.ai/SHORTTERM.md): the plan, goal progress, the user's decisions and facts captured from your reasoning. Use it to reload working context instead of re-reading files. Work and multi-step tasks only.",
           input: {
             type: "object",
             properties: {},
@@ -2228,7 +2228,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PLAN_TOOL,
           description:
-            "Record the approved plan of action for the current work or multi-step task in the short-term memory (.ai/SHORTTERM.md). The plan submitted to the confidence check is captured automatically; call this after the user approves or changes it to replace that draft with the final goals. Pass every goal as a short, self-contained step; a new call replaces the previous plan, so include all goals again when the plan changes. Track status with cardinal_progress; the plan and findings persist for the whole task.",
+            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Include every goal on each call. Track status with cardinal_progress.",
           input: {
             type: "object",
             properties: {
@@ -2267,7 +2267,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PROGRESS_TOOL,
           description:
-            "Update the status of one goal in the current task's short-term memory (.ai/SHORTTERM.md). Pass the goal text (or its 1-based number) and a status: pending, in-progress, done, or blocked. Add a short note when it carries a decision or a finding the next steps depend on. Call it as soon as a goal changes state, not at the end of the task; the plan and findings persist for the whole task.",
+            "Update one goal's status in .ai/SHORTTERM.md. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on.",
           input: {
             type: "object",
             properties: {
