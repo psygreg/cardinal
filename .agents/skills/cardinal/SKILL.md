@@ -89,7 +89,8 @@ conversation.
 - `decision.workflowTask` (default `true`) classifies the conversation's
   opening request as Information, Work or Multi-step job and injects the
   matching workflow instructions on every model call. A conversation keeps its
-  first classification; classifier failure leaves it uninjected.
+  first classification; classifier failure leaves it uninjected. Only the main
+  conversation is classified; subagent child sessions are excluded.
 - OpenCode Go uses the account signed in through the OpenCode integration; no
   separate key is needed. An explicit `decision.apiKey` (prefer `{env:NAME}`)
   still wins.
@@ -219,15 +220,18 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   CONTINUE, VERIFY, COMPLETE or RESTART; plans are held to the weaker axis so
   missing requirements are stopped, while drafts and finals use the mean so
   a strong result is not rejected for a legitimately partial summary. An
-  unavailable classifier fails open and the model continues.
+  unavailable classifier fails open and the model continues. Only the main
+  conversation is held to the sequence; a subagent child receives no stage
+  notes or tool and reports back to the main agent instead.
 - **Workflow task type** (decision model): on a conversation's opening prompt
   the plugin asks the agent to summarize the request in one sentence and call
   `systemone_task_type`. One `choice` question classifies it as Information
   (gather and present only), Work (direct, few-step tasks) or Multi-step job
   (planning, deeper verification and careful execution). The matching
   instruction payload is returned immediately and injected on every later model
-  call; the type stays fixed for the whole conversation. Subagents do not
-  classify, and a classifier failure leaves the conversation without a note.
+  call; the type stays fixed for the whole conversation. Only the main
+  conversation is classified: subagent child sessions receive no nudge, no
+  note and no tool. A classifier failure leaves the conversation without a note.
 - **Embedding-driven history compaction**: every model call is checked, not
   only the first call of a user request, because the V2 host rebuilds the
   message list from the session store for each call. A new prompt compacts

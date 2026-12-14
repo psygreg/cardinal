@@ -1264,19 +1264,29 @@ export default Plugin.define({
       }
 
       // ---- SUB-ROUTINE B1: CONFIDENCE STAGE ENFORCEMENT ----
-      // The confidence tool is a required sequence (plan, draft, final). The
-      // pending stage's note rides on every model call of the request, so a
-      // tool continuation cannot bury it the way a first-call-only nudge can.
-      // After two failed final checks the note becomes the user gate instead:
-      // the model must ask whether to continue or stop, and a stopped request
-      // is reminded to summarize rather than keep polishing.
-      const confidenceStage = requiredConfidenceStage(confidenceState);
-      if (confidenceState.finalGate === "awaiting-user") {
-        event.system.push({ type: "text", text: buildConfidenceFinalLimitNote() });
-      } else if (confidenceState.finalGate === "stopped") {
-        event.system.push({ type: "text", text: buildConfidenceFinalStopNote() });
-      } else if (confidenceStage !== "complete") {
-        event.system.push({ type: "text", text: buildConfidenceStageNote(confidenceStage) });
+      // The confidence tool is a required sequence (plan, draft, final) for the
+      // main agent. A subagent child is executing a delegated assignment, so it
+      // neither receives the stage notes nor keeps the tool: it reports back to
+      // the main agent, which owns the staged workflow. The session parent is
+      // authoritative here; an agent's mode is not, because an "all" agent can
+      // also run as a subagent.
+      const primarySession = await isPrimarySession(event.sessionID);
+      if (primarySession) {
+        // The pending stage's note rides on every model call of the request, so
+        // a tool continuation cannot bury it the way a first-call-only nudge
+        // can. After two failed final checks the note becomes the user gate
+        // instead: the model must ask whether to continue or stop, and a
+        // stopped request is reminded to summarize rather than keep polishing.
+        const confidenceStage = requiredConfidenceStage(confidenceState);
+        if (confidenceState.finalGate === "awaiting-user") {
+          event.system.push({ type: "text", text: buildConfidenceFinalLimitNote() });
+        } else if (confidenceState.finalGate === "stopped") {
+          event.system.push({ type: "text", text: buildConfidenceFinalStopNote() });
+        } else if (confidenceStage !== "complete") {
+          event.system.push({ type: "text", text: buildConfidenceStageNote(confidenceStage) });
+        }
+      } else if (event.tools) {
+        delete event.tools[CONFIDENCE_TOOL];
       }
 
       // ---- SUB-ROUTINE B2: SKILL SUGGESTION INJECTION ----
@@ -1310,7 +1320,7 @@ export default Plugin.define({
       }
 
       // ---- SUB-ROUTINE B2d: WORKFLOW TASK TYPE ----
-      // One classification per conversation. The opening prompt receives a
+      // One classification per main conversation. The opening prompt receives a
       // one-call nudge asking the agent to summarize the request and call the
       // task-type tool; once classified, the same instruction set rides every
       // model call of the session, including all follow-up prompts. The nudge
@@ -1320,23 +1330,21 @@ export default Plugin.define({
       // A classification requested after the agent has already started working
       // no longer describes the opening request. The prompt hook still owns the
       // opening/follow-up boundary, so synthetic user-role messages cannot close
-      // the window early.
+      // the window early. Subagent children are excluded (primarySession is
+      // resolved once in B1): they execute a delegated assignment and never
+      // classify it for the main conversation.
       const openingPromptKey = openingPromptBySession.get(event.sessionID);
       const onOpeningPrompt = Boolean(
         openingPromptKey && activePromptBySession.get(event.sessionID) === openingPromptKey,
       );
       const hasAssistantOrTool = messages.some((m) => m?.role === "assistant" || m?.role === "tool");
-      // Burst Mode only belongs in a main conversation: a subagent child must
-      // finish the assignment it was given, not fan out again. The verdict is
-      // cached per session, so this costs one host lookup per session.
-      const primarySession = activeBurst ? await isPrimarySession(event.sessionID) : false;
       const workflowType = workflowTaskTypeBySession.get(event.sessionID);
-      if (config.workflowTask) {
+      if (config.workflowTask && primarySession) {
         if (workflowType) {
           event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
           // Burst Mode is advertised only for Work and Multi-step-job
           // conversations, so simple prompts keep the single-threaded flow.
-          if (activeBurst && primarySession && burstTaskEligible(workflowType)) {
+          if (activeBurst && burstTaskEligible(workflowType)) {
             burstAdvertisedBySession.add(event.sessionID);
             event.system.push({ type: "text", text: buildBurstNote(activeBurst, workflowType) });
           }
@@ -1349,20 +1357,9 @@ export default Plugin.define({
               event.system.push({ type: "text", text: workflowRequest.text });
             }
           } else if (!workflowTaskAttemptedBySession.has(event.sessionID) && !hasAssistantOrTool) {
-            let primaryAgent = false;
-            try {
-              const info = await ctx.agent.get({ agentID: event.agent });
-              primaryAgent = info?.data?.mode !== "subagent";
-            } catch {
-              primaryAgent = false;
-            }
-            if (primaryAgent) {
-              const text = buildWorkflowTaskRequestNote();
-              workflowTaskRequestBySession.set(event.sessionID, { promptKey: openingPromptKey, text });
-              event.system.push({ type: "text", text });
-            } else {
-              workflowTaskAttemptedBySession.set(event.sessionID, openingPromptKey);
-            }
+            const text = buildWorkflowTaskRequestNote();
+            workflowTaskRequestBySession.set(event.sessionID, { promptKey: openingPromptKey, text });
+            event.system.push({ type: "text", text });
           }
         }
         // The opening window can close without a verdict (the classifier is
@@ -1370,7 +1367,7 @@ export default Plugin.define({
         // An explicitly configured Burst Mode then advertises itself without the
         // type framing instead of staying invisible for the rest of the
         // conversation.
-        if (!workflowType && (!onOpeningPrompt || hasAssistantOrTool) && activeBurst && primarySession) {
+        if (!workflowType && (!onOpeningPrompt || hasAssistantOrTool) && activeBurst) {
           burstAdvertisedBySession.add(event.sessionID);
           event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
         }
@@ -1476,6 +1473,7 @@ export default Plugin.define({
       const taskTypeRequest = workflowTaskRequestBySession.get(event.sessionID);
       const taskTypeToolVisible =
         Boolean(config.workflowTask) &&
+        primarySession &&
         onOpeningPrompt &&
         Boolean(openingPromptKey) &&
         taskTypeRequest?.promptKey === openingPromptKey &&
@@ -1594,6 +1592,14 @@ export default Plugin.define({
         },
         execute: async (input: any, context: any) => {
           const sessionID: string = context?.sessionID ?? "";
+          // The staged sequence belongs to the main conversation. A child
+          // session that still reaches this handler is answered locally instead
+          // of starting a check round it was never meant to run.
+          if (sessionID && !(await isPrimarySession(sessionID))) {
+            return {
+              content: `${CONFIDENCE_TOOL} applies to the main conversation only; a subagent session completes its assignment and reports back.`,
+            };
+          }
           // Models keep sending the task-type tool's `summary` key here;
           // accept it and correct the caller instead of failing the turn.
           const rawThought =
@@ -1704,6 +1710,9 @@ export default Plugin.define({
       const input = event.input ?? event.args ?? {};
       if (!isConfidenceFinalGateQuestion(event.tool, input)) return;
       const sessionID = String(event.sessionID ?? event.state?.sessionID ?? "");
+      // Only the main conversation owns a final gate; a subagent child never
+      // opens one, and a matching question there must not touch parent state.
+      if (sessionID && !(await isPrimarySession(sessionID))) return;
       const state = sessionID ? confidenceStateBySession.get(sessionID) : undefined;
       if (!state || state.finalGate !== "awaiting-user") return;
       const output = event.state?.output ?? event.output ?? event.result;
@@ -1766,6 +1775,14 @@ export default Plugin.define({
             const sessionID = String(context?.sessionID ?? "");
             if (!sessionID) {
               return { content: `[${TASK_TYPE_TOOL}] Cannot identify the current session; the workflow type was not classified.` };
+            }
+            // The workflow type belongs to the main conversation. A child
+            // session that still reaches this handler is answered locally
+            // instead of classifying a delegated assignment.
+            if (!(await isPrimarySession(sessionID))) {
+              return {
+                content: `[${TASK_TYPE_TOOL}] The workflow task type applies to the main conversation only; a subagent session completes its assignment and reports back.`,
+              };
             }
 
             const existing = workflowTaskTypeBySession.get(sessionID);

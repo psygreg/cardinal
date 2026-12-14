@@ -689,15 +689,16 @@ export function createPrimarySessionResolver(ctx: BurstContext): (sessionID: str
   return async (sessionID: string) => {
     const cached = cache.get(sessionID);
     if (cached !== undefined) return cached;
-    let primary = false;
     try {
-      primary = !(await ctx.session.get({ sessionID })).parentID;
+      const primary = !(await ctx.session.get({ sessionID })).parentID;
+      cache.set(sessionID, primary);
+      return primary;
     } catch {
       // An unreadable session stays silent rather than nudging the wrong one.
-      primary = false;
+      // The failure is not cached, so the next call retries the lookup instead
+      // of treating the session as a child for the rest of the process.
+      return false;
     }
-    cache.set(sessionID, primary);
-    return primary;
   };
 }
 

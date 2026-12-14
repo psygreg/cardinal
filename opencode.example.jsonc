@@ -102,7 +102,9 @@
     //                  injects the matching workflow instructions on every
     //                  model call; the tool is offered only on the first model
     //                  call of that request and hidden after the first tool
-    //                  call or follow-up prompt; false disables the feature.
+    //                  call or follow-up prompt; only the main conversation is
+    //                  classified, subagent children are excluded; false
+    //                  disables the feature.
     //
     // embeddings block:
     //   provider       set to "opencode-go" or "openrouter" for a hosted
