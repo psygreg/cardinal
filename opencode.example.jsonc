@@ -24,8 +24,8 @@
     //                         behind cardinal_tool_search; false keeps every
     //                         tool description and schema visible.
     //
-    // The `burst` block enables Burst Mode: work, documentation and
-    // multi-step-job conversations get `burst-explore` (read-only) and `burst-worker` (file
+    // The `burst` block enables Burst Mode: general, documentation and
+    // code conversations get `burst-explore` (read-only) and `burst-worker` (file
     // edits) as native subagents. The main agent plans and groups its reads and
     // writes, launches each group through the host's `subagent` tool so several
     // assignments run concurrently, and polls them with `burst_wait` instead of
@@ -144,8 +144,8 @@
     //                  a local/LAN endpoint is probed once at <baseURL>/models
     //                  and capped at 2048; a remote endpoint defaults to 8192.
     //   workflowTask   true (default) classifies the conversation's opening
-    //                  request as Information, Work, Documentation or
-    //                  Multi-step job and injects the matching workflow instructions on every
+    //                  request as Information, General, Documentation or
+    //                  Code and injects the matching workflow instructions on every
     //                  model call; the tool is offered only on the first model
     //                  call of that request and hidden after the first tool
     //                  call or follow-up prompt; only the main conversation is
@@ -174,8 +174,8 @@
     //   memory (true), memoryTopK (4), memoryMinScore (0.3),
     //   memoryPrune (true; remove facts an explicit cardinal_remember
     //   supersedes, confirmed by update or negation language)
-    //   shortTerm (true): per-task .ai/SHORTTERM.md thought cache for Work,
-    //   Documentation and Multi-step-job conversations. Reasoning-block findings and question-tool
+    //   shortTerm (true): per-task .ai/SHORTTERM.md thought cache for General,
+    //   Documentation and Code conversations. Reasoning-block findings and question-tool
     //   answers are distilled and deduplicated, the plan from the confidence
     //   check is captured automatically, and the cache persists for the whole
     //   session instead of being wiped on completion; inert without a .ai/
@@ -221,7 +221,7 @@
       }
     },
 
-    // Burst Mode: work, documentation and multi-step-job conversations get native
+    // Burst Mode: general, documentation and code conversations get native
     // `burst-explore` and `burst-worker` subagents. The main agent plans first,
     // groups the reads and writes it needs, and launches one independent group
     // per `subagent` call; each call returns immediately, so the groups run

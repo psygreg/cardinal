@@ -501,7 +501,7 @@ export function reasoningOfMessage(msg: any): string {
 // multiple turns. Information questions do not accumulate task state, so the
 // cache would be noise there.
 export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boolean {
-  return type === "work" || type === "documentation" || type === "multi-step";
+  return type === "general" || type === "documentation" || type === "code";
 }
 
 export function buildShortTermMemoryNote(noGoalInProgress = false): string {
@@ -1142,22 +1142,22 @@ export const SHELL_COMMAND_MAX_CHARS = 2_000;
 // turn the classifier state into a second copy of the conversation.
 export const WORKFLOW_TASK_SUMMARY_MAX_CHARS = 1_200;
 
-// Near-tie policy: the failure that matters is a multi-step job routed to the
-// Work instructions, where the agent plans nothing and loops on a task that has
-// no single next action. A plain Work task routed to Multi-step job only plans
-// before acting, which still completes. So when the classifier lands on Work
-// while Multi-step job is within this probability margin, Multi-step job wins.
+// Near-tie policy: the failure that matters is a code job routed to the
+// General instructions, where the agent plans nothing and loops on a task that
+// has no single next action. A plain General task routed to Code only plans
+// before acting, which still completes. So when the classifier lands on General
+// while Code is within this probability margin, Code wins.
 // Documentation-only work is never promoted: its instruction payload already
 // covers both straightforward and complex documentation tasks.
-export const WORKFLOW_MULTI_STEP_MARGIN = 0.15;
+export const WORKFLOW_CODE_MARGIN = 0.15;
 
-export type WorkflowTaskType = "information" | "work" | "documentation" | "multi-step";
+export type WorkflowTaskType = "information" | "general" | "documentation" | "code";
 
 export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
   information: "Information",
-  work: "Work",
+  general: "General",
   documentation: "Documentation",
-  "multi-step": "Multi-step job",
+  code: "Code",
 };
 
 // The payloads are injected verbatim; each one is the complete workflow policy
@@ -1166,12 +1166,12 @@ export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
 export const WORKFLOW_TASK_INSTRUCTIONS: Record<WorkflowTaskType, string> = {
   information:
     "Fetch and verify the information requested by the user and present it in a concisely and accurately, without omitting relevant details and citating sources at the end.",
-  work:
-    "Verify the necessary information performing web searches if needed, establish the goal, then accomplish it precisely, asking the user if you find any ambiguous possibilities in doing so.",
+  general:
+    "Verify the necessary information, performing web searches if needed, establish the goal, then accomplish it straightforwardly and objectively, asking the user if you find any ambiguous possibilities in doing so.",
   documentation:
     "Investigate, verify and document precisely the requested targets, judging if the piece requires a more informal or technical approach based on its likely intended target audience: if non-technically knowledgeable of the subject, use simpler language and enrich it with examples where more complex concepts need to be explained; if technically knowledgeable, make it detailed and deep, and leave examples only for very complex sections. Write so the documentation reads naturally, as if a person wrote it for this reader: lead with what the reader needs, use plain specific wording and simple verbs (is, are, has), vary sentence rhythm, and use lists only for real steps or comparisons. Cut sales language, inflated claims, stock AI phrases (such as delve, crucial, robust, landscape, showcase, testament, underscore), forced triads, staged openers, one-line closers, repeated sentence openings, stacked hedges, decorative bold or emoji headings, chatbot residue and commentary about the document itself. Keep code blocks, commands, paths, links, names, dates, numbers, quotations and warnings exact, and never trade away accuracy or a needed next step for style.",
-  "multi-step":
-    "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any ambiguous possibilities in doing so.",
+  code:
+    "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any ambiguous possibilities in doing so. Write accurate, clean code that follows the codebase's existing conventions: read the surrounding code before editing, keep changes focused, and handle errors explicitly instead of guessing. After editing, run the project's linters, formatters and type checks when they are available, and verify the result with tests or other checks when possible. Keep comments short and purposeful: explain intent or non-obvious constraints, avoid long or redundant comments that narrate the code, and remove stale or commented-out code.",
 };
 
 // ---- LOCAL SHELL COMMAND ANALYSIS ----
@@ -4310,8 +4310,8 @@ function normalizeWorkflowTaskType(value: unknown): WorkflowTaskType | null {
   if (normalized === "information" || normalized === "informational" || normalized === "research") {
     return "information";
   }
-  if (normalized === "work" || normalized === "task" || normalized === "direct-work") {
-    return "work";
+  if (normalized === "general" || normalized === "work" || normalized === "task" || normalized === "direct-work") {
+    return "general";
   }
   if (
     normalized === "documentation" ||
@@ -4323,8 +4323,14 @@ function normalizeWorkflowTaskType(value: unknown): WorkflowTaskType | null {
   ) {
     return "documentation";
   }
-  if (normalized.startsWith("multi-step") || normalized === "multistep") {
-    return "multi-step";
+  if (
+    normalized === "code" ||
+    normalized === "coding" ||
+    normalized === "programming" ||
+    normalized.startsWith("multi-step") ||
+    normalized === "multistep"
+  ) {
+    return "code";
   }
   return null;
 }
@@ -4344,8 +4350,8 @@ function workflowTaskTypeFromProbabilities(
   return best;
 }
 
-// Probability attached to one workflow type, regardless of whether the backend
-// spelled the label `multi_step`, `multi-step` or `multi step`.
+// Probability attached to one workflow type, regardless of how the backend
+// spelled the label or whether it used a legacy alias.
 function workflowTaskProbability(
   probabilities: Record<string, number> | undefined,
   type: WorkflowTaskType,
@@ -4375,12 +4381,12 @@ export function workflowTaskPrompt(summary: string): {
         criteria: {
           information:
             "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews and how-to answers delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable.",
-          work:
-            "A direct, small, self-contained task with one clear goal needing no plan: a single small file, artifact or focused mechanical edit. Includes small scripts, even one generating docs or a table of contents, plus typo, broken-link, heading, formatting, version or metadata fixes. Not authoring documentation content.",
+          general:
+            "A task that does not fit the Information, Documentation or Code workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact or focused mechanical edit. Includes small scripts, even one generating docs or a table of contents, plus typo, broken-link, heading, formatting, version or metadata fixes. Not authoring documentation content and not a planned multi-file code change.",
           documentation:
-            "Authoring or improving documentation content for a subject: creating, rewriting, proofreading, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Multi-step, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Writing docs plus any code, script, generator, site configuration or theme change is Multi-step. Explaining in chat is Information.",
-          multi_step:
-            "A code, config or tooling job needing a plan: several dependent steps or requirements, multiple files or areas, a new module or subsystem, or exploration plus implementation. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Multi-step even in one file, unless every change is docs content only (Documentation). A single small script is Work.",
+            "Authoring or improving documentation content for a subject: creating, rewriting, proofreading, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Code, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Writing docs plus any code, script, generator, site configuration or theme change is Code. Explaining in chat is Information.",
+          code:
+            "A code, config or tooling job needing a plan: several dependent steps or requirements, multiple files or areas, a new module or subsystem, or exploration plus implementation. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Code even in one file, unless every change is docs content only (Documentation). A single small script is General.",
         },
       },
     },
@@ -4402,18 +4408,18 @@ export async function classifyWorkflowTask(
       normalizeWorkflowTaskType(answer.choice) ??
       workflowTaskTypeFromProbabilities(answer.probabilities);
     if (!type) return null;
-    // Prefer the planning workflow on an ambiguous Work/Multi-step split (see
-    // WORKFLOW_MULTI_STEP_MARGIN). The argmax already chose Multi-step job when
-    // it was ahead, so this only moves a close Work verdict; a backend that
-    // returns no Multi-step probability keeps its choice unchanged.
-    const workProbability = workflowTaskProbability(answer.probabilities, "work");
-    const multiStepProbability = workflowTaskProbability(answer.probabilities, "multi-step");
+    // Prefer the planning workflow on an ambiguous General/Code split (see
+    // WORKFLOW_CODE_MARGIN). The argmax already chose Code when it was ahead,
+    // so this only moves a close General verdict; a backend that returns no
+    // Code probability keeps its choice unchanged.
+    const generalProbability = workflowTaskProbability(answer.probabilities, "general");
+    const codeProbability = workflowTaskProbability(answer.probabilities, "code");
     if (
-      type === "work" &&
-      multiStepProbability > 0 &&
-      workProbability - multiStepProbability < WORKFLOW_MULTI_STEP_MARGIN
+      type === "general" &&
+      codeProbability > 0 &&
+      generalProbability - codeProbability < WORKFLOW_CODE_MARGIN
     ) {
-      type = "multi-step";
+      type = "code";
     }
     const probabilities = Object.values(answer.probabilities ?? {});
     return {
@@ -4444,7 +4450,7 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
 export function buildWorkflowTaskRequestNote(): string {
   return (
     `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
-    `Keep every distinct requirement or deliverable the request names, and state whether the request is only to write or edit documentation or also to change code or configuration; do not compress a list of requirements into one generic goal, because that detail decides between a Documentation, Work and Multi-step job task. ` +
+    `Keep every distinct requirement or deliverable the request names, and state whether the request is only to write or edit documentation or also to change code or configuration; do not compress a list of requirements into one generic goal, because that detail decides between a Documentation, General and Code task. ` +
     `Call it now, before any other tool; it is only available on this first model call of the opening request. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );

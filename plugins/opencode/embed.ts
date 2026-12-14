@@ -3641,8 +3641,8 @@ export function scheduleUserMemoryCapture(
 
 // ============ SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ============
 // The per-task thought cache. Unlike LONGTERM.md, which keeps durable
-// project-wide facts across sessions, this file belongs to one Work or
-// Multi-step job task: it holds the plan, each goal's status, the decisions the
+// project-wide facts across sessions, this file belongs to one General,
+// Documentation or Code task: it holds the plan, each goal's status, the decisions the
 // user made and the findings distilled from the agent's own reasoning blocks. It
 // accumulates for the whole task and is replaced only when a different session
 // takes ownership of the file.
@@ -3662,7 +3662,7 @@ export const SHORT_TERM_HEADER = `# SHORTTERM
 export const SHORT_TERM_MAX_GOALS = 24;
 export const SHORT_TERM_MAX_GOAL_CHARS = 300;
 // The cache accumulates the task's findings instead of rotating a small window.
-// The character budget is the real bound: a long multi-step job keeps the root
+// The character budget is the real bound: a long code task keeps the root
 // causes, decisions and constraints it established, while the on-demand
 // reminder still fits a small model's context. The count is only a safety
 // valve for pathologically short entries.
@@ -3798,10 +3798,12 @@ function trimShortTermFindings(findings: string[]): string[] {
 function parseShortTermSnapshot(text: string): ShortTermSnapshot {
   const owner = SHORT_TERM_OWNER_RE.exec(text);
   const taskText = owner?.[2];
+  const legacyTask: WorkflowTaskType | undefined =
+    taskText === "work" ? "general" : taskText === "multi-step" ? "code" : undefined;
   const task: WorkflowTaskType | undefined =
-    taskText === "work" || taskText === "documentation" || taskText === "multi-step" || taskText === "information"
+    taskText === "general" || taskText === "documentation" || taskText === "code" || taskText === "information"
       ? (taskText as WorkflowTaskType)
-      : undefined;
+      : legacyTask;
   const goals: ShortTermGoal[] = [];
   for (const line of shortTermSection(text, "Plan").split(/\r?\n/)) {
     const match = SHORT_TERM_GOAL_RE.exec(line);
@@ -3963,8 +3965,8 @@ async function ensureShortTermMemoryLocked(
       await writeShortTermSnapshot(root, refreshed);
       return refreshed;
     }
-    // The task kind can change during a job (a work task is upgraded to
-    // multi-step when the request turns out to span several steps). That is
+    // The task kind can change during a job (a general task is upgraded to
+    // code when the request turns out to span several steps). That is
     // still the same task, so the plan and findings must survive the upgrade;
     // replacing the whole file here was wiping the cache mid-job.
     const upgraded: ShortTermSnapshot = { ...existing, task, headerCurrent: true };

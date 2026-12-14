@@ -239,7 +239,7 @@ export interface DecisionConfig {
   shellCwd?: string;
   // Workflow task type: on a conversation's opening prompt the plugin asks the
   // model for a one-sentence summary and classifies it (Information / Work /
-  // Documentation / Multi-step job) with one typed question. The matching
+  // Documentation / Code) with one typed question. The matching
   // instruction payload is then injected for the rest of that conversation.
   // Default on; lives in the decision block because it depends on the
   // classifier endpoint.
