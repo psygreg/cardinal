@@ -362,10 +362,11 @@ should give the user, not run itself.
 ## 14. Agent skill and packaging
 
 `.agents/skills/cardinal/SKILL.md` is the agent-facing brief. It documents
-the requirement, the capabilities, the install/update commands, the decision
-and embeddings options (including OpenCode Go and OpenRouter model selection), and the
-credential rule. It never clones the repository, runs a third-party installer,
-or asks the user to paste a key into chat.
+the requirement, the capabilities, the decision and embeddings options
+(including OpenCode Go and OpenRouter model selection), and the credential
+rule. It only hints that the plugin must already be installed through OpenCode,
+without giving install or update commands. It never clones the repository, runs
+a third-party installer, or asks the user to paste a key into chat.
 
 `package.json` publishes `plugins/opencode`, the skill,
 `opencode.example.jsonc`, `README.md` and `LICENSE`. The plugin entry is

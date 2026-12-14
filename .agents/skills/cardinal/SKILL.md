@@ -12,24 +12,12 @@ guarantees, confidence checks and one workflow classification per
 conversation. This skill briefs the user on its capabilities and explains how
 to configure it. It does not install anything itself.
 
-## Install and update
+## Plugin dependency
 
-Install or update the plugin only through OpenCode's plugin manager:
-
-```sh
-opencode plugin add psygreg/cardinal
-```
-
-To update an existing installation:
-
-```sh
-opencode plugin update psygreg/cardinal
-```
-
-Do not clone the repository, run a third-party installer, or copy plugin files
-by hand. OpenCode owns the package install and the `opencode.json(c)` entry.
-After an install or update, the user must restart OpenCode
-(`opencode service restart`); do not restart it from inside the running session.
+This skill covers an OpenCode plugin and assumes Cardinal is already installed
+in the user's OpenCode setup. Installation and updates are managed through
+OpenCode itself; do not attempt to install or update the plugin from inside a
+session.
 
 ## Configuration
 
