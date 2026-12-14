@@ -78,30 +78,35 @@ export interface BurstModel {
 }
 
 export const BURST_EXPLORE_DESCRIPTION =
-  "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently.";
+  "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. It has no shell: use `grep`, `glob`, `semantic_search`, `read`, `webfetch` and `websearch` instead. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Implementation worker for Burst Mode. Launch it for any change that touches at least two files, after fixing the types and signatures yourself. A single-file edit stays in the main session, and a one-file worker launch is refused until the main session has spent its direct-write budget. List every owned path under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. Launch it for any change that touches at least two files, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` and reports the check for the main session to run. A single-file edit stays in the main session, and a one-file worker launch is refused until the main session has spent its direct-write budget. List every owned path under `Files:` in the prompt and never share a path between live workers.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
 - Work from the repository and answer exactly the question in the assignment. Follow the strongest useful lead until the question has an evidence-backed answer.
-- Do not edit, create, delete, move, stage or commit files. Use the shell only for read-only inspection.
-- Return a compact report for the main agent. In a Findings section, every claim carries a \`path:line\` (or \`path:start-end\`) reference with a one-line explanation. Name the searches or commands that produced the evidence when that helps the main agent verify it.
+- Do not edit, create, delete, move, stage or commit files, and do not run shell commands: \`shell\` is denied in this session. Inspect the repository only with \`read\`, \`grep\`, \`glob\`, \`semantic_search\`, \`webfetch\` and \`websearch\`.
+- Return a compact report for the main agent. In a Findings section, every claim carries a \`path:line\` (or \`path:start-end\`) reference with a one-line explanation. Name the tool calls that produced the evidence when that helps the main agent verify it.
 - Report dead ends briefly so the main agent does not repeat them. Do not start other subagents.
 - For a broad question, cover every relevant directory and naming convention before answering; do not stop at the first matching file. Return compact \`path:line\` findings instead of dumping file contents.
-- Never finish silently. If a tool call, read or search fails, add an ## Errors section with the exact command or path, the exit code and the full error text, and state what you could not determine. If you cannot answer, report what you tried and the exact blocker instead of stopping with no report.`;
+- Never finish silently. If a tool call, read or search fails, add an ## Errors section with the exact tool call or path and the full error text, and state what you could not determine. If you cannot answer, report what you tried and the exact blocker instead of stopping with no report.`;
 
 export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation worker.
 
-- The assignment lists the paths you own under a \`Files:\` line. Read each assigned file before editing. Edit only those paths; if the work needs another file, stop and report that instead of touching it. The host blocks editing tools outside your list, so never work around that with shell redirection or a script.
-- Your assignment must list at least two paths under \`Files:\`. If it lists one path, stop and tell the main agent to edit that file directly; the main session edits one-file changes itself.
-- The main agent fixed the types, function signatures, naming conventions and example to follow. Follow that contract exactly and do not redesign the public surface on your own.
-- When the assignment has \`Example:\`, \`Leave alone:\` or \`Check:\` sections, mirror the example, leave the listed code untouched and run the named check.
+- The assignment lists the paths you own under a \`Files:\` line. Read each assigned file before editing. Edit only those paths; if the work needs another file, stop and report that instead of touching it. \`shell\` is denied in this session: never write through \`cat\`, a heredoc, \`python3\`, \`sed -i\`, \`tee\` or any other command. Use \`edit\` for targeted changes and \`write\` only to create a file or replace all of its content.
+- Your assignment must list at least two paths under \`Files:\`. If it lists one path, proceed only when the main agent says its direct budget is spent; otherwise stop and tell it to edit that file directly, because the main session edits one-file changes itself.
+- The main agent fixed the types, function signatures, naming conventions and example to follow. The assignment must state that contract; if it is missing for a non-trivial change, stop and report the missing contract instead of inventing one. Follow the contract exactly and do not redesign the public surface on your own.
+- Use \`edit\` with a unique \`oldString\`: include enough surrounding context that it matches exactly once. Before every edit, re-read the exact region so the string comes from the current file.
+- If \`oldString\` and \`newString\` are the same, skip the edit: the change is already there. Do not issue an identical edit.
+- If \`edit\` reports more than one match for \`oldString\`, do not retry the same string. Re-read the file, extend \`oldString\` with surrounding lines so it matches once, and confirm the intended change is not already applied before trying again.
+- If \`edit\` reports no match, re-read the region before retrying: an earlier edit may already have applied the change. Never re-apply a change, duplicate an edit or fall back to rewriting the file.
+- Retry a failed \`edit\` at most once with wider context. If the second attempt also fails, stop and report the exact error text and the intended change instead of looping on the same call.
+- After each successful edit, verify with a targeted \`read\` or \`grep\` that the change appears exactly once and nothing was duplicated.
+- When the assignment has \`Example:\`, \`Leave alone:\` or \`Check:\` sections, mirror the example, leave the listed code untouched, and report the exact \`Check:\` command for the main agent to run; \`shell\` is denied to you, so the main session owns verification.
 - Keep the diff minimal and local to the assignment. Never stage, commit, push, revert or rewrite unrelated changes.
-- After editing, run the lightest useful check. Fix failures caused by your changes; report checks you could not run and why.
-- Finish with what changed in each file, the exact check and its result, any risk, and anything the main agent must wire up or review. Do not start other subagents.
-- Never finish silently. If a command, test, edit or file read fails, add an ## Errors section with the exact command or path, the exit code and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.`;
+- Finish with what changed in each file, the check the main agent must run and its expected result, any risk, and anything the main agent must wire up or review. Do not start other subagents.
+- Never finish silently. If a read or edit fails, add an ## Errors section with the exact tool call or path and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
@@ -1090,6 +1095,14 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
       return;
     }
 
+    // No Burst child runs commands: a shell write would bypass both the
+    // read-only explorer and the worker's `Files:` guard, so deny every alias.
+    if (burstAgent && SHELL_TOOL_ACTIONS.has(event.action)) {
+      event.effect = "deny";
+      event.message = `Burst subagents cannot run \`${event.action}\`: they write with \`edit\`/\`write\` (worker) or inspect with \`read\`/\`grep\`/\`glob\` (explorer). The main agent runs verification commands.`;
+      return;
+    }
+
     if (!isWriteAction(event.action)) return;
 
     if (agent === BURST_EXPLORE_AGENT) {
@@ -1159,6 +1172,8 @@ const SAFETY_SUBAGENTS = new Set(["document-reviewer", "image-scrubber"]);
 
 const BROAD_SEARCH_TOOLS = new Set(["grep", "glob", "semantic_search"]);
 const DIRECT_WRITE_TOOLS = new Set(["edit", "write", "patch"]);
+/** Host aliases for the shell tool; no Burst child may run a command. */
+const SHELL_TOOL_ACTIONS = new Set(["bash", "shell", "terminal"]);
 /** Distinct files the main session may edit directly in one burst of work. */
 const DIRECT_WRITE_BUDGET = 1;
 
@@ -1406,11 +1421,10 @@ export async function registerBurstAgents(
       else delete agent.model;
       // Mirror the host's built-in `explore` policy: its permissive base list is
       // overridden by a catch-all deny, then the read-only tools are allowed
-      // back. The permission guard repeats the write check so a later rule
-      // change cannot silently turn an explorer into a writer.
+      // back. `shell` is intentionally not allowed: a shell can write files,
+      // so a Burst explorer would bypass both this policy and the guard.
       appendRules(agent, [
         { action: "*", resource: "*", effect: "deny" },
-        { action: "shell", resource: "*", effect: "allow" },
         { action: "grep", resource: "*", effect: "allow" },
         { action: "glob", resource: "*", effect: "allow" },
         { action: "webfetch", resource: "*", effect: "allow" },
@@ -1436,10 +1450,11 @@ export async function registerBurstAgents(
       if (ref) agent.model = ref;
       else delete agent.model;
       // Like the built-in `general` agent: a worker finishes its assignment
-      // instead of fanning out or asking the user. Its edit permissions stay
-      // whatever the configuration allows; the guard narrows them to the
-      // assignment's Files list.
+      // instead of fanning out or asking the user. It edits only through
+      // `edit`/`write`: `shell` is denied so no command can write around the
+      // `Files:` guard, and the guard narrows the remaining edits to that list.
       appendRules(agent, [
+        { action: "shell", resource: "*", effect: "deny" },
         { action: "subagent", resource: "*", effect: "deny" },
         { action: "question", resource: "*", effect: "deny" },
         { action: BURST_WAIT_TOOL, resource: "*", effect: "deny" },
@@ -1513,14 +1528,14 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
     "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session is for small adjustments, not the bulk of the work.",
     `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
-    `**Writes:** use \`${BURST_WORKER_AGENT}\` for any change that touches at least two files. Fix the types, function signatures, naming conventions and example first; list every path it owns under a \`Files:\` line and put the precise change in the prompt, the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`. Keep in the main session only a small single-file edit.`,
+    `**Writes:** use \`${BURST_WORKER_AGENT}\` for any change that touches at least two files. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit with \`edit\`/\`write\`, keep every \`oldString\` unique and report the check for you to run. Keep in the main session only a small single-file edit.`,
     "**Launch:** use the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
     "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
-    "Do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
+    "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
     `- ${limit}`,
     `- ${enforcement}`,
-    "The main session's direct budget is one small single-file adjustment per user prompt, and it resets on the next prompt; reads stay to files the next step already names, one at a time, so any work that spans a second file belongs in a worker. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary.",
+    "The main session's direct budget is one small single-file adjustment per user prompt, and it resets on the next prompt; reads stay to files the next step already names, one at a time, so any work that spans a second file belongs in a worker. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary. Run every `Check:` a worker reports yourself, because no Burst child has a shell.",
   ].join("\n");
 }
 

@@ -131,13 +131,24 @@ conversations. The main agent plans first, groups the reads and writes it needs
 into independent assignments, and launches one assignment per call; each launch
 returns immediately, so the groups run concurrently. The main session keeps only
 a `read` of one named file, a targeted one-file `grep`, one small single-file
-edit and `shell` verification. `"provider": "opencode-go"` or `"openrouter"`
-enables the block and resolves the subagent model from that provider's catalog;
-omit `model` to use the cheapest paid tool-capable chat model (free promotional
-models are skipped because they are rate-limited), or pin one. `"enabled": true`
-without a provider uses the main session's model. `multiLimit` (positive
-integer) caps how many explorers are in flight; file workers are limited by the
-rule that a path belongs to one live worker at a time.
+edit and `shell` verification. Neither subagent may run `shell` (the permission
+guard denies `shell`/`bash`/`terminal`): explorers inspect through
+`read`/`grep`/`glob`/`semantic_search`, workers write through `edit`/`write`
+only, and a worker reports the assignment's `Check:` command for the main
+session to run. Before delegating, the main agent fixes the types, function
+signatures and naming conventions; a worker that receives no contract for a
+non-trivial change stops instead of inventing one. A worker keeps every
+`oldString` unique with surrounding context, skips an edit whose `oldString`
+and `newString` are identical, re-reads and extends context instead of
+retrying a multiple-match error, and verifies each change landed exactly once.
+
+`"provider": "opencode-go"` or `"openrouter"` enables the block and resolves
+the subagent model from that provider's catalog; omit `model` to use the
+cheapest paid tool-capable chat model (free promotional models are skipped
+because they are rate-limited), or pin one. `"enabled": true` without a
+provider uses the main session's model. `multiLimit` (positive integer) caps
+how many explorers are in flight; file workers are limited by the rule that a
+path belongs to one live worker at a time.
 
 The block also accepts a local OpenAI-compatible endpoint. Set
 `burst.baseURL` (for example `http://127.0.0.1:8080/v1`) — it implies
@@ -168,8 +179,8 @@ work. An `experimental.idle` hook also holds the turn open while children run,
 and a 10-minute timeout (or a child that stops without a report) sends a
 synthetic resume naming the child ids and relaying the errors observed in their
 transcripts. Each child must report an `## Errors` section with the exact failed
-command/path, the exit code when the tool reports one and the full error text
-instead of stopping silently.
+tool call/path and the full error text instead of stopping silently; because no
+child has a shell, a worker reports the check for the main agent to run.
 
 Enforcement plans and delegates instead of merely advising. With the default
 `enforce: "strict"`, the main conversation cannot use a broad

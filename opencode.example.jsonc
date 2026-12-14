@@ -34,6 +34,16 @@
     // the main session model. `multiLimit` must be a positive integer; an
     // invalid value is ignored with a warning and the main agent sizes each
     // burst itself.
+    //
+    // Neither child may run shell: explorers inspect through
+    // read/grep/glob/semantic_search, workers write through edit/write only,
+    // and a worker reports the Check command for the main session to run.
+    // Before delegating, the main agent fixes the types, function signatures
+    // and naming conventions; a worker that receives none stops instead of
+    // inventing one. A worker keeps every oldString unique with surrounding
+    // context, skips an edit whose oldString and newString are identical,
+    // re-reads and extends context instead of retrying a multiple-match
+    // error, and verifies each change landed exactly once.
     //   provider     opencode-go | openrouter | local. The subagent model is resolved
     //                from that provider id in the host catalog; opencode-go
     //                also accepts the account's "opencode" provider id.
@@ -211,10 +221,14 @@
     // reports running/reported/failed/stopped children with their last activity
     // and exact transcript errors, so the agent does not end its turn, poll in
     // prose or repeat a child's work. Explorers report path:line findings;
-    // workers edit only their assigned files. Add this block to the entry above
-    // to enable it. `model` is optional (cheapest paid tool-capable model of the
+    // workers edit only their assigned files, after the main agent states the
+    // types, signatures and naming contract. Neither child may run shell:
+    // writes go through edit/write, and a worker reports the Check command
+    // for the main session to run. Add this block to the entry above to
+    // enable it. `model` is optional (cheapest paid tool-capable model of the
     // provider is used) and `multiLimit` caps how many explorer subagents may
     // be in flight; workers follow the one-worker-per-file rule.
+    //
     // With the default `enforce: "strict"` the main session cannot fall back to
     // broad searching or multi-file editing: a broad grep/glob/semantic_search,
     // a direct edit to a second file and every patch are refused (a grep
@@ -226,8 +240,8 @@
     // synthetic resume names the child ids and relays the child-transcript
     // errors when it can read them, or the reason a transcript could not be
     // read), and each child must report an `## Errors` section with the exact
-    // failed command/path, the exit code when the tool reports one and the full
-    // error text.
+    // failed tool call/path and the full error text (no child has a shell, so a
+    // worker reports the check for the main agent).
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {
