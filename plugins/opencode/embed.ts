@@ -3654,6 +3654,7 @@ export function scheduleUserMemoryCapture(
 // and fail open for the session (the reminder and plan tools keep working).
 
 export const SHORT_TERM_FILENAME = "SHORTTERM.md";
+export const SHORT_TERM_IGNORE_ENTRY = ".ai/SHORTTERM.md";
 export const SHORT_TERM_HEADER = `# SHORTTERM
 
 <!-- Short-term task memory read and written by Cardinal. It holds the plan, goal progress, user decisions and findings for the current task; it accumulates until a different session takes ownership. Durable project knowledge belongs in .ai/LONGTERM.md instead. -->
@@ -3857,6 +3858,77 @@ function shortTermFileOf(root: string): string {
   return `${root}/.ai/${SHORT_TERM_FILENAME}`;
 }
 
+const SHORT_TERM_IGNORE_PATTERNS = new Set([
+  SHORT_TERM_IGNORE_ENTRY,
+  `/${SHORT_TERM_IGNORE_ENTRY}`,
+  SHORT_TERM_FILENAME,
+  `**/${SHORT_TERM_FILENAME}`,
+  `**/${SHORT_TERM_IGNORE_ENTRY}`,
+]);
+const SHORT_TERM_IGNORE_DIRECTORY_PATTERNS = new Set([
+  ".ai",
+  ".ai/",
+  "/.ai",
+  "/.ai/",
+  ".ai/*",
+  ".ai/**",
+  "/.ai/*",
+  "/.ai/**",
+]);
+
+// Matches the rules that already ignore the cache, so a write never duplicates
+// a line the user or an earlier version added. A negation can re-include the
+// cache, so a directory-wide rule is only trusted when the file has none.
+function gitignoreCoversShortTerm(text: string): boolean {
+  const entries = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  const negated = entries.some((line) => line.startsWith("!"));
+  return entries.some(
+    (line) => SHORT_TERM_IGNORE_PATTERNS.has(line) || (!negated && SHORT_TERM_IGNORE_DIRECTORY_PATTERNS.has(line)),
+  );
+}
+
+// The cache is local state: it must never be committed. The rest of .ai/
+// (AGENTS.md, ARCHITECTURE.md, LONGTERM.md) is meant to be versioned, so only
+// this file is ignored, never the directory. The entry is appended to an
+// existing .gitignore or a new one is created when the cache is first written;
+// a directory without .git/ and a read-only tree are left alone.
+export async function ensureShortTermIgnored(root: string | undefined): Promise<boolean> {
+  if (!root) return false;
+  try {
+    if (!(await projectAIDirectory(root))) return false;
+    const { readFile, stat, writeFile } = await import("node:fs/promises");
+    try {
+      // A normal clone stores .git as a directory; a worktree or submodule
+      // stores it as a file. Either one means the repository ignores files.
+      await stat(`${root}/.git`);
+    } catch {
+      return false;
+    }
+    const file = `${root}/.gitignore`;
+    return await queueMemoryWrite(file, async () => {
+      let text = "";
+      try {
+        text = await readFile(file, "utf8");
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      if (gitignoreCoversShortTerm(text)) return true;
+      const newline = text.includes("\r\n") ? "\r\n" : "\n";
+      const kept = text.trim() ? (text.endsWith("\n") ? text : `${text}${newline}`) : "";
+      const block = `${kept}# Per-task agent memory (ephemeral; recreated by the plugin)${newline}${SHORT_TERM_IGNORE_ENTRY}${newline}`;
+      await writeFile(file, block, "utf8");
+      return true;
+    });
+  } catch (error: any) {
+    // An unwritable .gitignore must not break the task memory or the session.
+    console.warn(`[System One Memory]: Could not add ${SHORT_TERM_IGNORE_ENTRY} to ${root}/.gitignore (${error?.message ?? error}).`);
+    return false;
+  }
+}
+
 export async function readShortTermMemory(root: string | undefined): Promise<ShortTermSnapshot | undefined> {
   const dir = await projectAIDirectory(root);
   if (!dir) return undefined;
@@ -3871,6 +3943,7 @@ export async function readShortTermMemory(root: string | undefined): Promise<Sho
 
 async function writeShortTermSnapshot(root: string, snapshot: ShortTermSnapshot): Promise<void> {
   const { writeFile } = await import("node:fs/promises");
+  await ensureShortTermIgnored(root);
   await writeFile(shortTermFileOf(root), renderShortTermSnapshot(snapshot), "utf8");
 }
 
@@ -3914,6 +3987,7 @@ export async function ensureShortTermMemory(
   task: WorkflowTaskType,
 ): Promise<ShortTermSnapshot | undefined> {
   if (!root) return undefined;
+  await ensureShortTermIgnored(root);
   try {
     return await queueMemoryWrite(shortTermFileOf(root), () => ensureShortTermMemoryLocked(root, sessionID, task));
   } catch {

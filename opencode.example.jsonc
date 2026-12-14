@@ -178,7 +178,8 @@
     //   Multi-step-job conversations. Reasoning-block findings and question-tool
     //   answers are distilled and deduplicated, the plan from the confidence
     //   check is captured automatically, and the cache persists for the whole
-    //   session instead of being wiped on completion; inert without a .ai/ directory
+    //   session instead of being wiped on completion; inert without a .ai/
+    //   directory; the plugin adds it to the repository's .gitignore
     //   userMemory (true), userMemoryPath (default: USER_CARDINAL.md in the
     //   system Documents directory; a directory gets /USER_CARDINAL.md
     //   appended), userMemoryTopK (4), userMemoryMinScore (0.3)

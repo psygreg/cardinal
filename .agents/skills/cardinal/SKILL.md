@@ -347,8 +347,9 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   `cardinal_progress` as soon as a goal starts and again when it finishes, before
   the next step and never in a batch at the end, and warns when no goal is in
   progress. The cache persists for the whole session instead of being wiped on
-  completion. Durable project knowledge belongs in
-  `.ai/LONGTERM.md` instead.
+  completion. It is local state and is never committed: the plugin adds
+  `.ai/SHORTTERM.md` to the repository's `.gitignore` when it creates the cache,
+  while durable project knowledge belongs in `.ai/LONGTERM.md`.
 - **Long-term project memory** (with embeddings): in a repository with a
   `.ai/` directory, `.ai/LONGTERM.md` is created automatically and durable
   facts are stored there as embedded Markdown chunks. A background pass extracts
