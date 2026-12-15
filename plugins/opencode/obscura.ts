@@ -198,7 +198,7 @@ function parseDefaults(raw: unknown, warn: Warn): ObscuraDefaults {
     } else {
       const dirs = raw.fontDirs
         .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-        .map((entry) => entry.trim());
+        .map((entry) => resolveEnvText(entry.trim()));
       if (dirs.length !== raw.fontDirs.length) warn("obscura.defaults.fontDirs contains invalid entries; ignored.");
       if (dirs.length > 0) defaults.fontDirs = dirs;
     }
@@ -263,7 +263,7 @@ export function resolveObscuraConfig(raw: unknown, warn: Warn = () => {}): Obscu
   let command = "obscura";
   if (raw.command !== undefined && raw.command !== null) {
     if (typeof raw.command === "string" && raw.command.trim().length > 0) {
-      command = raw.command.trim();
+      command = resolveEnvText(raw.command.trim());
     } else {
       warn("obscura.command must be a non-empty string; using obscura.");
     }
@@ -297,7 +297,7 @@ export function resolveObscuraConfig(raw: unknown, warn: Warn = () => {}): Obscu
   let mcpCommand = command;
   if (mcpBlock.command !== undefined && mcpBlock.command !== null) {
     if (typeof mcpBlock.command === "string" && mcpBlock.command.trim().length > 0) {
-      mcpCommand = mcpBlock.command.trim();
+      mcpCommand = resolveEnvText(mcpBlock.command.trim());
     } else {
       warn("obscura.mcp.command must be a non-empty string; using obscura.command.");
     }
@@ -309,7 +309,7 @@ export function resolveObscuraConfig(raw: unknown, warn: Warn = () => {}): Obscu
     } else {
       mcpArgs = [];
       for (const entry of mcpBlock.args) {
-        if (typeof entry === "string") mcpArgs.push(entry);
+        if (typeof entry === "string") mcpArgs.push(resolveEnvText(entry));
         else warn("obscura.mcp.args entries must be strings; ignored.");
       }
     }
@@ -319,6 +319,11 @@ export function resolveObscuraConfig(raw: unknown, warn: Warn = () => {}): Obscu
   const mcpToken = parseToken(mcpBlock.token, "obscura.mcp.token", warn);
   const slim = parseBoolean(mcpBlock.slim, "obscura.mcp.slim", warn) ?? false;
   const webSearch = parseBoolean(mcpBlock.webSearch, "obscura.mcp.webSearch", warn) ?? false;
+  if (slim && webSearch) {
+    warn(
+      "obscura.mcp.slim hides the optional web_search tool from the advertised MCP tool list; the tool remains callable by name, but clients that rely on discovery will not see it.",
+    );
+  }
 
   const baseKind = baseURL ? protocolKind(baseURL) : undefined;
   const baseIsMcp = protocol === "mcp" ? true : protocol === "cdp" ? false : baseKind === "mcp";
@@ -341,11 +346,12 @@ export function resolveObscuraConfig(raw: unknown, warn: Warn = () => {}): Obscu
     mcpMode = "none";
   } else mcpMode = "local";
 
+  const effectiveMcpToken = mcpToken ?? token;
   const mcp: ObscuraMcpConfig = {
     enabled: mcpMode !== "none",
     mode: mcpMode,
     ...(mcpMode === "remote" && remoteMcpURL ? { remoteURL: remoteMcpURL } : {}),
-    ...(mcpToken ? { token: mcpToken } : {}),
+    ...(effectiveMcpToken ? { token: effectiveMcpToken } : {}),
     ...(Object.keys(mcpHeaders).length > 0 ? { headers: mcpHeaders } : {}),
     command: mcpCommand,
     args: mcpArgs,
@@ -387,11 +393,13 @@ export function buildObscuraMcpServerConfig(config: ObscuraConfig): Record<strin
   for (const [key, value] of Object.entries(process.env)) {
     if (typeof value === "string") env[key] = value;
   }
-  Object.assign(env, config.mcp.env);
   if (config.defaults.storageDir) env.OBSCURA_STORAGE_DIR = config.defaults.storageDir;
   const mcpToken = config.mcp.token ?? config.token;
-  if (mcpToken) env.OBSCURA_MCP_TOKEN = mcpToken;
-  if (config.mcp.webSearch) env.OBSCURA_WEB_SEARCH = "keenable";
+  if (mcpToken && config.mcp.env.OBSCURA_MCP_TOKEN === undefined) env.OBSCURA_MCP_TOKEN = mcpToken;
+  if (config.mcp.webSearch && config.mcp.env.OBSCURA_WEB_SEARCH === undefined) {
+    env.OBSCURA_WEB_SEARCH = "keenable";
+  }
+  for (const [key, value] of Object.entries(config.mcp.env)) env[key] = value;
 
   const args = [
     config.mcp.command,
@@ -575,6 +583,9 @@ async function runObscuraCli(
       finish({ code, signal });
     });
 
+    // A child that exits before consuming stdin can emit EPIPE; without a
+    // listener Node treats it as an uncaught stream error.
+    child.stdin?.on("error", () => {});
     if (options.stdin !== undefined) child.stdin?.end(options.stdin);
     else child.stdin?.end();
   });
@@ -599,7 +610,7 @@ function formatCliContent(tool: string, result: CliResult, label?: string): stri
 }
 
 const DUMP_FORMATS = ["html", "text", "links", "markdown", "original", "assets", "cookies"] as const;
-const WAIT_UNTIL = ["domcontentloaded", "load", "networkidle0", "networkidle2", "networkidle", "networkIdle"] as const;
+const WAIT_UNTIL = ["domcontentloaded", "load", "networkidle2", "networkidle0"] as const;
 const SCRAPE_FORMATS = ["json", "text"] as const;
 const IDENTITY_ACTIONS = ["add", "list", "show", "remove", "profiles"] as const;
 const CDP_ACTIONS = ["start", "stop", "status", "restart", "on", "off", "enable", "disable"] as const;
@@ -694,6 +705,17 @@ function cdpVersionUrl(endpoint: string): string {
   return `${trimmed}/json/version`;
 }
 
+/** An HTTP response arrived but `/json/version` rejected it, so the port is in use. */
+class CdpHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "CdpHttpError";
+  }
+}
+
 async function fetchCdpVersion(endpoint: string, token: string | undefined, timeoutMs = 1500): Promise<unknown> {
   if (/^wss?:\/\//i.test(endpoint)) return { webSocketDebuggerUrl: endpoint };
   const url = cdpVersionUrl(endpoint);
@@ -702,12 +724,12 @@ async function fetchCdpVersion(endpoint: string, token: string | undefined, time
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status} ${response.statusText}: ${clipText(text, 500)}`);
+    throw new CdpHttpError(`HTTP ${response.status} ${response.statusText}: ${clipText(text, 500)}`, response.status);
   }
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error(`Invalid JSON from ${url}: ${clipText(text, 500)}`);
+    throw new CdpHttpError(`Invalid JSON from ${url}: ${clipText(text, 500)}`, response.status);
   }
 }
 
@@ -810,6 +832,7 @@ interface CdpPending {
 
 interface CdpEventWaiter {
   method: string;
+  sessionId?: string;
   resolve: (params: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -833,6 +856,8 @@ interface LocalCdpRuntime {
   startedAt?: number;
   connection: CdpConnection | null;
   connecting: { key: string; promise: Promise<CdpConnection> } | null;
+  /** Bumped whenever the runtime connection is invalidated, so an in-flight connect cannot republish itself. */
+  epoch: number;
 }
 
 function createObscuraHandlers(config: ObscuraConfig): {
@@ -851,6 +876,7 @@ function createObscuraHandlers(config: ObscuraConfig): {
     logs: [],
     connection: null,
     connecting: null,
+    epoch: 0,
   };
 
   const appendLog = (chunk: Buffer | string): void => {
@@ -866,6 +892,7 @@ function createObscuraHandlers(config: ObscuraConfig): {
   const probeEndpoint = (host = runtime.host, port = runtime.port): string => endpointFor(connectHost(host), port);
 
   const closeConnection = (error?: Error): void => {
+    runtime.epoch += 1;
     const connection = runtime.connection;
     runtime.connection = null;
     runtime.connecting = null;
@@ -888,8 +915,8 @@ function createObscuraHandlers(config: ObscuraConfig): {
   };
 
   const resolveWsEndpoint = async (): Promise<string> => {
+    if (config.cdpURL && /^wss?:\/\//i.test(config.cdpURL)) return normalizeWebSocketUrl(config.cdpURL);
     if (config.cdpURL) {
-      if (/^wss?:\/\//i.test(config.cdpURL)) return normalizeWebSocketUrl(config.cdpURL);
       const info = await fetchCdpVersion(config.cdpURL, config.token, 2500);
       const wsUrl = extractWebSocketUrl(info);
       if (!wsUrl) {
@@ -899,7 +926,7 @@ function createObscuraHandlers(config: ObscuraConfig): {
     }
     if (config.remote) {
       throw new Error(
-        "Remote Obscura has no CDP endpoint configured. Set `obscura.cdpURL` (or use a CDP `baseURL`), or use Obscura MCP tools instead.",
+        "Remote Obscura is configured without a CDP endpoint. Set `obscura.cdpURL` (or use a CDP `baseURL`) to send raw CDP commands, or use the remote Obscura MCP tools instead.",
       );
     }
     const endpoint = probeEndpoint();
@@ -940,7 +967,11 @@ function createObscuraHandlers(config: ObscuraConfig): {
       };
       connection.events.push(event);
       while (connection.events.length > 100) connection.events.shift();
-      const waiterIndex = connection.waiters.findIndex((waiter) => waiter.method === message.method);
+      const waiterIndex = connection.waiters.findIndex(
+        (waiter) =>
+          waiter.method === message.method &&
+          (waiter.sessionId === undefined || waiter.sessionId === message.sessionId),
+      );
       if (waiterIndex !== -1) {
         const [waiter] = connection.waiters.splice(waiterIndex, 1);
         clearTimeout(waiter!.timer);
@@ -959,7 +990,9 @@ function createObscuraHandlers(config: ObscuraConfig): {
       return await runtime.connecting.promise;
     }
 
-    const promise = (async (): Promise<CdpConnection> => {
+    const epoch = runtime.epoch;
+    let promise!: Promise<CdpConnection>;
+    promise = (async (): Promise<CdpConnection> => {
       const ws = new CdpWebSocket(wsEndpoint, { token: config.token, timeoutMs: 10_000 });
       const connection: CdpConnection = {
         key: wsEndpoint,
@@ -980,6 +1013,14 @@ function createObscuraHandlers(config: ObscuraConfig): {
         throw new Error(
           `Could not connect to CDP WebSocket at ${wsEndpoint}: ${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+      if (runtime.epoch !== epoch || runtime.connecting?.promise !== promise) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        throw new Error("CDP connection was cancelled before it became ready.");
       }
       runtime.connection = connection;
       return connection;
@@ -1024,31 +1065,63 @@ function createObscuraHandlers(config: ObscuraConfig): {
     });
   };
 
-  const addEventWaiter = (connection: CdpConnection, method: string, timeoutMs: number): Promise<{ received: boolean; params?: unknown; timedOut?: boolean; error?: string }> => {
-    return new Promise((resolve) => {
-      let settled = false;
-      const waiter: CdpEventWaiter = {
-        method,
-        resolve: (params) => {
-          if (settled) return;
-          settled = true;
-          resolve({ received: true, params });
-        },
-        reject: (error) => {
-          if (settled) return;
-          settled = true;
-          resolve({ received: false, error: error.message });
-        },
-        timer: setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          const index = connection.waiters.indexOf(waiter);
-          if (index !== -1) connection.waiters.splice(index, 1);
-          resolve({ received: false, timedOut: true });
-        }, timeoutMs),
-      };
-      connection.waiters.push(waiter);
-    });
+  interface EventWaiterHandle {
+    promise: Promise<{ received: boolean; params?: unknown; timedOut?: boolean; error?: string }>;
+    cancel: (reason: string) => void;
+  }
+
+  const addEventWaiter = (
+    connection: CdpConnection,
+    method: string,
+    timeoutMs: number,
+    sessionId?: string,
+  ): EventWaiterHandle => {
+    let settled = false;
+    let resolvePromise!: (value: { received: boolean; params?: unknown; timedOut?: boolean; error?: string }) => void;
+    const promise = new Promise<{ received: boolean; params?: unknown; timedOut?: boolean; error?: string }>(
+      (resolve) => {
+        resolvePromise = resolve;
+      },
+    );
+    const settle = (value: { received: boolean; params?: unknown; timedOut?: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(value);
+    };
+    const waiter: CdpEventWaiter = {
+      method,
+      ...(sessionId ? { sessionId } : {}),
+      resolve: (params) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waiter.timer);
+        resolvePromise({ received: true, params });
+      },
+      reject: (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waiter.timer);
+        resolvePromise({ received: false, error: error.message });
+      },
+      timer: setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const index = connection.waiters.indexOf(waiter);
+        if (index !== -1) connection.waiters.splice(index, 1);
+        resolvePromise({ received: false, timedOut: true });
+      }, timeoutMs),
+    };
+    connection.waiters.push(waiter);
+    return {
+      promise,
+      cancel: (reason) => {
+        if (settled) return;
+        const index = connection.waiters.indexOf(waiter);
+        if (index !== -1) connection.waiters.splice(index, 1);
+        clearTimeout(waiter.timer);
+        settle({ received: false, error: reason });
+      },
+    };
   };
 
   const startLocalCdp = async (input: Record<string, unknown>, portOverride?: number, hostOverride?: string): Promise<string> => {
@@ -1064,8 +1137,13 @@ function createObscuraHandlers(config: ObscuraConfig): {
       host = input.host.trim();
     }
     if (!/^[A-Za-z0-9.:\-[\]]+$/.test(host)) throw new Error("`host` contains invalid characters.");
-    if (!isLoopbackHost(host) && !config.token) {
-      throw new Error("A non-loopback CDP host requires `obscura.token` (passed as OBSCURA_CDP_TOKEN to the local server).");
+    if (!isLoopbackHost(host)) {
+      if (!config.token) {
+        throw new Error("A non-loopback CDP host requires `obscura.token` (passed as OBSCURA_CDP_TOKEN to the local server).");
+      }
+      if (Buffer.byteLength(config.token, "utf8") < 32) {
+        throw new Error("A non-loopback CDP host requires an `obscura.token` of at least 32 bytes.");
+      }
     }
 
     if (runtime.child && runtime.child.exitCode === null && runtime.child.signalCode === null) {
@@ -1089,6 +1167,8 @@ function createObscuraHandlers(config: ObscuraConfig): {
 
     try {
       const existing = await fetchCdpVersion(probeEndpoint(host, port), config.token, 700);
+      runtime.port = port;
+      runtime.host = host;
       return JSON.stringify(
         {
           action: "external-server-running",
@@ -1102,8 +1182,28 @@ function createObscuraHandlers(config: ObscuraConfig): {
         null,
         2,
       );
-    } catch {
-      // No existing server; safe to start.
+    } catch (error) {
+      if (error instanceof CdpHttpError) {
+        const unauthorized = error.status === 401 || error.status === 403;
+        return JSON.stringify(
+          {
+            action: unauthorized ? "external-server-unauthorized" : "port-in-use",
+            managed: false,
+            reachable: true,
+            ...(unauthorized ? { authorized: false } : {}),
+            port,
+            host,
+            endpoint: localEndpoint(host, port),
+            error: error.message,
+            note: unauthorized
+              ? "A CDP server is already listening there and rejected the request; set `obscura.token` to its token instead of starting another server."
+              : "A server responded on that port but did not expose a usable CDP /json/version endpoint; not spawning another server.",
+          },
+          null,
+          2,
+        );
+      }
+      // No HTTP response, so no existing server; safe to start.
     }
 
     const args = [
@@ -1119,7 +1219,7 @@ function createObscuraHandlers(config: ObscuraConfig): {
       if (value !== undefined) args.push(flag, String(value));
     };
     addServingNumber("workers", "--workers", { integer: true });
-    addServingNumber("maxConnections", "--max-connections", { integer: true });
+    addServingNumber("maxConnections", "--max-connections", { integer: true, allowZero: true });
     const readyFile = readString(input, "readyFile");
     if (readyFile) args.push("--ready-file", readyFile);
     addServingNumber("workerMaxConnections", "--worker-max-connections", { integer: true });
@@ -1150,6 +1250,7 @@ function createObscuraHandlers(config: ObscuraConfig): {
       spawnError = error.message;
       appendLog(`spawn error: ${error.message}`);
     });
+    runtime.child = child;
     trackCdpChild(child);
 
     const deadline = Date.now() + 10_000;
@@ -1213,53 +1314,84 @@ function createObscuraHandlers(config: ObscuraConfig): {
       runtime.logs = [];
       const stoppedPort = runtime.port;
       runtime.port = config.port;
+      runtime.host = "127.0.0.1";
       return `[obscura_cdp] Stopped local Obscura CDP (pid ${child.pid}, port ${stoppedPort}).`;
     }
     runtime.child = null;
     runtime.startedAt = undefined;
     runtime.logs = [];
+    const previousPort = runtime.port;
+    const previousHost = runtime.host;
+    runtime.port = config.port;
+    runtime.host = "127.0.0.1";
     try {
-      const info = await fetchCdpVersion(probeEndpoint(), config.token, 700);
-      const port = runtime.port;
-      runtime.port = config.port;
+      const info = await fetchCdpVersion(probeEndpoint(previousHost, previousPort), config.token, 700);
+      runtime.port = previousPort;
+      runtime.host = previousHost;
       return JSON.stringify(
         {
           action: "not-managed",
           managed: false,
           running: true,
-          port,
+          port: previousPort,
           info,
           note: "A CDP server is responding there, but it was not started by Cardinal; it was left running.",
         },
         null,
         2,
       );
-    } catch {
-      runtime.port = config.port;
+    } catch (error) {
+      if (error instanceof CdpHttpError) {
+        return JSON.stringify(
+          {
+            action: "not-managed",
+            managed: false,
+            reachable: true,
+            port: previousPort,
+            host: previousHost,
+            error: error.message,
+            note: "A server is responding there but was not started by Cardinal, so it was left running.",
+          },
+          null,
+          2,
+        );
+      }
       return "[obscura_cdp] Local Obscura CDP is not running.";
     }
   };
 
-  const statusLocalCdp = async (): Promise<string> => {
-    const managed = Boolean(runtime.child && runtime.child.exitCode === null && runtime.child.signalCode === null);
+  const statusLocalCdp = async (host = runtime.host, port = runtime.port): Promise<string> => {
+    const sameEndpoint = host === runtime.host && port === runtime.port;
+    const managed = Boolean(
+      sameEndpoint && runtime.child && runtime.child.exitCode === null && runtime.child.signalCode === null,
+    );
     let running = false;
+    let reachable = false;
+    let authorized: boolean | undefined;
     let info: unknown;
     let errorText: string | undefined;
     try {
-      info = await fetchCdpVersion(probeEndpoint(), config.token, 1200);
+      info = await fetchCdpVersion(probeEndpoint(host, port), config.token, 1200);
       running = true;
+      reachable = true;
     } catch (error) {
       errorText = error instanceof Error ? error.message : String(error);
+      if (error instanceof CdpHttpError) {
+        reachable = true;
+        if (error.status === 401 || error.status === 403) authorized = false;
+      }
     }
     return JSON.stringify(
       {
         mode: "local",
         managed,
         running,
+        reachable,
+        ...(authorized !== undefined ? { authorized } : {}),
         pid: managed ? runtime.child?.pid : undefined,
-        port: runtime.port,
-        host: runtime.host,
-        endpoint: localEndpoint(),
+        port,
+        host,
+        endpoint: localEndpoint(host, port),
         ...(info !== undefined ? { info } : {}),
         ...(errorText ? { error: errorText } : {}),
         ...(managed && runtime.logs.length > 0 ? { logs: runtime.logs.slice(-10) } : {}),
@@ -1287,19 +1419,28 @@ function createObscuraHandlers(config: ObscuraConfig): {
       );
     }
     let running = false;
+    let reachable = false;
+    let authorized: boolean | undefined;
     let info: unknown;
     let errorText: string | undefined;
     try {
       info = await fetchCdpVersion(config.cdpURL, config.token, 1800);
       running = true;
+      reachable = true;
     } catch (error) {
       errorText = error instanceof Error ? error.message : String(error);
+      if (error instanceof CdpHttpError) {
+        reachable = true;
+        if (error.status === 401 || error.status === 403) authorized = false;
+      }
     }
     return JSON.stringify(
       {
         mode: "remote",
         managed: false,
         running,
+        reachable,
+        ...(authorized !== undefined ? { authorized } : {}),
         endpoint: config.cdpURL,
         ...(info !== undefined ? { info } : {}),
         ...(errorText ? { error: errorText } : {}),
@@ -1378,6 +1519,8 @@ function createObscuraHandlers(config: ObscuraConfig): {
         includeObeyRobots: true,
         includeV8Flags: true,
       });
+      // `scrape` has no storage-directory option; a saved identity carries its
+      // own storage dir when the user needs persistent cookies for scraping.
       args.push("scrape", ...urls);
       if (evalText !== undefined && evalText.length > 0) args.push("--eval", evalText);
       if (concurrency !== undefined) args.push("--concurrency", String(concurrency));
@@ -1425,7 +1568,15 @@ function createObscuraHandlers(config: ObscuraConfig): {
         timeoutMs: 60_000,
         signal: toolSignal(context),
       });
-      return { content: formatCliContent(OBSCURA_IDENTITY_TOOL, result) };
+      const content = formatCliContent(OBSCURA_IDENTITY_TOOL, result);
+      if (result.code !== 0 && /unrecognized subcommand ['"]identity['"]/i.test(result.stderr)) {
+        return {
+          content:
+            `${content}\n\nObscura 0.2.9 or newer is required for \`obscura identity\` subcommands. ` +
+            "Upgrade the local `obscura` CLI to use this tool.",
+        };
+      }
+      return { content };
     } catch (error) {
       return { content: `[${OBSCURA_IDENTITY_TOOL}] ${error instanceof Error ? error.message : String(error)}` };
     }
@@ -1443,17 +1594,30 @@ function createObscuraHandlers(config: ObscuraConfig): {
             ? "stop"
             : action;
 
-      if (config.remote) {
+      if (config.cdpURL) {
         if (normalizedAction === "status") return { content: await statusRemoteCdp() };
-        const remoteBase = config.baseURL ?? config.cdpURL ?? config.mcp.remoteURL ?? "the configured remote instance";
+        const remoteBase = config.cdpURL ?? config.baseURL ?? config.mcp.remoteURL ?? "the configured remote instance";
         return {
           content:
             `[${OBSCURA_CDP_TOOL}] Remote Obscura is configured at ${remoteBase}. Cardinal does not start or stop remote instances; ` +
             'keep the Obscura server running in your container/VPS and use action "status" to check it.',
         };
       }
+      if (config.remote) {
+        return {
+          content:
+            `[${OBSCURA_CDP_TOOL}] Remote Obscura is configured at ${config.baseURL ?? config.mcp.remoteURL ?? "the configured remote instance"}, ` +
+            'but no CDP endpoint is set. Add `obscura.cdpURL` (or use a CDP `baseURL`) to manage or probe CDP, or keep using the remote Obscura MCP tools.',
+        };
+      }
 
-      if (normalizedAction === "status") return { content: await statusLocalCdp() };
+      if (normalizedAction === "status") {
+        const port = input.port !== undefined && input.port !== null
+          ? readNumber(input, "port", { integer: true, min: 1, max: 65535 })
+          : undefined;
+        const host = typeof input.host === "string" && input.host.trim().length > 0 ? input.host.trim() : undefined;
+        return { content: await statusLocalCdp(host, port) };
+      }
       if (normalizedAction === "stop") return { content: await stopLocalCdp() };
       if (normalizedAction === "restart") {
         const previousPort = runtime.port;
@@ -1491,37 +1655,46 @@ function createObscuraHandlers(config: ObscuraConfig): {
       if (signal?.aborted) return { content: `[${OBSCURA_CDP_COMMAND_TOOL}] Cancelled before connecting.` };
 
       const connection = await connectCdp();
-      let eventPromise: Promise<{ received: boolean; params?: unknown; timedOut?: boolean; error?: string }> | undefined;
-      if (waitForEvent) eventPromise = addEventWaiter(connection, waitForEvent, timeoutMs);
-      let response: Record<string, unknown>;
+      const onAbort = () => closeConnection(new Error("CDP command cancelled"));
+      signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        response = await sendCdpCommand(connection, method, params, sessionId, timeoutMs);
-      } catch (error) {
-        closeConnection(error instanceof Error ? error : new Error(String(error)));
-        throw error;
-      }
-      const eventResult = eventPromise ? await eventPromise : undefined;
-      if (isRecord(response.error)) {
-        const errorCode = response.error.code;
-        const errorMessage = typeof response.error.message === "string" ? response.error.message : "unknown error";
-        return {
-          content: `[${OBSCURA_CDP_COMMAND_TOOL}] CDP error: ${errorMessage} (code ${errorCode === undefined ? "unknown" : String(errorCode)})`,
-        };
-      }
-      const parts: string[] = [`[${OBSCURA_CDP_COMMAND_TOOL}] ${method}`, "CDP result:", JSON.stringify(response.result ?? null, null, 2)];
-      if (eventResult) {
-        if (eventResult.received) {
-          parts.push(`Event ${waitForEvent}:`, JSON.stringify(eventResult.params ?? null, null, 2));
-        } else if (eventResult.timedOut) {
-          parts.push(`Event ${waitForEvent}: timed out`);
-        } else {
-          parts.push(`Event ${waitForEvent}: ${eventResult.error ?? "not received"}`);
+        if (signal?.aborted) return { content: `[${OBSCURA_CDP_COMMAND_TOOL}] Cancelled before sending the command.` };
+        const eventWait = waitForEvent ? addEventWaiter(connection, waitForEvent, timeoutMs, sessionId) : undefined;
+        let response: Record<string, unknown>;
+        try {
+          response = await sendCdpCommand(connection, method, params, sessionId, timeoutMs);
+        } catch (error) {
+          eventWait?.cancel("CDP command failed");
+          closeConnection(error instanceof Error ? error : new Error(String(error)));
+          throw error;
         }
+        if (isRecord(response.error)) {
+          eventWait?.cancel("CDP command returned an error");
+          const errorCode = response.error.code;
+          const errorMessage = typeof response.error.message === "string" ? response.error.message : "unknown error";
+          return {
+            content: `[${OBSCURA_CDP_COMMAND_TOOL}] CDP error: ${errorMessage} (code ${errorCode === undefined ? "unknown" : String(errorCode)})`,
+          };
+        }
+        const eventResult = eventWait ? await eventWait.promise : undefined;
+        if (signal?.aborted) return { content: `[${OBSCURA_CDP_COMMAND_TOOL}] Cancelled.` };
+        const parts: string[] = [`[${OBSCURA_CDP_COMMAND_TOOL}] ${method}`, "CDP result:", JSON.stringify(response.result ?? null, null, 2)];
+        if (eventResult) {
+          if (eventResult.received) {
+            parts.push(`Event ${waitForEvent}:`, JSON.stringify(eventResult.params ?? null, null, 2));
+          } else if (eventResult.timedOut) {
+            parts.push(`Event ${waitForEvent}: timed out`);
+          } else {
+            parts.push(`Event ${waitForEvent}: ${eventResult.error ?? "not received"}`);
+          }
+        }
+        if (includeEvents) {
+          parts.push("Events:", JSON.stringify(connection.events.slice(-50), null, 2));
+        }
+        return { content: clipText(parts.join("\n"), TOOL_OUTPUT_LIMIT) };
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
       }
-      if (includeEvents) {
-        parts.push("Events:", JSON.stringify(connection.events.slice(-50), null, 2));
-      }
-      return { content: clipText(parts.join("\n"), TOOL_OUTPUT_LIMIT) };
     } catch (error) {
       return { content: `[${OBSCURA_CDP_COMMAND_TOOL}] ${error instanceof Error ? error.message : String(error)}` };
     }
@@ -1616,16 +1789,16 @@ function createObscuraHandlers(config: ObscuraConfig): {
     {
       name: OBSCURA_CDP_TOOL,
       description:
-        "Turn the local Obscura CDP server on/off or inspect it: actions start (alias on), stop (alias off), restart, status run `obscura serve` and wait for its /json/version endpoint. Supports serve options (port, host, workers, maxConnections, readyFile, workerMaxConnections, workerMaxRss, workerMaxAge, workerDrainTimeout, fontDirs, allowFileAccess, quiet) and global overrides. When a remote baseURL/cdpURL is configured, Cardinal does not manage the remote server: start/stop/restart explain that lifecycle is left to the user, and status probes the configured remote CDP endpoint.",
+        "Turn the local Obscura CDP server on/off or inspect it: start (aliases on, enable), stop (aliases off, disable), restart, and status. Start/restart run `obscura serve` and wait for its /json/version endpoint; status probes the endpoint and reports managed/running/authorized state and logs. Supports serve options (port, host, workers, maxConnections, readyFile, workerMaxConnections, workerMaxRss, workerMaxAge, workerDrainTimeout, fontDirs, allowFileAccess, quiet) and global overrides. When a remote cdpURL is configured, Cardinal does not manage the remote server: start/stop/restart explain that lifecycle is left to the user, and status probes the configured remote CDP endpoint.",
       input: {
         type: "object",
         additionalProperties: false,
         properties: {
-          action: { type: "string", enum: [...CDP_ACTIONS], description: "start | on | stop | off | status | restart." },
+          action: { type: "string", enum: [...CDP_ACTIONS], description: "start | on | enable | stop | off | disable | status | restart." },
           port: { type: "integer", description: "Local serve port (1..65535, default config port 9222)." },
           host: { type: "string", description: "Bind host (default 127.0.0.1; non-loopback needs obscura.token)." },
           workers: { type: "integer", description: "Worker count (--workers)." },
-          maxConnections: { type: "integer", description: "Max connections (--max-connections)." },
+          maxConnections: { type: "integer", description: "Max connections per worker (--max-connections, 0 refuses new connections)." },
           readyFile: { type: "string", description: "Readiness file path (--ready-file)." },
           workerMaxConnections: { type: "integer", description: "Per-worker max connections (--worker-max-connections)." },
           workerMaxRss: { type: "integer", description: "Worker RSS limit in megabytes (--worker-max-rss)." },

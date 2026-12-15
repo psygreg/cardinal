@@ -26,21 +26,25 @@
     //
     // The `burst` block enables Burst Mode: general, documentation and
     // code conversations get `burst-explore` (read-only) and `burst-worker` (file
-    // edits) as native subagents. The main agent plans and groups its reads and
-    // writes, launches each group through the host's `subagent` tool so several
-    // assignments run concurrently, and polls them with `burst_wait` instead of
-    // ending its turn. It is off until the block exists; setting `provider`
-    // turns it on automatically, and `"enabled": true` without a provider reuses
-    // the main session model. `multiLimit` caps every live Burst subagent —
-    // `burst-explore` and `burst-worker` together, not explorers only — so a
-    // launch of either kind is refused until one child reports, while the
-    // one-worker-per-file rule stays separate and still bounds writers.
+    // edits) as native subagents, plus `burst-fetcher` (web operations) when the
+    // optional Obscura integration is also enabled. The main agent plans and
+    // groups its reads and writes, launches each group through the host's
+    // `subagent` tool so several assignments run concurrently, and polls them
+    // with `burst_wait` instead of ending its turn. It is off until the block
+    // exists; setting `provider` turns it on automatically, and
+    // `"enabled": true` without a provider reuses the main session model.
+    // `multiLimit` caps every live Burst subagent — `burst-explore`,
+    // `burst-worker` and, when active, `burst-fetcher` together, not explorers
+    // only — so a launch of any kind is refused until one child reports, while
+    // the one-worker-per-file rule stays separate and still bounds writers.
     // `multiLimit` must be a positive integer; an invalid value is ignored with
     // a warning and the main agent sizes each burst itself.
     //
-    // Neither child may run shell: explorers inspect through
-    // read/grep/glob/semantic_search, workers write through edit/write only,
-    // and a worker reports the Check command for the main session to run.
+    // No Burst child may run shell: explorers inspect through
+    // read/grep/glob/semantic_search, fetchers use read, web tools and Obscura
+    // tools, workers write through edit/write only, and a worker reports the
+    // Check command for the main session to run. A fetcher has no shell and
+    // edits no repository files.
     // Before delegating, the main agent fixes the types, function signatures
     // and naming conventions; a worker that receives none stops instead of
     // inventing one. A worker keeps every oldString unique with surrounding
@@ -225,40 +229,44 @@
     },
 
     // Burst Mode: general, documentation and code conversations get native
-    // `burst-explore` and `burst-worker` subagents. The main agent plans first,
-    // groups the reads and writes it needs, and launches one independent group
-    // per `subagent` call; each call returns immediately, so the groups run
-    // concurrently. It then calls `burst_wait` to sleep and poll them, which
+    // `burst-explore` and `burst-worker` subagents, plus `burst-fetcher` when
+    // the optional Obscura integration is also enabled. The main agent plans
+    // first, groups the reads and writes it needs, and launches one independent
+    // group per `subagent` call; each call returns immediately, so the groups
+    // run concurrently. It then calls `burst_wait` to sleep and poll them, which
     // reports running/reported/failed/stopped children with their last activity
     // and exact transcript errors, so the agent does not end its turn, poll in
     // prose or repeat a child's work. Explorers report path:line findings;
     // workers edit only their assigned files, after the main agent states the
-    // types, signatures and naming contract. Neither child may run shell:
+    // types, signatures and naming contract. No Burst child may run shell:
     // writes go through edit/write, and a worker reports the Check command
-    // for the main session to run. Add this block to the entry above to
+    // for the main session to run. A fetcher uses Obscura's browser tools and
+    // edits no repository files. Add this block to the entry above to
     // enable it. `model` is optional (cheapest paid tool-capable model of the
     // provider is used) and `multiLimit` caps every live Burst subagent — the
-    // explorer and the file worker share it, not explorers only — so a launch of
-    // either kind is refused until one child reports; the one-worker-per-file
-    // rule is separate and still bounds writers.
+    // explorer, the file worker and, when active, the fetcher share it, not
+    // explorers only — so a launch of any kind is refused until one child
+    // reports; the one-worker-per-file rule is separate and still bounds
+    // writers.
     //
     // With the default `enforce: "strict"` the main session cannot fall back to
     // broad searching: a broad grep/glob/semantic_search and every patch are
     // refused (a grep with a file path is allowed). "writes" keeps only the
     // patch refusal; "off" leaves the rules advisory. Direct edits are not
     // capped, and are meant for specific corrections while delegation stays the
-    // default. `subagent` may open only these two agents or a safety agent, a
+    // default. `subagent` may open only the Burst agents or a safety agent, a
     // worker assignment needs at least one path under `Files:`, and a path
     // owned by a live worker is refused in every mode. The turn stays open
-    // while the children run (an `experimental.idle` wait, whose 10-minute
-    // synthetic resume names the child ids and relays the child-transcript
+    // while the children run (an `experimental.idle` wait; a 10-minute
+    // timeout, or a child that stops with an empty final report, sends a
+    // synthetic resume naming the child ids and relaying the child-transcript
     // errors when it can read them, or the reason a transcript could not be
     // read), and each child must report an `## Errors` section with the exact
     // failed tool call/path and the full error text (no child has a shell, so a
     // worker reports the check for the main agent).
     //
     // The per-request note opens with a prominent `**Concurrency: N.**` line
-    // giving the current cap, states that explorers and workers share it, and
+    // giving the current cap, states that the Burst subagents share it, and
     // tells the main agent to launch all N independent assignments in the same
     // turn, because N concurrent children finish a fan-out several times faster
     // than a serial walk; with no cap configured it says there is no fixed cap
@@ -276,8 +284,9 @@
     // },
     //
     // `multiLimit` caps every live Burst subagent here, so the parallel
-    // burst-explorer and burst-worker launches share it; the per-request note
-    // opens with the current budget and is re-read each model call.
+    // burst-explorer, burst-worker and optional burst-fetcher launches share it;
+    // the per-request note opens with the current budget and is re-read each
+    // model call.
 
     // Local Burst Mode: a local OpenAI-compatible endpoint instead of a hosted
     // provider. Setting "baseURL" implies "provider": "local"; "local" requires
@@ -294,7 +303,7 @@
     // registered, with a warning) rather than inheriting the main model. An
     // explicit "contextWindow" is authoritative. When accepted, the plugin
     // registers a synthetic "cardinal-burst-local" provider backed by
-    // @opencode/ai/providers/openai-compatible and pins both Burst agents to
+    // @opencode/ai/providers/openai-compatible and pins every Burst agent to
     // that local model.
     // {
     //   "package": "psygreg/cardinal",
@@ -310,13 +319,16 @@
     // },
 
     // Optional Obscura integration: off by default; enabled with "enabled": true.
-    // Local mode (no baseURL): registers local `obscura mcp` over stdio with tools
-    // named `obscura_*`, plus `obscura_fetch`, `obscura_scrape`,
+    // Local mode (no baseURL): registers local `obscura mcp` over stdio with
+    // `obscura_*` browser tools (deferred by tool search like other non-core
+    // tools), plus the always-visible `obscura_fetch`, `obscura_scrape`,
     // `obscura_identity`, `obscura_cdp` (manages local `obscura serve`) and
-    // `obscura_cdp_command` (raw CDP over WebSocket). When both `burst` and
-    // `obscura` are enabled, the optional `burst-fetcher` Burst subagent is
-    // registered and shares the `burst.multiLimit` concurrency budget with
-    // `burst-explore` and `burst-worker`.
+    // `obscura_cdp_command` (raw CDP over WebSocket). `mcp.webSearch: true`
+    // sets OBSCURA_WEB_SEARCH=keenable for the optional web_search MCP tool;
+    // `mcp.slim: true` hides that tool, so the combination warns. When both
+    // `burst` and `obscura` are enabled, the optional `burst-fetcher` Burst
+    // subagent is registered and shares the `burst.multiLimit` concurrency
+    // budget with `burst-explore` and `burst-worker`.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {

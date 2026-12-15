@@ -312,9 +312,10 @@ export default Plugin.define({
 
   async setup(ctx) {
     // ---- BURST MODE ----
-    // Burst Mode is independent of the System One endpoints: it registers two
-    // native subagents (plus the optional `burst-fetcher` when Obscura is
-    // enabled) and lets the host's `subagent` tool open child sessions.
+    // Burst Mode is independent of the System One endpoints: it registers native
+    // subagents (`burst-explore` and `burst-worker`, plus the optional
+    // `burst-fetcher` when Obscura is enabled) and lets the host's `subagent`
+    // tool open child sessions.
     // A configured provider enables it automatically; `enabled: true` without
     // one reuses the main session's model. With neither, `burstConfig` stays
     // null and nothing is registered, so the main agent keeps working alone.

@@ -122,18 +122,21 @@ availability can change; the automatic selection reads the live catalog.
 
 ### Burst Mode subagents
 
-The optional `burst` block registers two native subagents, `burst-explore`
+The optional `burst` block registers native subagents, `burst-explore`
 (read-only exploration) and `burst-worker` (file edits), that the main agent
 launches with the host's `subagent` tool for general, documentation and
-code conversations. The main agent plans first, groups the reads and writes it needs
+code conversations; when the optional `obscura` integration is also enabled, a
+third `burst-fetcher` agent specializes in web operations through Obscura tools.
+The main agent plans first, groups the reads and writes it needs
 into independent assignments, and launches one assignment per call; each launch
 returns immediately, so the groups run concurrently. The main session keeps only
 a `read` of one named file, a targeted one-file `grep`, direct `edit`/`write`
 calls for specific corrections and `shell` verification; delegation stays the
-default and there is no per-prompt direct-write cap. Neither subagent may run
+default and there is no per-prompt direct-write cap. No Burst subagent may run
 `shell` (the permission guard denies `shell`/`bash`/`terminal`): explorers inspect
 through `read`/`grep`/`glob`/`semantic_search`, workers write through `edit`/`write`
-only, and a worker reports the assignment's `Check:` command for the main
+only, and a fetcher uses Obscura's browser tools without editing repository files;
+a worker reports the assignment's `Check:` command for the main
 session to run. Before delegating, the main agent fixes the types, function
 signatures and naming conventions; a worker that receives no contract for a
 non-trivial change stops instead of inventing one. A worker keeps every
@@ -153,11 +156,12 @@ the subagent model from that provider's catalog; omit `model` to use the
 cheapest paid tool-capable chat model (free promotional models are skipped
 because they are rate-limited), or pin one. `"enabled": true` without a
 provider uses the main session's model. `multiLimit` (positive integer) caps
-every live Burst subagent — `burst-explore` and `burst-worker` together, not
-explorers only — and refuses a launch of either kind until one child reports;
+every live Burst subagent — `burst-explore`, `burst-worker` and, when Obscura is
+enabled, `burst-fetcher` together, not
+explorers only — and refuses a launch of any kind until one child reports;
 the one-worker-per-file rule is separate and still bounds writers, it does not
 cap how many independent workers run. The per-request note opens with a
-`**Concurrency: N.**` line stating the current cap, saying explorers and workers
+`**Concurrency: N.**` line stating the current cap, saying the Burst subagents
 share it, and advising one subagent per independent assignment when no cap is
 set; it is rebuilt on every model call and re-reads the configured limit.
 
@@ -177,8 +181,8 @@ window disables Burst Mode entirely (no agents, note or enforcement registered,
 with a warning) rather than inheriting the main model. An explicit
 `burst.contextWindow` is authoritative. When accepted, the plugin registers a
 synthetic host provider `cardinal-burst-local` backed by
-`@opencode/ai/providers/openai-compatible` and pins both agents to that local
-model, adding the provider only after the context check passes.
+`@opencode/ai/providers/openai-compatible` and pins every Burst agent to that
+local model, adding the provider only after the context check passes.
 
 The main agent then calls `burst_wait` to sleep and poll the tracked children:
 each call waits a few seconds (default 20, max 60), then reports every child as
@@ -187,25 +191,26 @@ running, reported, failed or stopped without a report, with its last activity
 transcript errors. Calling it again while a child runs keeps the main agent on
 the task instead of ending its turn, polling in prose or repeating a child's
 work. An `experimental.idle` hook also holds the turn open while children run,
-and a 10-minute timeout (or a child that stops without a report) sends a
-synthetic resume naming the child ids and relaying the errors observed in their
-transcripts. Each child must report an `## Errors` section with the exact failed
-tool call/path and the full error text instead of stopping silently; because no
-child has a shell, a worker reports the check for the main agent to run.
+and a 10-minute timeout (or a child that stops with an empty final report)
+sends a synthetic resume naming the child ids and relaying the errors observed
+in their transcripts. Each child must report an `## Errors` section with the
+exact failed tool call/path and the full error text instead of stopping
+silently; because no child has a shell, a worker reports the check for the main
+agent to run.
 
 Enforcement plans and delegates instead of merely advising. With the default
 `enforce: "strict"`, the main conversation cannot use a broad
 `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed) and
 cannot call `patch`, which can span files; direct edits are not capped and are
-meant for specific corrections. `subagent` may only open the two Burst agents
+meant for specific corrections. `subagent` may only open the Burst agents
 (plus the `document-reviewer` and `image-scrubber` safety agents), a worker
 assignment needs at least one path under `Files:`, and workers are limited to
 their assigned files with one live worker per path. `multiLimit` caps every
-live Burst subagent together — `burst-explore` and `burst-worker` — so a launch
-of either kind is refused while the cap is reached; the one-worker-per-file
+live Burst subagent together — `burst-explore`, `burst-worker` and the optional
+`burst-fetcher` — so a launch of any kind is refused while the cap is reached; the one-worker-per-file
 rule is a separate conflict rule that bounds writers, not the total worker
 count. The per-request note opens with a `**Concurrency: N.**` line giving the
-current cap, says explorers and workers share it, and is rebuilt on every model
+current cap, says the Burst subagents share it, and is rebuilt on every model
 call and re-read from the configured `burst.multiLimit`. `"writes"` keeps only
 the `patch` refusal and lets broad searches and direct edits through; `"off"`
 leaves the rules advisory.
@@ -233,14 +238,22 @@ when absent or when `enabled: false`.
 
 **Local mode** (no `baseURL`/`cdpURL`/`mcpURL`/`mcp.url` set):
 - The plugin registers a local `obscura mcp` over stdio with the OpenCode host
-  MCP integration. Host tools are named `obscura_*` and are deferred by
-  `toolSearch` like other non-core tools; `obscura_fetch`, `obscura_scrape`,
-  `obscura_identity`, `obscura_cdp` and `obscura_cdp_command` are core tools.
+  MCP integration. Host tool ids are `obscura_browser_*` (the host prefixes the
+  server's `browser_*` tools with the `obscura` server id) and are deferred by
+  `toolSearch` like other non-core tools; in Code Mode they appear in the
+  `execute` tool catalog.
+  `obscura_fetch`, `obscura_scrape`, `obscura_identity`, `obscura_cdp` and
+  `obscura_cdp_command` are always-visible core tools.
 - Local CDP server (`obscura serve`) is started/stopped/restarted/status-inspected
   by the `obscura_cdp` lifecycle tool.
 - MCP configuration lives under `obscura.mcp`: `enabled` (default `true` in
   local mode; set `false` to disable local MCP), `command`, `args`, `env`,
-  `token`, `slim`, `webSearch`.
+  `token`, `slim`, `webSearch`. `webSearch: true` sets
+  `OBSCURA_WEB_SEARCH=keenable`, but `slim: true` hides the optional
+  `web_search` tool from `tools/list`, so the combination warns; a client that
+  already knows the tool name can still call it directly.
+- `obscura_identity` requires Obscura 0.2.9 or newer; an older CLI that rejects
+  the subcommand gets an upgrade hint instead of a bare error.
 - Global defaults live under `obscura.defaults`: `stealth` (default off unless
   set true), `proxy`, `userAgent`, `platform`, `obeyRobots`,
   `allowPrivateNetwork`, `storageDir`, `identity`, `v8Flags`, `verbose`,
@@ -259,9 +272,11 @@ when absent or when `enabled: false`.
 - Remote CDP raw commands use `cdpURL` or a CDP `baseURL`. Remote `obscura_cdp`
   `start`/`stop`/`restart` return a user-managed explanation without spawning
   anything; `status` probes the configured remote CDP endpoint.
+- `obscura_fetch`, `obscura_scrape` and `obscura_identity` always run the local
+  `obscura` CLI; remote mode only redirects MCP registration and raw CDP.
 - Tools exposed when enabled: `obscura_fetch`, `obscura_scrape`,
   `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`, and remote MCP HTTP
-  tools (`obscura_browser_*`, `obscura_web_search`) when remote MCP is active.
+  browser tools when remote MCP is active.
 
 **Burst Mode interaction**: when both the `burst` block and `obscura` are enabled,
 the optional `burst-fetcher` subagent is registered. It specializes in web
@@ -304,12 +319,15 @@ Config shape:
     "allowPrivateNetwork": false,
     "storageDir": "~/.obscura",
     "identity": "alice",
-    "v8Flags": "--js-flags=--max-old-space-size=4096",
+    "v8Flags": "--max-old-space-size=4096",
     "verbose": false,
     "fontDirs": ["/usr/share/fonts"]
   }
 }
 ```
+
+There is no separate web-search environment variable for the plugin; Obscura's
+own `web_search` MCP tool is enabled only by `obscura.mcp.webSearch`.
 
 Never use literal secrets in examples. Note `{env:NAME}` resolution.
 

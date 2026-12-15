@@ -450,7 +450,7 @@ async function resolveBurstHostProvider(
 }
 
 /**
- * Resolve the model pinned on both Burst agents. No provider means no pin:
+ * Resolve the model pinned on the Burst agents. No provider means no pin:
  * child sessions inherit the main session's model. A configured provider
  * resolves the cheapest paid tool-capable chat model unless `burst.model`
  * names one.
@@ -2525,7 +2525,7 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
     hasFetcher
       ? "`shell` is denied to all Burst subagents, including the fetcher, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do."
-      : "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
+      : "`shell` is denied to all Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
     `- ${enforcement}`,
     "Prefer delegation: write or edit directly only for a specific correction you can name precisely, and read a single file directly only when the next step already names it, one at a time. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary. Run every `Check:` a worker reports yourself, because no Burst child has a shell.",
   ]

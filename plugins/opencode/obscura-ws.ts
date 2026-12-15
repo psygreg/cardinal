@@ -126,8 +126,6 @@ export class CdpWebSocket {
         socket.on("data", onData);
         socket.on("error", onError);
         socket.on("close", onCloseBeforeUpgrade);
-        socket.on("error", (error: Error) => this.finishClose(error));
-        socket.on("close", () => this.finishClose(undefined));
         socket.write(requestHeaders.join("\r\n") + "\r\n\r\n");
       });
     } catch (error) {
@@ -220,6 +218,14 @@ export class CdpWebSocket {
       this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
       this.processFrames();
     });
+    socket.on("error", (error: Error) => {
+      this.finishClose(error);
+      socket.destroy();
+    });
+    socket.on("close", () => {
+      this.finishClose(undefined);
+      if (this.socket === socket) this.socket = null;
+    });
   }
 
   private processFrames(): void {
@@ -308,9 +314,17 @@ export class CdpWebSocket {
         this.socket.destroy();
         this.finishClose(undefined);
         return;
-      case 0x9:
-        this.sendFrame(0xa, payload);
+      case 0x9: {
+        const socket = this.socket;
+        if (!socket || this.closedNotified) return;
+        try {
+          this.sendFrame(0xa, payload);
+        } catch (error) {
+          this.finishClose(error instanceof Error ? error : new Error(String(error)));
+          socket.destroy();
+        }
         return;
+      }
       case 0xa:
         return;
       default:
