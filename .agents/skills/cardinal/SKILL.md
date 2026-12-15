@@ -45,9 +45,11 @@ CLI may write a bare package string; the options belong in the object form:
 ```
 
 Only general features that do not depend on either endpoint stay at the top
-level: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`, and
-`tinyEnhancer`. Everything model-specific belongs in the `decision`,
-`embeddings` or optional `burst` block. Old top-level decision keys and the
+level: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`,
+`tinyEnhancer`, `toolSearch`, and the optional `obscura` block (disabled by
+default, explicitly opt-in); see the Obscura integration section below.
+Everything model-specific belongs in the `decision`, `embeddings` or optional
+`burst` block. Old top-level decision keys and the
 moved embeddings switches are still accepted with a deprecation warning; new
 configurations should use the blocks.
 
@@ -221,6 +223,95 @@ directory), `userMemoryTopK` (`4`), `userMemoryMinScore` (`0.3`), `search`
 `cacheThreshold` (`0.95`), `cacheMaxEntries` (`200`), `timeoutMs` (`20000`),
 `batchSize` (4 local / 16 remote), and `maxInputChars` (2,000 local / 8,000
 remote).
+
+## Obscura integration
+
+The optional top-level `obscura` block enables an Obscura CDP/MCP integration
+for web automation. It is **disabled by default**: set `"obscura": { "enabled": true }`
+to activate it. The block is entirely optional and does not affect plugin operation
+when absent or when `enabled: false`.
+
+**Local mode** (no `baseURL`/`cdpURL`/`mcpURL`/`mcp.url` set):
+- The plugin registers a local `obscura mcp` over stdio with the OpenCode host
+  MCP integration. Host tools are named `obscura_*` and are deferred by
+  `toolSearch` like other non-core tools; `obscura_fetch`, `obscura_scrape`,
+  `obscura_identity`, `obscura_cdp` and `obscura_cdp_command` are core tools.
+- Local CDP server (`obscura serve`) is started/stopped/restarted/status-inspected
+  by the `obscura_cdp` lifecycle tool.
+- MCP configuration lives under `obscura.mcp`: `enabled` (default `true` in
+  local mode; set `false` to disable local MCP), `command`, `args`, `env`,
+  `token`, `slim`, `webSearch`.
+- Global defaults live under `obscura.defaults`: `stealth` (default off unless
+  set true), `proxy`, `userAgent`, `platform`, `obeyRobots`,
+  `allowPrivateNetwork`, `storageDir`, `identity`, `v8Flags`, `verbose`,
+  `fontDirs`; each can be overridden per tool call.
+
+**Remote mode** (`baseURL`, `cdpURL`, `mcpURL` or `mcp.url` set, e.g.
+`http://vps.example:9222`):
+- The plugin does **not** start or stop a remote server; the container/VPS/remote
+  Obscura instance must already be running (user-managed).
+- `baseURL` auto-detects CDP vs MCP HTTP (`.../mcp`), overridable with
+  `protocol` (`"auto" | "cdp" | "mcp"`; default `auto`: ws/wss and normal HTTP
+  => CDP, URL ending `/mcp` => remote MCP HTTP).
+- Remote MCP is off unless `baseURL` ends with `/mcp` or `mcpURL`/`mcp.url` is
+  set (`mcp.enabled: false` disables it even then; `mcp.enabled: true` does not
+  start local MCP for a remote instance).
+- Remote CDP raw commands use `cdpURL` or a CDP `baseURL`. Remote `obscura_cdp`
+  `start`/`stop`/`restart` return a user-managed explanation without spawning
+  anything; `status` probes the configured remote CDP endpoint.
+- Tools exposed when enabled: `obscura_fetch`, `obscura_scrape`,
+  `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`, and remote MCP HTTP
+  tools (`obscura_browser_*`, `obscura_web_search`) when remote MCP is active.
+
+**Burst Mode interaction**: when both the `burst` block and `obscura` are enabled,
+the optional `burst-fetcher` subagent is registered. It specializes in web
+operations through Obscura tools (`obscura_fetch`, `obscura_scrape`, etc.),
+has Obscura CLI/CDP/MCP (`obscura_*`) plus `read`/`webfetch`/`websearch`
+permissions, no shell and no repository file edits. It shares the existing
+`multiLimit` concurrency budget with `burst-explore` and `burst-worker`. When
+Obscura is disabled, Burst behavior is unchanged (only `burst-explore` and
+`burst-worker`).
+
+Config shape:
+
+```jsonc
+"obscura": {
+  "enabled": true, // required; off by default
+  "baseURL": "http://vps.example:9222", // optional remote CDP/MCP endpoint
+  "protocol": "auto", // "auto" | "cdp" | "mcp"; default auto
+  "cdpURL": "http://vps.example:9222", // optional explicit remote CDP endpoint
+  "mcpURL": "http://vps.example:3000/mcp", // optional explicit remote MCP HTTP endpoint
+  "token": "{env:OBSCURA_CDP_TOKEN}", // optional CDP bearer token
+  "command": "obscura", // local binary, default "obscura"
+  "port": 9222, // local CDP port, default 9222
+  "mcp": {
+    "enabled": true, // default: true in local mode, off in remote mode; set false to disable
+    "url": "http://vps.example:3000/mcp", // optional remote MCP HTTP endpoint alias
+    "token": "{env:OBSCURA_MCP_TOKEN}", // optional MCP bearer token; falls back to top-level token
+    "command": "obscura", // optional local MCP command
+    "args": [], // extra local MCP args
+    "env": {}, // extra local MCP env; values support {env:NAME}
+    "headers": {}, // extra remote MCP headers; values support {env:NAME}
+    "slim": false, // pass --slim to local `obscura mcp`
+    "webSearch": false // set OBSCURA_WEB_SEARCH=keenable on local MCP
+  },
+  "defaults": {
+    "stealth": false, // off unless set true (--stealth); override per call
+    "proxy": "http://proxy.example:8080",
+    "userAgent": "Mozilla/5.0",
+    "platform": "linux", // windows | macos | linux | host
+    "obeyRobots": false,
+    "allowPrivateNetwork": false,
+    "storageDir": "~/.obscura",
+    "identity": "alice",
+    "v8Flags": "--js-flags=--max-old-space-size=4096",
+    "verbose": false,
+    "fontDirs": ["/usr/share/fonts"]
+  }
+}
+```
+
+Never use literal secrets in examples. Note `{env:NAME}` resolution.
 
 ## Requirement
 

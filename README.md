@@ -186,10 +186,11 @@ so keep it on the local machine when the source must not leave it.
 
 The only top-level options are general features that do not depend on either
 model endpoint: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`,
-`tinyEnhancer` and `toolSearch`. Everything that configures or depends on a
-model lives in the `decision`, `embeddings` or `burst` block. Legacy top-level
-decision/embedding options are still accepted with a deprecation warning, but
-new configurations should use the blocks.
+`tinyEnhancer`, `toolSearch` and the optional `obscura` block (disabled by
+default). Everything that configures or depends on a model lives in the
+`decision`, `embeddings` or `burst` block. Legacy top-level decision/embedding
+options are still accepted with a deprecation warning, but new configurations
+should use the blocks.
 
 Feature switches and tuning (defaults in parentheses):
 
@@ -223,7 +224,14 @@ memory and is cleared when OpenCode restarts.
 ### Burst Mode
 
 Burst Mode lets general, documentation and code conversations hand independent
-assignments to two native subagents that run side by side with the main agent:
+assignments to two native subagents (`burst-explore` and `burst-worker`) that
+run side by side with the main agent. When both the `burst` block and the
+optional `obscura` integration are enabled, a third subagent `burst-fetcher` is
+registered, specializing in web operations through Obscura tools; it shares the
+`burst.multiLimit` concurrency budget with `burst-explore` and `burst-worker`,
+so the total live Burst children — `burst-explore`, `burst-worker` and
+`burst-fetcher` together — are capped by it. With no `burst` block or with
+`obscura` disabled, only the two native subagents appear.
 
 ```jsonc
 {
@@ -294,11 +302,14 @@ context length at `<baseURL>/models`.
 | `baseURL` | none | Local OpenAI-compatible endpoint root such as `http://127.0.0.1:8080/v1`. Setting it implies `provider: "local"`; `local` requires it, and it cannot be combined with `opencode-go` or `openrouter`. The plugin registers a synthetic `cardinal-burst-local` host provider backed by `@opencode/ai/providers/openai-compatible` and pins both Burst agents to the local model, but only after the context check passes |
 | `apiKey` | none | Optional bearer token for the local endpoint; `{env:NAME}` is supported. When omitted the endpoint is called without an Authorization header |
 | `contextWindow` | auto (probe) | Optional local context window in tokens. When omitted, the plugin probes `GET <baseURL>/models` once and reads the model's reported `context_length`, `max_model_len`, `max_context_length`, `context_window`, `n_ctx`, `meta.n_ctx`, `meta.n_ctx_train` or `details.context_length`. Set it explicitly when the server does not report one. An explicit value is authoritative; a window below 128000, or one that cannot be determined, disables Burst Mode (no agents, note or enforcement) with a warning |
-| `multiLimit` | unlimited | Hard cap on every live Burst subagent — `burst-explore` and `burst-worker` together — not an explorer-only cap; a launch that would exceed it is refused until one child reports. The one-worker-per-file rule is separate and still holds for workers |
+| `multiLimit` | unlimited | Hard cap on every live Burst subagent — `burst-explore`, `burst-worker` and (when Obscura is enabled) `burst-fetcher` together — not an explorer-only cap; a launch that would exceed it is refused until one child reports. The one-worker-per-file rule is separate and still holds for workers |
 | `enforce` | `"strict"` | How strongly the main session is kept on the Burst agents. `"strict"` (default) refuses a broad `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed) and any `patch`; direct edits and writes are not capped and are meant for specific corrections while delegation stays the default; `"writes"` keeps only the `patch` refusal and lets broad searches and direct edits through; `"off"` makes the rules advisory. In every mode, a file owned by a live `burst-worker` is refused so two writers never race |
 
 The plugin registers `burst-explore` and `burst-worker` as ordinary subagents,
-so they appear in the host's `subagent` tool next to `explore` and `general`.
+so they appear in the host's `subagent` tool next to `explore` and `general`. When
+both the `burst` block and the optional `obscura` integration are enabled, a third
+subagent `burst-fetcher` is also registered, appearing alongside the other two;
+it specializes in web operations through Obscura tools.
 Each `subagent` call opens a child session and returns immediately. The main
 agent therefore plans and groups first, issues every independent assignment in
 the same turn and works on a non-overlapping task while they run. Each launch
@@ -359,13 +370,90 @@ hook follows the same eligibility as the note: only after a General, Documentati
 or Code conversation was advertised, never in a child session, and never
 for a simple or Information prompt.
 
-The per-request note opens with a prominent `**Concurrency: N.**` line: it states the
-current `burst.multiLimit` cap, says `burst-explore` and `burst-worker` share it, and
-tells the main agent to launch all N independent assignments in the same turn, because
-N concurrent children finish a fan-out several times faster than a serial walk. With no
+The per-request note opens with a prominent `**Concurrency: N.**` line: it states
+the current `burst.multiLimit` cap, says `burst-explore`, `burst-worker` and (when
+Obscura is enabled) `burst-fetcher` share it, and tells the main agent to launch all N
+independent assignments in the same turn, because N concurrent children finish a
+fan-out several times faster than a serial walk. With no
 cap configured it says there is no fixed cap and to launch one subagent per independent
 assignment. The note is rebuilt on every model call and re-reads the configured limit,
 so a limit changed between turns is reflected without a plugin restart.
+
+### Obscura integration
+
+Obscura is an optional browser engine (headless browser with CDP, MCP, CLI fetch,
+scrape and identity tooling). Its top-level `obscura` option is **disabled by
+default**: set `"obscura": { "enabled": true }` to activate it. When absent or
+`enabled: false` no Obscura tools, MCP server or `burst-fetcher` agent are registered.
+
+The plugin always exposes five Obscura tools when enabled:
+
+- `obscura_fetch` — one-shot fetch/render via `obscura fetch` (dump, eval, wait
+  conditions, selector, screenshot, output, batch file/stdin, concurrency and
+  global overrides).
+- `obscura_scrape` — batch scraping of URLs via `obscura scrape` (eval,
+  concurrency, JSON/text format).
+- `obscura_identity` — persistent identities via `obscura identity
+  add|list|show|remove|profiles` (profile, timezone, geolocation, storage,
+  fingerprint seed, force).
+- `obscura_cdp` — local CDP lifecycle (`start`, `stop`, `status`, `restart`)
+  plus `obscura serve` options; remote instances are never started or stopped.
+- `obscura_cdp_command` — raw Chrome DevTools Protocol methods over a persistent
+  WebSocket (`Target.*`, `Page.*`, `Runtime.*`, session IDs, event waits). CDP
+  supports the Obscura implementation's full protocol surface including `LP`
+  markdown conversion and `Fetch.takeResponseBodyAsStream`.
+
+**Local mode (default when no `baseURL` is set).** The plugin registers the
+local `obscura mcp` command as an OpenCode MCP server (`obscura_browser_*`,
+including navigation, snapshots, links/markdown/extraction, forms, clicks,
+tabs, storage/cookies, screenshots/PDF and diagnostics). Those MCP tools are
+deferred by `toolSearch` like other non-core tools and are discoverable with
+`cardinal_tool_search`. `obscura_cdp` starts `obscura serve` managed by the
+plugin and waits for its `/json/version` endpoint; `stop` terminates the managed
+process and `status` reports managed/running state and logs. Local MCP options
+(`obscura.mcp`: `command`, `args`, `env`, `slim`, `webSearch`, `token`) and
+global defaults (`obscura.defaults`: `stealth`, `proxy`, `userAgent`, `platform`,
+`obeyRobots`, `allowPrivateNetwork`, `storageDir`, `identity`, `v8Flags`,
+`verbose`, `fontDirs`) can be overridden per tool call. MCP is enabled by
+default in local mode and `mcp.webSearch: true` sets
+`OBSCURA_WEB_SEARCH=keenable`.
+
+**Remote mode (`baseURL` set, from a Docker container or VPS).** The remote
+Obscura server must already be running; lifecycle is **left to the user**. A
+normal HTTP(S) or WS(S) `baseURL` is treated as CDP; a URL ending in `/mcp` is
+treated as remote MCP HTTP (override with `protocol: "auto" | "cdp" | "mcp"`).
+Remote CDP can be set explicitly with `cdpURL`, and remote MCP with `mcpURL` or
+`mcp.url`. `obscura_cdp` `start`/`stop`/`restart` explain that remote lifecycle
+is user-managed and do not spawn anything; `status` probes the remote CDP
+endpoint. A bearer `token` (supporting `{env:NAME}`) is sent to remote CDP HTTP
+and WebSocket requests and as the remote MCP Authorization header; extra MCP
+headers are available under `obscura.mcp.headers`. When only a remote CDP
+endpoint is configured, MCP is off; set a `/mcp` URL or `mcpURL`/`mcp.url` to use
+remote MCP tools.
+
+```jsonc
+{
+  "package": "psygreg/cardinal",
+  "options": {
+    "decision": { "provider": "opencode-go" },
+    "embeddings": { "provider": "opencode-go" },
+    "obscura": {
+      "enabled": true,
+      "baseURL": "http://vps.example:9222",
+      "token": "{env:OBSCURA_CDP_TOKEN}",
+      "defaults": { "stealth": true, "proxy": "http://proxy.example:8080" },
+      "mcp": { "url": "http://vps.example:3000/mcp", "token": "{env:OBSCURA_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+With both `burst` and `obscura` enabled, the main agent's Burst note directs web
+research, fetching/scraping, live browser automation, screenshots/PDF,
+network/console diagnostics and raw CDP work to the optional `burst-fetcher`
+subagent. It has only Obscura/web/read permissions, no shell, and cannot edit
+repository files; it shares the `burst.multiLimit` budget with `burst-explore`
+and `burst-worker`.
 
 ### Running both models on one machine
 

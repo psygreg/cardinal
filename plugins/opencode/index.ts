@@ -12,6 +12,7 @@ import {
   resolveOpenRouterModel,
   SKILL_SUGGEST_MIN_SCORE,
 } from "./provider";
+import { registerObscuraIntegration, resolveObscuraConfig } from "./obscura";
 import type { EmbeddingsConfig } from "./provider";
 import { configureInferenceGate } from "./runtime";
 import {
@@ -312,13 +313,42 @@ export default Plugin.define({
   async setup(ctx) {
     // ---- BURST MODE ----
     // Burst Mode is independent of the System One endpoints: it registers two
-    // native subagents and lets the host's `subagent` tool open child sessions.
+    // native subagents (plus the optional `burst-fetcher` when Obscura is
+    // enabled) and lets the host's `subagent` tool open child sessions.
     // A configured provider enables it automatically; `enabled: true` without
     // one reuses the main session's model. With neither, `burstConfig` stays
     // null and nothing is registered, so the main agent keeps working alone.
     const burstConfig = resolveBurstConfig((ctx.options as Record<string, unknown> | undefined)?.burst, (message) =>
       console.warn(`[Burst Mode]: ${message}`),
     );
+    // ---- OBSCURA INTEGRATION ----
+    const obscuraConfig = resolveObscuraConfig(
+      (ctx.options as Record<string, unknown> | undefined)?.obscura,
+      (message) => console.warn(`[Obscura]: ${message}`),
+    );
+    let obscuraActive = false;
+    if (obscuraConfig) {
+      try {
+        await registerObscuraIntegration(ctx, obscuraConfig);
+        obscuraActive = true;
+        const mode = obscuraConfig.remote ? "remote" : "local";
+        const endpoint = obscuraConfig.remote
+          ? obscuraConfig.baseURL ?? obscuraConfig.cdpURL ?? obscuraConfig.mcp.remoteURL ?? "Obscura"
+          : `CDP port ${obscuraConfig.port}`;
+        console.log(
+          `[Obscura]: Enabled (${mode} ${endpoint}, MCP ${obscuraConfig.mcp.mode}` +
+            `${obscuraConfig.mcp.remoteURL ? ` @ ${obscuraConfig.mcp.remoteURL}` : ""}).`,
+        );
+      } catch (error) {
+        console.warn(
+          `[Obscura]: Could not register the integration (${error instanceof Error ? error.message : String(error)}); Obscura is off.`,
+        );
+      }
+    }
+    // Enable optional burst-fetcher agent when both Burst and Obscura are active
+    if (obscuraActive && burstConfig) {
+      burstConfig.fetcher = true;
+    }
     let burstActive = false;
     if (burstConfig) {
       try {
@@ -327,6 +357,7 @@ export default Plugin.define({
         console.log(
           `[Burst Mode]: Enabled via ${burstConfig.provider ?? "the main session's model"}` +
             `${resolved ? ` (${resolved.providerID}/${resolved.id})` : ""}` +
+            `${burstConfig.fetcher ? ", fetcher enabled" : ""}` +
             `${burstConfig.multiLimit ? `, multiLimit ${burstConfig.multiLimit}` : ", no multiLimit"}` +
             `, enforce ${burstConfig.enforce}.`,
         );

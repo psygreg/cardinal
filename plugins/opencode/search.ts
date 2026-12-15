@@ -16,6 +16,10 @@ import {
 // in the always-visible core so the poll loop never pays for a tool-search round
 // trip; keep this literal in sync with `BURST_WAIT_TOOL` there.
 
+// Obscura CLI/CDP tool names are registered by obscura.ts and must stay in
+// sync with `OBSCURA_TOOL_NAMES`; kept in the always-visible core so they are
+// always visible (MCP tools remain deferred automatically).
+
 // Tool search replaces schema filtering with on-demand discovery. Every tool
 // that is not part of the small always-visible core keeps its name but carries
 // a one-token description stub and a deliberately non-empty placeholder input
@@ -79,6 +83,11 @@ export const TOOL_SEARCH_CORE = new Set<string>([
   SHORT_TERM_REMINDER_TOOL,
   SHORT_TERM_PLAN_TOOL,
   SHORT_TERM_PROGRESS_TOOL,
+  "obscura_fetch",
+  "obscura_scrape",
+  "obscura_identity",
+  "obscura_cdp",
+  "obscura_cdp_command",
 ]);
 
 interface CatalogEntry {

@@ -218,6 +218,9 @@
         // Burst Mode is off unless a "burst" block is added here (or to any
         // entry below); setting its provider enables it automatically. See the
         // commented Burst Mode entry after this one.
+        // Obscura integration is optional and disabled by default. See the
+        // commented local and remote Obscura entries after the Burst Mode
+        // examples below.
       }
     },
 
@@ -302,6 +305,51 @@
     //       "model": "your-local-model",
     //       "apiKey": "{env:BURST_LOCAL_API_KEY}",
     //       "contextWindow": 131072
+    //     }
+    //   }
+    // },
+
+    // Optional Obscura integration: off by default; enabled with "enabled": true.
+    // Local mode (no baseURL): registers local `obscura mcp` over stdio with tools
+    // named `obscura_*`, plus `obscura_fetch`, `obscura_scrape`,
+    // `obscura_identity`, `obscura_cdp` (manages local `obscura serve`) and
+    // `obscura_cdp_command` (raw CDP over WebSocket). When both `burst` and
+    // `obscura` are enabled, the optional `burst-fetcher` Burst subagent is
+    // registered and shares the `burst.multiLimit` concurrency budget with
+    // `burst-explore` and `burst-worker`.
+    // {
+    //   "package": "psygreg/cardinal",
+    //   "options": {
+    //     "decision": { "provider": "opencode-go" },
+    //     "embeddings": { "provider": "opencode-go" },
+    //     "burst": { "provider": "opencode-go" },
+    //     "obscura": {
+    //       "enabled": true,
+    //       "command": "obscura",
+    //       "port": 9222,
+    //       "mcp": { "slim": false },
+    //       "defaults": { "stealth": true }
+    //     }
+    //   }
+    // },
+    //
+    // Remote Obscura (Docker container or VPS): the server must already be
+    // running; the plugin never starts or stops it. A normal HTTP(S)/WS(S)
+    // baseURL is treated as CDP; a URL ending in /mcp is treated as remote MCP
+    // HTTP (override with "protocol": "auto" | "cdp" | "mcp"). Set "token" for
+    // CDP bearer auth and "mcp.token" for remote MCP bearer auth; {env:NAME}
+    // references are resolved without literal secrets.
+    // {
+    //   "package": "psygreg/cardinal",
+    //   "options": {
+    //     "decision": { "provider": "opencode-go" },
+    //     "embeddings": { "provider": "opencode-go" },
+    //     "obscura": {
+    //       "enabled": true,
+    //       "baseURL": "http://vps.example:9222",
+    //       "token": "{env:OBSCURA_CDP_TOKEN}",
+    //       "mcpURL": "http://vps.example:3000/mcp",
+    //       "mcp": { "token": "{env:OBSCURA_MCP_TOKEN}" }
     //     }
     //   }
     // },

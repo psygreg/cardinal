@@ -2,25 +2,33 @@ import { readFile } from "node:fs/promises";
 import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
-// Burst Mode: expose two native subagents to general, documentation and
-// code conversations. The main agent plans and groups its reads and writes first,
-// then launches the groups with the host's `subagent` tool, which returns as
-// soon as a child session starts, so independent assignments run concurrently
-// instead of behind one aggregate tool call. The main session keeps targeted
-// reads and verification and edits directly only for specific corrections;
-// broad searches and file changes are delegated. `burst_wait` lets the main
-// agent sleep and poll the children it launched so it neither ends its turn
-// early nor repeats their work. The feature is activated from the `burst`
-// block of the plugin options. A configured provider pins the cheapest paid
-// tool-capable chat model on the subagents; without one they inherit the main
-// session's model. A local endpoint adds a third case: a `burst.baseURL`
-// registers a synthetic OpenAI-compatible provider so the subagents run against
-// a self-hosted model, whose context window Burst verifies before allowing it
-// to drive them.
+// Burst Mode: expose native subagents to general, documentation and code
+// conversations. The main agent plans and groups its reads and writes first,
+// then launches the host's `subagent` tool, which returns as soon as a child
+// session starts, so independent assignments run concurrently instead of behind
+// one aggregate tool call. The main session keeps targeted reads and verification
+// and edits directly only for specific corrections; broad searches and file
+// changes are delegated. `burst_wait` lets the main agent sleep and poll the
+// children it launched so it neither ends its turn early nor repeats their work.
+// The feature is activated from the `burst` block of the plugin options. A
+// configured provider pins the cheapest paid tool-capable chat model on the
+// subagents; without one they inherit the main session's model. A local endpoint
+// adds a third case: a `burst.baseURL` registers a synthetic OpenAI-compatible
+// provider so the subagents run against a self-hosted model, whose context window
+// Burst verifies before allowing it to drive them. Optionally, when the
+// Obscura integration is enabled (top-level `obscura: true`), a third Burst
+// subagent `burst-fetcher` is registered for web operations through Obscura;
+// it has no shell and does not edit repository files.
 export const BURST_EXPLORE_AGENT = "burst-explore";
 export const BURST_WORKER_AGENT = "burst-worker";
+export const BURST_FETCHER_AGENT = "burst-fetcher";
 /** Plugin tool that sleeps and polls the Burst children of a main session. */
 export const BURST_WAIT_TOOL = "burst_wait";
+
+/** Whether `value` is one of the three Burst agents (explore, worker, fetcher). */
+function isBurstAgent(agent: string | undefined): boolean {
+  return agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT || agent === BURST_FETCHER_AGENT;
+}
 /** A complete child session id: `ses_` plus 12 hex chars and 14 letters/digits. */
 export const BURST_SESSION_ID_PATTERN = "^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$";
 
@@ -165,6 +173,8 @@ export interface BurstConfig {
   local?: BurstLocalConfig;
   multiLimit?: number;
   enforce: BurstEnforcement;
+  /** Enables the optional `burst-fetcher` subagent when Obscura is active. */
+  fetcher?: boolean;
 }
 
 export interface BurstModel {
@@ -177,6 +187,9 @@ export const BURST_EXPLORE_DESCRIPTION =
 
 export const BURST_WORKER_DESCRIPTION =
   "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` using the host's `path` field, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers.";
+
+export const BURST_FETCHER_DESCRIPTION =
+  "Burst Mode web-operations subagent available only when Obscura is enabled. Launch it for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and CDP work through Obscura. Use Obscura MCP tools (`obscura_*`, discovered with `cardinal_tool_search` if deferred), CLI tools `obscura_fetch`, `obscura_scrape`, `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`; it has no shell and does not edit repository files. Multiple fetchers can run concurrently within the shared Burst budget.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -207,6 +220,19 @@ export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation 
 - Never finish silently. If a read or edit fails, add an ## Errors section with the exact tool call or path and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.
 
 Final rule: every \`edit\` uses \`path\`, one exact \`oldString\` from a fresh read and a different \`newString\`; do not repeat a successful edit or a failed call, and report the blocker when an edit still fails.`;
+
+export const BURST_FETCHER_INSTRUCTIONS = `You are a Burst Mode web-operations fetcher using Obscura.
+
+- Use Obscura tools only: call \`cardinal_tool_search\` first for deferred Obscura MCP/browser tool definitions.
+- Use live browser MCP tools for interactive navigation, snapshots, forms, screenshots/PDF, console/network, storage/cookies.
+- Use \`obscura_fetch\`/\`obscura_scrape\` for one-shot/batch extraction.
+- Use \`obscura_cdp\` to start/stop/status the local CDP server (remote lifecycle is user-managed) and \`obscura_cdp_command\` for raw CDP methods (for example \`Target.createTarget\`, \`Target.attachToTarget\` with \`{flatten:true}\` then pass the returned sessionId; \`Target.getTargets\`, \`Target.activateTarget\`, \`Target.closeTarget\`).
+- \`shell\`, \`edit\`, \`write\`, \`patch\`, \`subagent\`, \`question\`, \`burst_wait\` and other non-web tools are denied.
+- Take fresh snapshots after navigation or rerender; refs go stale.
+- Save output only through Obscura options (\`--output\`, \`--screenshot\`, CDP file writes) under \`/tmp/opencode\` unless the assignment explicitly names a path; report saved paths.
+- Return compact evidence with URLs, titles and extracted data; report dead ends; never finish silently.
+- Finish with \`## Result\`, \`## Errors\` (exact tool/url/error text, or None) and \`## Next\`.
+- Stop when the answer is established.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
@@ -805,13 +831,13 @@ async function listBurstChildren(
       (child): child is BurstSessionInfo =>
         child !== undefined &&
         child.parentID === parentID &&
-        (child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT),
+        isBurstAgent(child.agent),
     );
   }
   const list = await ctx.session.list({ parentID }).catch(() => undefined);
   const now = Date.now();
   return (list?.data ?? []).filter((child) => {
-    if (child.agent !== BURST_EXPLORE_AGENT && child.agent !== BURST_WORKER_AGENT) return false;
+    if (!isBurstAgent(child.agent)) return false;
     if (isLiveBurstSession(child.time)) return true;
     const last = lastActivityOf(child.time) ?? 0;
     return now - last <= BURST_RECENT_CHILD_MS;
@@ -869,15 +895,22 @@ function renderBurstWait(
   seconds: number,
   timedOut: boolean,
   requested: ReadonlyArray<string>,
+  hasFetcher = false,
 ): string {
+  const childKind = hasFetcher
+    ? `a \`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or \`${BURST_FETCHER_AGENT}\` child`
+    : `a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` child`;
+  const launchKind = hasFetcher
+    ? `\`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or \`${BURST_FETCHER_AGENT}\` assignment`
+    : `\`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` assignment`;
   if (statuses.length === 0) {
     const unknown =
       requested.length > 0
-        ? ` None of the requested sessionIDs (${requested.map((id) => `\`${id}\``).join(", ")}) is a complete \`ses_...\` ID of a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` child of this conversation (30 characters copied verbatim from a \`subagent\` result, never \`ses\` or a prefix); a launch may have failed or targeted another subagent.`
+        ? ` None of the requested sessionIDs (${requested.map((id) => `\`${id}\``).join(", ")}) is a complete \`ses_...\` ID of ${childKind} of this conversation (30 characters copied verbatim from a \`subagent\` result, never \`ses\` or a prefix); a launch may have failed or targeted another subagent.`
         : "";
     return (
       `[Burst Mode] \`${BURST_WAIT_TOOL}\` found no live or recent Burst children.${unknown} ` +
-      `Launch a \`${BURST_EXPLORE_AGENT}\` or \`${BURST_WORKER_AGENT}\` assignment first, or finish the small direct operation you are on.`
+      `Launch a ${launchKind} first, or finish the small direct operation you are on.`
     );
   }
   const now = Date.now();
@@ -889,7 +922,7 @@ function renderBurstWait(
   const unknown = requested.filter((id) => !statuses.some((status) => status.id === id));
   if (unknown.length > 0) {
     lines.push(
-      `- No complete \`ses_...\` ID among the requested (${unknown.map((id) => `\`${id}\``).join(", ")}) matches a ${BURST_EXPLORE_AGENT} or ${BURST_WORKER_AGENT} child of this conversation; that launch may have failed or the ID was shortened. Copy the complete 30-character session ID (never \`ses\` or a prefix) or omit \`sessionIDs\` to poll active children.`,
+      `- No complete \`ses_...\` ID among the requested (${unknown.map((id) => `\`${id}\``).join(", ")}) matches ${hasFetcher ? `a ${BURST_EXPLORE_AGENT}, ${BURST_WORKER_AGENT} or ${BURST_FETCHER_AGENT} child` : `a ${BURST_EXPLORE_AGENT} or ${BURST_WORKER_AGENT} child`} of this conversation; that launch may have failed or the ID was shortened. Copy the complete 30-character session ID (never \`ses\` or a prefix) or omit \`sessionIDs\` to poll active children.`,
     );
   }
   let running = 0;
@@ -1000,7 +1033,7 @@ export async function registerBurstSubagentGuidance(ctx: BurstContext): Promise<
  * ending its turn or repeating their work. The tool is available only in a
  * main conversation; a child is executing one assignment and must finish it.
  */
-export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
+export async function registerBurstWaitTool(ctx: BurstContext, config?: Pick<BurstConfig, "fetcher">): Promise<void> {
   const isPrimarySession = createPrimarySessionResolver(ctx);
   await ctx.tool.transform((editor) => {
     editor.add({
@@ -1047,7 +1080,7 @@ export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
         const candidateIDs = (
           (await ctx.session.list({ parentID: sessionID }).catch(() => undefined))?.data ?? []
         )
-          .filter((child) => child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT)
+          .filter((child) => isBurstAgent(child.agent))
           .map((child) => child.id);
         const uniqueRequested = expandBurstSessionIDs(requested, candidateIDs);
         const rawSeconds =
@@ -1101,7 +1134,7 @@ export async function registerBurstWaitTool(ctx: BurstContext): Promise<void> {
           if (context?.signal?.aborted) break;
           await new Promise((resolve) => setTimeout(resolve, Math.min(BURST_WAIT_POLL_MS, deadline - now)));
         }
-        return { content: renderBurstWait(statuses, seconds, timedOut, uniqueRequested) };
+        return { content: renderBurstWait(statuses, seconds, timedOut, uniqueRequested, config?.fetcher === true) };
       },
     });
   });
@@ -1132,9 +1165,7 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
     if (!parentID) return [];
     const children = await ctx.session.list({ parentID }).catch(() => undefined);
     return (children?.data ?? []).filter(
-      (child) =>
-        (child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT) &&
-        isLiveBurstSession(child.time),
+      (child) => isBurstAgent(child.agent) && isLiveBurstSession(child.time),
     );
   };
 
@@ -1178,7 +1209,9 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
   await ctx.tool.hook("execute.before", async (event) => {
     if (event.tool !== "subagent" || config.multiLimit === undefined) return;
     const input = event.input as { agent?: unknown } | undefined;
-    if (input?.agent !== BURST_EXPLORE_AGENT && input?.agent !== BURST_WORKER_AGENT) return;
+    const agentName = typeof input?.agent === "string" ? input.agent : undefined;
+    if (!isBurstAgent(agentName)) return;
+    if (agentName === BURST_FETCHER_AGENT && config.fetcher !== true) return;
     const limit = config.multiLimit;
     await serialized(event.sessionID, async () => {
       const live = await liveBurstChildrenOf(event.sessionID);
@@ -1214,14 +1247,17 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
 
   await ctx.permission.hook("evaluate", async (event) => {
     const agent = await agentOf(event);
-    const burstAgent = agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT;
+    const burstAgent = isBurstAgent(agent) && (agent !== BURST_FETCHER_AGENT || config.fetcher === true);
 
     // A Burst agent finishes the assignment it was given, and only the main
     // conversation may start one. Other subagent launches keep the host's
     // normal rules.
     if (event.action === "subagent") {
       const targetsBurst = event.resources.some(
-        (resource) => resource === BURST_EXPLORE_AGENT || resource === BURST_WORKER_AGENT,
+        (resource) =>
+          resource === BURST_EXPLORE_AGENT ||
+          resource === BURST_WORKER_AGENT ||
+          (resource === BURST_FETCHER_AGENT && config.fetcher === true),
       );
       if (!targetsBurst) return;
       if (burstAgent) {
@@ -1249,6 +1285,11 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
     if (agent === BURST_EXPLORE_AGENT) {
       event.effect = "deny";
       event.message = "Burst explorers are read-only. Report the change instead of making it.";
+      return;
+    }
+    if (agent === BURST_FETCHER_AGENT && config.fetcher === true) {
+      event.effect = "deny";
+      event.message = "Burst fetchers do not edit repository files; return findings and Obscura output paths instead.";
       return;
     }
     if (agent !== BURST_WORKER_AGENT) return;
@@ -1887,7 +1928,7 @@ export async function registerBurstChildGuards(ctx: BurstContext): Promise<void>
 
   const burstChild = async (event: { agent?: string; sessionID: string }): Promise<boolean> => {
     const agent = await burstChildAgentOf(ctx, event).catch(() => undefined);
-    return agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT;
+    return isBurstAgent(agent);
   };
 
   await ctx.tool.hook("execute.after", async (event) => {
@@ -1994,9 +2035,9 @@ export interface BurstEnforcementOptions {
  * Under `strict` the hook refuses a broad search (unless `grep` names a file)
  * and a `patch` that can span files. Under `writes` only the `patch` refusal
  * applies. `off` leaves everything advisory. A file owned by a live worker is
- * refused in every mode so two writers never race. Burst children may launch
- * only the two Burst agents or a safety agent; anything else bypasses the
- * configured agents. The legacy `task` tool is always refused because it
+ * refused in every mode so all writers never race. Burst children may launch
+ * only the three Burst agents (explore, worker, fetcher) or a safety agent; anything else bypasses
+ * the configured agents. The legacy `task` tool is always refused because it
  * cannot name a Burst agent.
  */
 export async function registerBurstEnforcement(
@@ -2039,7 +2080,7 @@ export async function registerBurstEnforcement(
     if (options.eligible && !options.eligible(event.sessionID)) return;
 
     const agent = await agentOf(event);
-    if (agent === BURST_EXPLORE_AGENT || agent === BURST_WORKER_AGENT) return;
+    if (isBurstAgent(agent) && (agent !== BURST_FETCHER_AGENT || config.fetcher === true)) return;
     if (!(await isPrimarySession(event.sessionID))) return;
 
     if (BROAD_SEARCH_TOOLS.has(tool)) {
@@ -2091,9 +2132,17 @@ export async function registerBurstEnforcement(
       if (message !== null) throw new Error(message);
       return;
     }
+    if (target === BURST_FETCHER_AGENT) {
+      if (config.fetcher) return; // fetcher is allowed when Obscura integration is enabled
+      throw new Error("[Burst Mode] `burst-fetcher` is unavailable because the Obscura integration is disabled; launch `burst-explore` for reads or `burst-worker` for edits, or enable the top-level `obscura` option.");
+    }
     if (typeof target === "string" && SAFETY_SUBAGENTS.has(target)) return;
+    // Build the list of allowed agents for the error message.
+    const allowed: string[] = [BURST_EXPLORE_AGENT, BURST_WORKER_AGENT];
+    if (config.fetcher) allowed.push(BURST_FETCHER_AGENT);
     throw new Error(
-      `[Burst Mode] \`subagent\` in a Burst conversation may only launch \`${BURST_EXPLORE_AGENT}\`, \`${BURST_WORKER_AGENT}\` or a safety agent; ` +
+      `[Burst Mode] \`subagent\` in a Burst conversation may only launch ` +
+        `${allowed.map((a) => `\`${a}\``).join(", ")} or a safety agent; ` +
         `\`${typeof target === "string" ? target : "that agent"}\` would bypass the configured Burst agents. ` +
         "Prefer the explorer for read-only investigation and the worker for file changes; a worker accepts one file, and you may still correct a specific detail directly.",
     );
@@ -2119,9 +2168,10 @@ function appendRules(
 }
 
 /**
- * Register the two Burst subagents. They are ordinary agents, not tools: the
- * main agent launches them through the host's `subagent` tool, which starts a
- * child session and returns immediately, so several can run concurrently.
+ * Register the Burst subagents (the optional `burst-fetcher` when Obscura is
+ * enabled). They are ordinary agents, not tools: the main agent launches them
+ * through the host's `subagent` tool, which starts a child session and returns
+ * immediately, so several can run concurrently.
  */
 export async function registerBurstAgents(
   ctx: BurstContext,
@@ -2196,12 +2246,50 @@ export async function registerBurstAgents(
         { action: BURST_WAIT_TOOL, resource: "*", effect: "deny" },
       ]);
     });
+
+    // Conditionally register the fetcher agent when Obscura integration is enabled.
+    if (config.fetcher) {
+      editor.update(BURST_FETCHER_AGENT, (agent) => {
+        agent.name = Agent.Name.make("Burst Fetcher");
+        agent.description = BURST_FETCHER_DESCRIPTION;
+        agent.mode = "subagent";
+        agent.hidden = false;
+        agent.instructions = BURST_FETCHER_INSTRUCTIONS;
+        if (ref) agent.model = ref;
+        else delete agent.model;
+        // Catch-all deny, then permissive allows for Obscura/web tools.
+        // Order matters: last matching rule wins; keep env rules after read allow.
+        appendRules(agent, [
+          { action: "*", resource: "*", effect: "deny" },
+          { action: "cardinal_tool_search", resource: "*", effect: "allow" },
+          { action: "obscura_*", resource: "*", effect: "allow" },
+          { action: "obscura_fetch", resource: "*", effect: "allow" },
+          { action: "obscura_scrape", resource: "*", effect: "allow" },
+          { action: "obscura_identity", resource: "*", effect: "allow" },
+          { action: "obscura_cdp", resource: "*", effect: "allow" },
+          { action: "obscura_cdp_command", resource: "*", effect: "allow" },
+          { action: "webfetch", resource: "*", effect: "allow" },
+          { action: "websearch", resource: "*", effect: "allow" },
+          { action: "read", resource: "*", effect: "allow" },
+          { action: "read", resource: "*.env", effect: "ask" },
+          { action: "read", resource: "*.env.*", effect: "ask" },
+          { action: "read", resource: "*.env.example", effect: "allow" },
+          { action: "shell", resource: "*", effect: "deny" },
+          { action: "edit", resource: "*", effect: "deny" },
+          { action: "write", resource: "*", effect: "deny" },
+          { action: "patch", resource: "*", effect: "deny" },
+          { action: "subagent", resource: "*", effect: "deny" },
+          { action: "question", resource: "*", effect: "deny" },
+          { action: BURST_WAIT_TOOL, resource: "*", effect: "deny" },
+        ]);
+      });
+    }
   });
 
   // The wait tool is an enhancement on top of the agents: a host that cannot
   // add tools must not take the whole feature down with it.
   try {
-    await registerBurstWaitTool(ctx);
+    await registerBurstWaitTool(ctx, config);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     console.warn(`[Burst Mode]: Could not register \`${BURST_WAIT_TOOL}\` (${detail}); the agents still run.`);
@@ -2272,7 +2360,7 @@ export async function registerBurstSessionIDRepair(ctx: BurstContext): Promise<v
     if (!(await isPrimarySession(event.sessionID))) return;
     const conversation = (await ctx.session.list({ parentID: event.sessionID }).catch(() => undefined))?.data ?? [];
     const children = conversation.filter(
-      (child) => child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT,
+      (child) => isBurstAgent(child.agent),
     );
     const active = children.filter(
       (child) =>
@@ -2359,11 +2447,14 @@ function burstConcurrencyLine(config: BurstConfig): string {
   }
   const count = config.multiLimit;
   const noun = count === 1 ? "subagent" : "subagents";
+  const agents = config.fetcher
+    ? "explorers, workers and fetchers together"
+    : "explorers and workers together";
   const budget =
     count === 1
       ? "hand the child the highest-value independent assignment and launch the next as soon as it reports"
       : `launch all ${count} independent assignments in the same turn instead of one or two at a time`;
-  return `**Concurrency: ${count}.** You can keep up to ${count} Burst ${noun} in flight at once, explorers and workers together, and a further launch is refused until one reports. Use the whole budget: ${budget} — fanning out finishes a split task several times faster than a serial walk.`;
+  return `**Concurrency: ${count}.** You can keep up to ${count} Burst ${noun} in flight at once, ${agents}, and a further launch is refused until one reports. Use the whole budget: ${budget} — fanning out finishes a split task several times faster than a serial walk.`;
 }
 
 /**
@@ -2406,26 +2497,40 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
         ? "Code"
         : taskType;
   const concurrency = burstConcurrencyLine(config);
+  const hasFetcher = config.fetcher;
+  const agentListing = hasFetcher
+    ? `Three subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration), \`${BURST_WORKER_AGENT}\` (file edits) and \`${BURST_FETCHER_AGENT}\` (web operations through Obscura). You remain the owner of the plan, the interface decisions and the final review.`
+    : `Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`;
+  const fetcherEnforcement = hasFetcher
+    ? ` The \`${BURST_FETCHER_AGENT}\` agent is also available for web operations.`
+    : "";
   const enforcement =
     config.enforce === "off"
       ? "Enforcement is off: these rules are advisory, so make the delegation choice yourself."
       : config.enforce === "writes"
-        ? "Enforcement blocks any `patch` and a path owned by a live worker; broad searches and direct edits are your choice. A new `burst-worker` launch needs at least one path under a `Files:` line; a follow-up carrying `sessionID` reuses its recorded files."
-        : "Enforcement blocks a broad `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed) and any `patch`. A new `burst-worker` launch needs at least one path under a `Files:` line; a follow-up carrying `sessionID` reuses its recorded files. A file owned by a live worker is refused in every mode.";
+        ? "Enforcement blocks any `patch` and a path owned by a live worker; broad searches and direct edits are your choice. A new `burst-worker` launch needs at least one path under a `Files:` line; a follow-up carrying `sessionID` reuses its recorded files." + fetcherEnforcement
+        : "Enforcement blocks a broad `grep`/`glob`/`semantic_search` (a `grep` with a file path is allowed) and any `patch`. A new `burst-worker` launch needs at least one path under a `Files:` line; a follow-up carrying `sessionID` reuses its recorded files. A file owned by a live worker is refused in every mode." + fetcherEnforcement;
   return [
     "## Burst Mode",
-    `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. Two subagents are registered for it: \`${BURST_EXPLORE_AGENT}\` (read-only exploration) and \`${BURST_WORKER_AGENT}\` (file edits). You remain the owner of the plan, the interface decisions and the final review.`,
+    `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. ${agentListing}`,
     concurrency,
     "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session owns the plan, the specific corrections and the final review; the bulk of the work belongs to the children.",
     `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
+    hasFetcher
+      ? `**Web:** launch \`${BURST_FETCHER_AGENT}\` for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and raw CDP work through Obscura whenever it is available, instead of running Obscura tools directly in the main session. It has no shell and does not edit repository files; it uses \`obscura_*\` tools and \`cardinal_tool_search\` for deferred Obscura MCP definitions.`
+      : "",
     `**Writes:** use \`${BURST_WORKER_AGENT}\` for file changes, including a single-file assignment. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit existing files with \`edit\`, create new files with \`write\`, keep every \`oldString\` unique and report the check for you to run. The plugin pre-checks and repairs a worker's edit arguments (aliases, fences, escaped newlines, whitespace drift), refuses a destructive \`write\` over an existing file, blocks a repeated failed edit, points a failed edit at the closest exact text, and stops a worker that fails edits instead of looping. Reserve direct \`edit\`/\`write\` calls for a specific correction you can name exactly — a changed value, a renamed symbol, one block you have already read — not for routine implementation work.`,
     "**Launch:** use the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
     "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. Pass the complete session IDs verbatim: they are 30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN`, copied from the `subagent` result or `burst_wait` output; never shorten one to `ses` or a prefix. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
-    "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
+    hasFetcher
+      ? "`shell` is denied to all Burst subagents, including the fetcher, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do."
+      : "`shell` is denied to both Burst subagents, so they cannot write through `cat`, heredocs or `python3`; their writes go through `edit`/`write`. In the main session, do not route a broad search or a multi-file edit through `shell` (`rg`, `find`, `git grep`, heredocs) to get around this: `shell` is for verification commands such as `bun run check` and `git diff`, not for the exploration or writing the children exist to do.",
     `- ${enforcement}`,
     "Prefer delegation: write or edit directly only for a specific correction you can name precisely, and read a single file directly only when the next step already names it, one at a time. Review every returned report yourself and inspect the changed files; do not blindly trust a subagent's summary. Run every `Check:` a worker reports yourself, because no Burst child has a shell.",
-  ].join("\n");
+  ]
+    .filter((line) => line.length > 0)
+    .join("\n");
 }
 
 /**
@@ -2475,7 +2580,7 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
         .filter(
           (child): child is BurstChild =>
             child !== undefined &&
-            (child.agent === BURST_EXPLORE_AGENT || child.agent === BURST_WORKER_AGENT) &&
+            isBurstAgent(child.agent) &&
             !waitingChildren.has(child.id),
         );
       if (children.length === 0) return;
@@ -2591,7 +2696,7 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
     try {
       const session = await ctx.session.get({ sessionID: event.sessionID });
       if (!session.parentID) return;
-      if (session.agent !== BURST_EXPLORE_AGENT && session.agent !== BURST_WORKER_AGENT) return;
+      if (!isBurstAgent(session.agent)) return;
       // A child that still owns a shell or subagent is waiting on work, not
       // stopped silently; its own notice will fire this hook again.
       if ((event.background ?? []).length > 0) return;
