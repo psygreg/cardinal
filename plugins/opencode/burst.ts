@@ -2192,6 +2192,30 @@ export async function registerBurstAgents(
   }
   const ref = model ? modelRef(model) : undefined;
 
+  // Agent metadata alone is not a hard pin: the host may resolve a child
+  // request from the session's selected model (for example an OpenRouter
+  // preset) and ignore `agent.model`. Override the resolved model for every
+  // Burst request so the configured subagent model is always the one billed.
+  if (ref) {
+    try {
+      await ctx.session.hook("experimental.model.resolve", (event) => {
+        if (!isBurstAgent(event.agent)) return;
+        if (event.agent === BURST_FETCHER_AGENT && !config.fetcher) return;
+        if (
+          event.model.providerID === ref.providerID &&
+          event.model.id === ref.id &&
+          event.model.variant === ref.variant
+        ) {
+          return;
+        }
+        event.model = ref;
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`[Burst Mode]: Could not pin the resolved subagent model (${detail}); subagents may inherit the main session's model.`);
+    }
+  }
+
   await ctx.agent.transform((editor) => {
     editor.update(BURST_EXPLORE_AGENT, (agent) => {
       agent.name = Agent.Name.make("Burst Explorer");
@@ -2555,7 +2579,76 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
   // Children already asked for a report. A child is nudged at most once per
   // plugin setup, so a resumed child that stops again cannot loop the nudge.
   const nudgedChildren = new Set<string>();
+  // Children whose execution was terminated or whose parent turn ended. They
+  // must not be nudged back to life; a new host launch clears the mark.
+  const stoppedChildren = new Set<string>();
+  // Main sessions whose execution ended (including user interruption). A
+  // pending wait must not synthesize a resume after the turn is over.
+  const stoppedParents = new Set<string>();
   type BurstChild = { id: string; agent: string };
+
+  const stopChild = async (child: BurstChild, reason: string): Promise<void> => {
+    stoppedChildren.add(child.id);
+    try {
+      await ctx.session.interrupt({ sessionID: child.id, resume: false });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.warn(`[Burst Mode] Could not interrupt \`${child.id}\` (${child.agent}) after ${reason}: ${detail}`);
+    }
+  };
+
+  const stopChildrenOf = async (parentID: string, reason: string): Promise<void> => {
+    const children = (await ctx.session.list({ parentID }).catch(() => undefined))?.data ?? [];
+    for (const child of children) {
+      if (!child.agent || !isBurstAgent(child.agent)) continue;
+      await stopChild({ id: child.id, agent: child.agent }, reason);
+    }
+  };
+
+  // Watch execution lifecycle events so a parent turn that ends (succeeded,
+  // failed or interrupted) cannot leave a Burst child running and billing in
+  // the background. A new `session.execution.started` re-arms a resumed child.
+  if (ctx.event && typeof ctx.event.subscribe === "function") {
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: [
+            "session.execution.started",
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+          ],
+        })) {
+          const sessionID = event.data.sessionID;
+          if (event.type === "session.execution.started") {
+            stoppedChildren.delete(sessionID);
+            stoppedParents.delete(sessionID);
+            continue;
+          }
+          stoppedChildren.add(sessionID);
+          if (event.type !== "session.execution.succeeded") {
+            const session = await ctx.session.get({ sessionID }).catch(() => undefined);
+            if (session?.parentID && session.agent && isBurstAgent(session.agent)) {
+              await stopChild({ id: sessionID, agent: session.agent }, "the child failed or was interrupted");
+            }
+          }
+          if (await isPrimarySession(sessionID)) {
+            stoppedParents.add(sessionID);
+            const reason =
+              event.type === "session.execution.succeeded"
+                ? "the main turn ended"
+                : event.type === "session.execution.failed"
+                  ? "the main turn failed"
+                  : "the main turn was interrupted";
+            await stopChildrenOf(sessionID, reason);
+          }
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[Burst Mode] execution lifecycle monitor stopped: ${detail}`);
+      }
+    })();
+  }
 
   /** The child session a background entry represents, if it is a Burst subagent. */
   const burstChildOf = (background: unknown): BurstChild | undefined => {
@@ -2614,6 +2707,13 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
       });
       try {
         const outcome = await Promise.race([report, timeout]);
+        if (outcome.kind === "timeout") {
+          for (const child of children) {
+            await stopChild(child, "the main wait timed out");
+          }
+        } else if (outcome.kind === "failed") {
+          await stopChild(outcome.child, "the child execution failed");
+        }
         // The synthetic message names the children; relay what their
         // transcripts already record so the main agent does not have to guess.
         // A transcript that cannot be read is named too, and neither read
@@ -2643,6 +2743,9 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
         // recorded in its transcript still needs that error relayed, so early return
         // only when every target has prose and no failure text is missing.
         if (reportedWithProse && errorLines.length === 0) return;
+        // If the parent turn was ended while this wait was pending, do not
+        // synthesize a resume that would restart it.
+        if (stoppedParents.has(event.sessionID)) return;
         const observedErrors =
           errorLines.length > 0
             ? `Observed child errors:\n${errorLines.join("\n")}`
@@ -2650,9 +2753,9 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
         const reason = (() => {
           switch (outcome.kind) {
             case "timeout":
-              return `The ${BURST_CHILD_WAIT_TIMEOUT_MS / 60_000}-minute wait timed out.`;
+              return `The ${BURST_CHILD_WAIT_TIMEOUT_MS / 60_000}-minute wait timed out; its remaining child session(s) were interrupted.`;
             case "failed":
-              return `${outcome.detail}\n\nThe other children may still be running; inspect this child's session before retrying or relaunching it.`;
+              return `${outcome.detail}\n\nThat failed child session was interrupted; inspect its session before retrying or relaunching it.`;
             case "reported":
               return reportedWithProse
                 ? `\`${outcome.child.id}\` (${outcome.child.agent}) reported without relaying every error recorded in its transcript. Inspect its session before retrying.`
@@ -2697,6 +2800,8 @@ export async function registerBurstIdle(ctx: BurstContext): Promise<void> {
       const session = await ctx.session.get({ sessionID: event.sessionID });
       if (!session.parentID) return;
       if (!isBurstAgent(session.agent)) return;
+      // A terminated or parent-ended child must never be revived by a nudge.
+      if (stoppedChildren.has(session.id)) return;
       // A child that still owns a shell or subagent is waiting on work, not
       // stopped silently; its own notice will fire this hook again.
       if ((event.background ?? []).length > 0) return;
