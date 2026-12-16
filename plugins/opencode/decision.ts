@@ -4995,6 +4995,64 @@ export function buildLoopWarning(candidate: LoopCandidate, window: LoopCall[], r
   );
 }
 
+export const TEXT_LOOP_MIN_SPAN = 32;
+export const TEXT_LOOP_MIN_REPEATS = 4;
+export const TEXT_LOOP_MAX_UNIT = 80;
+export const TEXT_LOOP_TAIL_WINDOW = TEXT_LOOP_MAX_UNIT * TEXT_LOOP_MIN_REPEATS;
+
+export interface TextLoopMatch {
+  kind: "character" | "phrase";
+  unit: string;
+  repeats: number;
+  span: number;
+}
+
+export function findTextLoopEndingAt(text: string, end: number): TextLoopMatch | null {
+  if (end < TEXT_LOOP_MIN_SPAN || end > text.length) return null;
+  for (let unitLength = 1; unitLength <= TEXT_LOOP_MAX_UNIT; unitLength++) {
+    const minRepeats = Math.max(TEXT_LOOP_MIN_REPEATS, Math.ceil(TEXT_LOOP_MIN_SPAN / unitLength));
+    if (end < unitLength * minRepeats) continue;
+    // Quick prune: the character before the run must match the run's last character
+    if (text.charCodeAt(end - 1 - unitLength) !== text.charCodeAt(end - 1)) continue;
+    // Count consecutive matching blocks ending at `end`
+    let repeats = 1;
+    for (let k = 1; end - (k + 1) * unitLength >= 0; k++) {
+      let blockMatch = true;
+      for (let j = 0; j < unitLength; j++) {
+        if (text.charCodeAt(end - (k + 1) * unitLength + j) !== text.charCodeAt(end - k * unitLength + j)) {
+          blockMatch = false;
+          break;
+        }
+      }
+      if (!blockMatch) break;
+      repeats++;
+    }
+    if (repeats < minRepeats) continue;
+    const unit = text.slice(end - unitLength, end);
+    if (!unit.trim()) continue;
+    return {
+      kind: unitLength === 1 ? "character" : "phrase",
+      unit,
+      repeats,
+      span: unitLength * repeats,
+    };
+  }
+  return null;
+}
+
+export function findTextLoop(text: string): TextLoopMatch | null {
+  for (let end = TEXT_LOOP_MIN_SPAN; end <= text.length; end++) {
+    const match = findTextLoopEndingAt(text, end);
+    if (match) return match;
+  }
+  return null;
+}
+
+export function buildTextLoopWarning(match: TextLoopMatch, blockKind: "thinking" | "output"): string {
+  const truncated = loopTruncate(match.unit, 80);
+  return `[Repeated text detected]: Your ${blockKind} block repeated the ${match.kind} ${JSON.stringify(truncated)} ${match.repeats} times in a row, so I interrupted the run. That is a stuck loop. Do not repeat characters or phrases. Resume the task from where you left off, change your approach if needed, and continue with a concise, non-repetitive ${blockKind === "thinking" ? "chain of thought" : "response"}.`;
+}
+
 export interface RequestDecisionCache {
   promptKey: string;
   historyScores: Map<string, number | null>;

@@ -322,6 +322,8 @@ The model path uses the short literal `Command: ...` state and an explicit allow
 
 **Loop detection.** After every completed tool call, the plugin fingerprints the call (tool name + canonical arguments) and its result. The deterministic path flags the same call with the same output three times in the last five calls; no embeddings are involved. For structurally repeated calls whose output varies, a cheap local token-Jaccard check runs first: at or above `LOOP_LEXICAL_WARN_SIMILARITY` (0.95) the outputs are effectively identical and warn immediately; below `LOOP_LEXICAL_SKIP_SIMILARITY` (0.5) they are clearly different and no embedding is spent; only the middle band embeds the outputs of the same call in the eight-call window, at most once per two new calls, after at least four calls. A run with average embedding similarity ≥ `LOOP_RESULT_SIMILARITY` (0.9) triggers the warning. A warning names the repeated call and its evidence, is injected on the next model call, and is consumed on injection; it re-arms after four more loop calls. Every failure path is fail-open: the guard never stops the session or edits the working copy.
 
+**Intra-block text loop guard.** While streaming, session reasoning/text delta events are watched per block; a suffix repetition of a single character or phrase (period up to 80 chars, at least 4 repeats and at least 32 repeated characters, whitespace-only skipped) triggers `ctx.session.interrupt` and a queued synthetic warning with `resume: true`, once per block, fail-open, disabled when `loopDetection` is `"off"`.
+
 ## 11. Embeddings subsystem
 
 All semantic features share one client; the orchestration features are inert unless `embeddings` is configured.

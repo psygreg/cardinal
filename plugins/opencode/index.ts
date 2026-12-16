@@ -30,6 +30,7 @@ import {
   LOOP_MIN_CALLS,
   LOOP_REWARN_AFTER,
   LOOP_WINDOW,
+  loopTruncate,
   MEMORY_FORGET_TOOL,
   MEMORY_TOOL,
   SEMANTIC_SEARCH_TOOL,
@@ -49,6 +50,8 @@ import {
   buildConfidenceFinalStopNote,
   buildConfidenceStageNote,
   buildLoopWarning,
+  buildTextLoopWarning,
+  findTextLoopEndingAt,
   confidenceCheckLimit,
   confidenceNextNote,
   createConfidenceRequestState,
@@ -96,6 +99,8 @@ import {
   shortTermMemoryEligible,
   scoreCommandDanger,
   SHELL_GUARD_THRESHOLD,
+  TEXT_LOOP_MIN_SPAN,
+  TEXT_LOOP_TAIL_WINDOW,
   skillSuggestionLine,
 } from "./decision";
 import {
@@ -114,6 +119,7 @@ import type {
   ConfidenceVerdict,
   HistoryFoldState,
   LoopCall,
+  TextLoopMatch,
   RequestDecisionCache,
   SkillCandidate,
   SkillSuggestion,
@@ -2607,6 +2613,110 @@ export default Plugin.define({
           console.warn(`[Tiny Enhancer]: Tool-output compression skipped (${error?.message ?? error}).`);
         }
       });
+    }
+
+    // ==========================================
+    // HOOK 7: INTRA-BLOCK TEXT LOOP GUARD
+    // Guards against repeated text/spam within a single block of
+    // reasoning or output, interrupting the session when the same
+    // pattern repeats beyond the minimum span threshold.
+    // ==========================================
+    if (config.loopDetection !== "off") {
+      const loopTextAbort = new AbortController();
+      const loopTextBlocks = new Map<string, { tail: string; triggered: boolean }>();
+      const loopTextInterrupting = new Set<string>();
+
+      void (async () => {
+        try {
+          const events = ctx.event.subscribe({
+            types: [
+              "session.reasoning.started",
+              "session.reasoning.delta",
+              "session.reasoning.ended",
+              "session.text.started",
+              "session.text.delta",
+              "session.text.ended",
+            ],
+            signal: loopTextAbort.signal,
+          });
+          for await (const event of events) {
+            const data = event.data as {
+              sessionID: string;
+              assistantMessageID: string;
+              ordinal: number;
+              delta?: string;
+            };
+            const sessionID = String(data.sessionID ?? "");
+            if (!sessionID) continue;
+            const kind: "reasoning" | "text" = event.type.includes(".reasoning.") ? "reasoning" : "text";
+            const key = `${sessionID}:${kind}:${String(data.assistantMessageID ?? "")}:${String(data.ordinal ?? "")}`;
+
+            if (event.type.endsWith(".started")) {
+              loopTextBlocks.set(key, { tail: "", triggered: false });
+              continue;
+            }
+            if (event.type.endsWith(".ended")) {
+              loopTextBlocks.delete(key);
+              continue;
+            }
+
+            const delta = typeof data.delta === "string" ? data.delta : "";
+            if (!delta) continue;
+            const existing = loopTextBlocks.get(key);
+            if (existing?.triggered) continue;
+
+            const previousTail = existing?.tail ?? "";
+            const combined = previousTail + delta;
+            const firstEnd = Math.max(TEXT_LOOP_MIN_SPAN, previousTail.length + 1);
+            let match: TextLoopMatch | null = null;
+            for (let end = firstEnd; end <= combined.length; end++) {
+              match = findTextLoopEndingAt(combined, end);
+              if (match) break;
+            }
+            const tail = combined.length > TEXT_LOOP_TAIL_WINDOW
+              ? combined.slice(-TEXT_LOOP_TAIL_WINDOW)
+              : combined;
+            const state = existing ?? { tail: "", triggered: false };
+            state.tail = tail;
+            loopTextBlocks.set(key, state);
+            if (loopTextBlocks.size > 512) {
+              const oldest = loopTextBlocks.keys().next().value;
+              if (oldest && oldest !== key) loopTextBlocks.delete(oldest);
+            }
+            if (!match) continue;
+
+            state.triggered = true;
+            const blockKind = kind === "reasoning" ? "thinking" : "output";
+            if (loopTextInterrupting.has(sessionID)) continue;
+            loopTextInterrupting.add(sessionID);
+            try {
+              await ctx.session.interrupt({ sessionID });
+              await ctx.session.synthetic({
+                sessionID,
+                text: buildTextLoopWarning(match, blockKind),
+                description: "loop detection",
+                delivery: "queue",
+                resume: true,
+              });
+              console.warn(
+                `[Loop detection]: Interrupted repeated ${match.kind} spam in ${blockKind === "thinking" ? "a thinking" : "an output"} block ` +
+                `(${match.repeats} repeats of ${JSON.stringify(loopTruncate(match.unit, 40))}).`,
+              );
+            } catch (error: any) {
+              // Fail open: an interrupt or synthetic-message failure must never break the session.
+              console.warn(`[Loop detection]: Could not interrupt repeated text (${error?.message ?? error}); continuing.`);
+            } finally {
+              loopTextInterrupting.delete(sessionID);
+            }
+          }
+        } catch (error: any) {
+          if (!loopTextAbort.signal.aborted) {
+            console.warn(`[Loop detection]: Text stream watcher stopped (${error?.message ?? error}); continuing without it.`);
+          }
+        }
+      })();
+
+      return () => loopTextAbort.abort();
     }
   }
 });
