@@ -208,18 +208,24 @@ export const BURST_WORKER_INSTRUCTIONS = `You are one Burst Mode implementation 
 - Read a file once, whole when it fits, in a single \`read\` call with a large \`limit\` (up to 2000 lines is fine); do not walk it in small slices or re-read a region you already saw.
 - The assignment must list at least one path under \`Files:\`. If it lists none, stop and tell the main agent to add the owned path.
 - The main agent fixed the types, function signatures, naming conventions and example to follow. The assignment must state that contract; if it is missing for a non-trivial change, stop and report the missing contract instead of inventing one. Follow the contract exactly and do not redesign the public surface on your own.
-- One edit at a time. Read the exact region first and copy \`oldString\` character for character from that read, including indentation and blank lines. Never type it from memory, never reformat the surrounding file and never include a diff marker (\`+\` or \`-\`) or a code fence around either string.
+- Build every \`oldString\` from 2-4 adjacent existing lines copied character for character from a fresh \`read\` (the target line plus at least one unchanged line above or below when the file has one), never from memory. Include indentation, blank lines and line breaks exactly. Use a single line only when the file has no neighboring line to anchor it. This larger range keeps the match unique and lets the edit preflight repair minor whitespace differences.
+- To add one or more new lines, \`oldString\` contains only existing anchor lines around the insertion point, never the lines you are about to add. Put those same anchors in \`newString\` with the new lines inserted between them, or before the first / after the last anchor, using the target indentation and real newlines. For a new blank line or a change at the start or end of the file, include two adjacent anchor lines so the newline placement is unambiguous. Never put literal backslash-n in \`newString\` when you mean a line break.
 - Both strings are plain JSON strings and they must differ. \`oldString\` is the text as it exists now; \`newString\` is the replacement. If they are the same, the change is already applied: skip the edit and move on.
-- The accepted call shape is exactly \`edit\` with the host's \`path\`, \`oldString\` and \`newString\`, never \`filePath\`; add \`replaceAll: true\` only when every occurrence must change. A single line is usually enough, but include one or two surrounding lines when that line appears more than once. To create a new file, call \`write\` with \`path\` and \`content\`, never \`oldString\`/\`newString\`; for an existing file use \`edit\` one change at a time, never \`write\`.
-- If an edit fails, do not retry the same strings. Read the region again, take the exact current text as the new \`oldString\`, and retry at most once with more surrounding lines. If the second attempt also fails, stop and report the exact error text and the intended change instead of looping or rewriting the file.
-- If \`edit\` is refused because \`oldString\` matches more than one place, add the surrounding lines above or below it so it matches once; if it was already applied, skip it.
+- The accepted call shape is exactly \`edit\` with the host's \`path\`, \`oldString\` and \`newString\`, never \`filePath\`; add \`replaceAll: true\` only when every occurrence must change. Never type a diff marker (\`+\` or \`-\`) or a code fence around either string. To create a new file, call \`write\` with \`path\` and \`content\`, never \`oldString\`/\`newString\`; for an existing file use \`edit\` one change at a time, never \`write\`.
+- If an edit fails, do not retry the same strings. Read the region again, copy a wider block (2-4 lines including unchanged context above and below the change) as the new \`oldString\`, and retry at most once. If the failure is a multiple match, include more surrounding lines; if it says the change is already applied, skip it. If the second attempt also fails, stop and report the exact error text and the intended change instead of looping or rewriting the file.
 - After each successful edit, read the changed lines once and confirm the change appears exactly once and nothing was duplicated.
 - When the assignment has \`Example:\`, \`Leave alone:\` or \`Check:\` sections, mirror the example, leave the listed code untouched, and report the exact \`Check:\` command for the main agent to run; \`shell\` is denied to you, so the main session owns verification.
 - Keep the diff minimal and local to the assignment. Never stage, commit, push, revert or rewrite unrelated changes.
-- Finish with what changed in each file, the check the main agent must run and its expected result, any risk, and anything the main agent must wire up or review. Do not start other subagents.
-- Never finish silently. If a read or edit fails, add an ## Errors section with the exact tool call or path and the full error text. If you cannot finish, say exactly where you stopped and what remains; a partial report with the error is always better than an empty stop.
+- Never finish silently. If a read or edit fails, use the \`## Errors\` section with the exact tool call or path and the full error text, and state in \`## Result\` exactly what was not done. A partial report with the error is always better than an empty stop. Do not start other subagents.
+- Finish with a terse report for the main agent, not an essay: one line per changed file for what changed, state what remains undone if partial, give the \`Check:\` command and expected result, and list exact errors if any. Use this shape (omit any empty section, and never paste code or restate the assignment):
+## Result
+- <file>: <what changed>
+- Not done: <what remains and why>
+- Check: \`<command>\` — <expected>
+## Errors
+- <tool or path>: <exact error text>
 
-Final rule: every \`edit\` uses \`path\`, one exact \`oldString\` from a fresh read and a different \`newString\`; do not repeat a successful edit or a failed call, and report the blocker when an edit still fails.`;
+Final rule: every \`edit\` uses \`path\`, one exact multi-line \`oldString\` from a fresh \`read\`, and a different \`newString\`; do not repeat a successful edit or a failed call, and report the blocker when an edit still fails.`;
 
 export const BURST_FETCHER_INSTRUCTIONS = `You are a Burst Mode web-operations fetcher using Obscura.
 
@@ -1628,8 +1634,9 @@ function normalizedEditSlice(fileText: string, oldString: string): string | unde
 }
 
 /**
- * A short, exact excerpt of the file closest to `oldString`, with line
- * numbers, so a failed edit can point at text the model can copy verbatim.
+ * A short, exact excerpt of the file closest to `oldString`, with surrounding
+ * context and line numbers, so a failed edit can point at text the model can
+ * copy verbatim.
  */
 export function closestBurstEditText(fileText: string, oldString: string): string | undefined {
   const needleLines = oldString
@@ -1655,9 +1662,10 @@ export function closestBurstEditText(fileText: string, oldString: string): strin
     }
   }
   if (bestScore < 0.5) return undefined;
-  const end = Math.min(fileLines.length, bestStart + width);
-  const shown = fileLines.slice(bestStart, Math.min(end, bestStart + 12)).join("\n");
-  return `lines ${bestStart + 1}-${end}:\n\`\`\`\n${shown}\n\`\`\``;
+  const start = Math.max(0, bestStart - 2);
+  const end = Math.min(fileLines.length, bestStart + width + 2, start + 16);
+  const shown = fileLines.slice(start, end).join("\n");
+  return `lines ${start + 1}-${end}:\n\`\`\`\n${shown}\n\`\`\``;
 }
 
 export interface BurstEditInspection {
@@ -1687,9 +1695,10 @@ export function inspectBurstEdit(input: unknown, fileText: string, filePath: str
   const rawNew = typeof args.newString === "string" ? args.newString : undefined;
   if (rawOld === undefined || rawNew === undefined || rawOld.length === 0) return { input: args, repairs };
 
-  // The model may wrap a string in a fence or escape its newlines. Try those
-  // repaired forms only when the raw form is not in the file, so a legitimate
-  // edit of fenced text or of an escaped string literal is left alone.
+  // The model may wrap a string in a fence, escape its newlines, or include a
+  // trailing newline the file does not have. Try those repaired forms only
+  // when the raw form is not in the file, so a legitimate edit of fenced text
+  // or of an escaped string literal is left alone.
   const variants = [rawOld];
   const stripped = stripCodeFence(rawOld);
   if (stripped !== undefined) variants.push(stripped);
@@ -1706,6 +1715,14 @@ export function inspectBurstEdit(input: unknown, fileText: string, filePath: str
       const newUnescaped = unescapeLiteralNewlines(newStripped ?? rawNew);
       if (newUnescaped !== undefined) args.newString = newUnescaped;
       else if (newStripped !== undefined) args.newString = newStripped;
+    } else if (oldString.endsWith("\n")) {
+      const trimmed = oldString.endsWith("\r\n") ? oldString.slice(0, -2) : oldString.slice(0, -1);
+      if (trimmed.length > 0 && editMatchOffsets(fileText, trimmed).length === 1) {
+        oldString = trimmed;
+        args.oldString = trimmed;
+        variants.push(trimmed);
+        repairs.push("removed unmatched trailing newline from oldString");
+      }
     }
   }
   let newString = typeof args.newString === "string" ? args.newString : rawNew;
@@ -1800,8 +1817,9 @@ export function inspectBurstEdit(input: unknown, fileText: string, filePath: str
   const hint = closest ? `The closest text in \`${filePath}\` is at ${closest}.\n` : "";
   return refuse(
     `\`oldString\` does not appear in \`${filePath}\`, so nothing was changed. ${hint}` +
-      "Retry once: copy that block character for character into `oldString` (indentation included) and put only your change in `newString`. " +
-      "If the change is already there, skip it. Final rule: one exact `oldString` from a fresh `read`; never retry the same string.",
+      "Retry once with a wider `oldString`: copy that block character for character (including 1-2 unchanged context lines above and below, indentation, blank lines and line breaks) and repeat the anchor lines unchanged in `newString`. " +
+      "For new lines, keep `oldString` to existing anchor lines only and put the inserted lines between those anchors in `newString`. " +
+      "If the change is already there, skip it. Final rule: one exact multi-line `oldString` from a fresh `read`; never retry the same string.",
   );
 }
 
@@ -1990,7 +2008,7 @@ export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> 
       const oldString = typeof target.args.oldString === "string" ? target.args.oldString : "";
       const closest = oldString ? closestBurstEditText(text, oldString) : undefined;
       if (!closest) return;
-      error.message = `${error.message}\n\n[Burst Mode edit check] \`oldString\` was not applied. The closest text in \`${target.filePath}\` is at ${closest}\nCopy that block exactly into \`oldString\` and retry once; if the change is already present, skip it.`;
+      error.message = `${error.message}\n\n[Burst Mode edit check] \`oldString\` was not applied. The closest text in \`${target.filePath}\` is at ${closest}\nCopy that block with its surrounding lines exactly into \`oldString\`, repeat the existing anchor lines in \`newString\`, and retry once; if the change is already present, skip it.`;
     } catch {
       // Fail open: the host's own error stays intact.
     }
