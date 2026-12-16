@@ -187,6 +187,8 @@
     //   userMemory (true), userMemoryPath (default: USER_CARDINAL.md in the
     //   system Documents directory; a directory gets /USER_CARDINAL.md
     //   appended), userMemoryTopK (4), userMemoryMinScore (0.3)
+    //   USER_CARDINAL.md is for repository-agnostic preferences only;
+    //   project-specific facts belong in `.ai/LONGTERM.md` or repository docs.
     //   search (true), cache (false; opt-in), cacheThreshold (0.95),
     //   cacheMaxEntries (200)
     // Local decision model plus the local embeddings endpoint that drives

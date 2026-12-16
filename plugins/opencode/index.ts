@@ -2172,13 +2172,13 @@ export default Plugin.define({
         editor.add({
           name: USER_MEMORY_TOOL,
           description:
-            "Save a standing user preference to USER_CARDINAL.md, the cross-project user memory: communication style, working conventions, favored tools, boundaries. Not for project facts (use cardinal_remember) or transient state; repository agent docs take precedence.",
+            "Save a standing, repository-agnostic user preference to USER_CARDINAL.md, the cross-project user memory: communication style, working conventions, favored tools, boundaries. Not for project facts, project paths, package layouts, repository status, or transient state (use cardinal_remember for project-specific info, or repository docs). Repository agent docs take precedence.",
           input: {
             type: "object",
             properties: {
               preference: {
                 type: "string",
-                description: "The standing user preference, as one self-contained sentence.",
+                description: "The standing, repository-agnostic user preference, as one self-contained sentence.",
               },
             },
             required: ["preference"],
@@ -2196,6 +2196,15 @@ export default Plugin.define({
               });
             } catch (error: any) {
               return { content: `[${USER_MEMORY_TOOL}] Could not write USER_CARDINAL.md: ${error?.message ?? error}` };
+            }
+            if (result.rejected?.length) {
+              const rejection = result.rejected[0];
+              const redirect = rejection.reason.startsWith("repository")
+                ? " Project-specific information belongs in .ai/LONGTERM.md (use cardinal_remember) or in the repository docs."
+                : "";
+              return {
+                content: `[${USER_MEMORY_TOOL}] Not saved (${rejection.reason}): USER_CARDINAL.md only holds repository-agnostic standing preferences.${redirect}`,
+              };
             }
             if (result.added === 0) {
               return { content: `[${USER_MEMORY_TOOL}] Not saved: the preference is already present in USER_CARDINAL.md.` };

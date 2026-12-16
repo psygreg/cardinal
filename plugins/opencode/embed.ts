@@ -248,12 +248,12 @@ export const USER_PREFERENCE_CATEGORIES: Record<string, MemoryDurabilityCategory
     examples: [
       "Prefer bun over npm for running scripts.",
       "Always use polkit instead of sudo for GUI actions.",
-      "Install this package only through the plugin manager.",
+      "Install packages with the system package manager.",
       "Use ripgrep for searching instead of grep.",
       "The user manages packages with apt on Debian systems.",
       "Prefere usar bun em vez de npm.",
       "The user runs Fedora and prefers native packaging.",
-      "Keep OpenCode installed only through the plugin manager, never a local copy.",
+      "Prefer tools installed through package managers over manual local copies.",
       "Use systemd user units for background services.",
       "Prefer the TUI interface over web dashboards.",
     ],
@@ -265,7 +265,7 @@ export const USER_PREFERENCE_CATEGORIES: Record<string, MemoryDurabilityCategory
       "Use two spaces for indentation in TypeScript files.",
       "Write explicit types at module boundaries.",
       "Keep functions small and named after what they return.",
-      "Never use default exports in this workflow.",
+      "Use explicit imports over default exports.",
       "Sempre inclua o shebang nos scripts.",
       "The user prefers explicit imports over barrel files.",
       "Write comments explaining why, not what.",
@@ -363,6 +363,25 @@ export const USER_PREFERENCE_CATEGORIES: Record<string, MemoryDurabilityCategory
       "The durable-facts capture replaced the bucket digest in this repo.",
     ],
   },
+  repositorySpecific: {
+    keep: false,
+    examples: [
+      "In this repository, use bun instead of npm.",
+      "The package is installed only through this project's plugin manager.",
+      "node_modules/@opencode/plugin is present, so the no-package branch does not apply.",
+      "The service units live under usr/lib/systemd/user/ in this repository.",
+      "Nothing is staged, committed, or pushed, and no code files were touched.",
+      "This project keeps its configuration in plugins/opencode/provider.ts.",
+      "The option defaults to four results in this codebase.",
+      "Run the tests from the packages/api workspace.",
+      "Do not reintroduce the custom installer in this repository.",
+      "The repository has no .ai directory, so project memory is disabled.",
+      "The plugin package is installed from psygreg/cardinal.",
+      "This project uses TypeScript strict mode with ES2022.",
+      "Neste repositório, use bun em vez de npm.",
+      "O projeto usa o endpoint systemone para decisões.",
+    ],
+  },
   webContent: {
     keep: false,
     examples: [
@@ -426,6 +445,74 @@ export function userPreferenceJunkReason(text: string): string | null {
   return null;
 }
 
+// Deterministic repository-scoped preference filter. Rejects text that references
+// the current repository, its paths, its state, or its slug, without using
+// embeddings. Returns a reason string or null when the text is repository-agnostic.
+// General preferences about projects in the abstract ("Never modify files outside
+// the project directory.") stay allowed.
+export function userPreferenceRepositoryReason(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // Explicit current-repository language (English and Portuguese).
+  if (
+    /\b(?:this|the current|our)\s+(?:repo(?:sitory)?|project|codebase|workspace)\b/i.test(trimmed) ||
+    /\b(?:neste|nesta|deste|desta|nesse|nessa|desse|dessa)\s+(?:reposit[oó]rio|projeto)\b/i.test(trimmed)
+  ) {
+    return "repository reference";
+  }
+
+  // Repository path prefixes at token boundaries, but not inside machine paths
+  // like ~/.config/... or /usr/... (the prefix must follow whitespace or start).
+  if (
+    /(?:^|[\s`'"(\[])(?:node_modules|\.ai|\.github|src|lib|app|plugins?|packages?|usr|docs|tests?|scripts)\//i.test(
+      trimmed,
+    )
+  ) {
+    return "repository path";
+  }
+
+  // Known repository docs/manifests and project file references.
+  if (
+    /(?:^|[\s`'"(\[])(?:package\.json|package-lock\.json|tsconfig\.json|bun\.lockb?|AGENTS\.md|ARCHITECTURE\.md|LONGTERM\.md|SHORTTERM\.md|USER_CARDINAL\.md)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return "repository path";
+  }
+  if (/(?:^|[\s`'"(\[])[\w./-]+\.[A-Za-z][A-Za-z0-9]*:\d+\b/.test(trimmed)) return "repository path";
+  if (/(?:^|[\s`'"(\[])[\w./-]+\.(?:ts|tsx|py|rs|go|json|jsonc|md|sh|toml|ya?ml)\b/i.test(trimmed)) {
+    return "repository path";
+  }
+
+  // Repository slugs like psygreg/cardinal or @scope/package as standalone tokens
+  // (not inside URLs, which the junk filter already removes).
+  const slugPattern =
+    /(?:^|[\s`'"(\[])((?:@[A-Za-z0-9_.-]+|[A-Za-z0-9_][A-Za-z0-9_.-]*)\/[A-Za-z0-9_.-]+)(?=$|[\s`'")\],.;:!?])/g;
+  for (const match of trimmed.matchAll(slugPattern)) {
+    if (match[1].length >= 4 && /[a-z]/.test(match[1])) return "repository path";
+  }
+
+  // Repository-state reports ("Nothing is staged, committed, or pushed...",
+  // "no code files were touched").
+  if (
+    /(?:^|[\s`'"(\[])nothing\s+(?:is|was|were|are|has\s+been|have\s+been)\s+(?:staged|committed|pushed|touched|modified|changed)\b/i.test(
+      trimmed,
+    ) ||
+    /(?:^|[\s`'"(\[])(?:no\s+(?:code\s+)?files?\s+(?:were|was|are|is|have\s+been|has\s+been)\s+(?:touched|modified|changed|staged|committed|pushed)|no\s+changes?\s+(?:were|was|are|is)\s+(?:made|staged|committed|pushed|touched))\b/i.test(
+      trimmed,
+    )
+  ) {
+    return "repository status";
+  }
+  return null;
+}
+
+// Unified deterministic filter: first check junk, then repository-specific.
+function userPreferenceDisallowedReason(text: string): string | null {
+  return userPreferenceJunkReason(text) ?? userPreferenceRepositoryReason(text);
+}
+
 // Cheap ordering for the candidate cap, mirroring memoryCandidatePriority:
 // sentences spoken in the user's own voice or with habitual-choice wording rank
 // first; present-session references rank last.
@@ -449,7 +536,7 @@ export function userPreferenceCandidates(text: string): string[] {
   for (const sentence of splitMemorySentences(text)) {
     const fact = memoryFactText(sentence);
     if (!fact || fact.length > MEMORY_FACT_MAX_CHARS) continue;
-    if (isMemoryFactJunk(fact) || userPreferenceJunkReason(fact)) continue;
+    if (isMemoryFactJunk(fact) || userPreferenceDisallowedReason(fact)) continue;
     const key = normalizeMemoryLine(fact);
     if (!key || seen.has(key)) continue;
     seen.add(key);
@@ -482,9 +569,9 @@ export async function filterUserPreferenceFacts(
       verdicts.push({ text, keep: false, reason: "junk", keepScore: 0, dropScore: 0, margin: 0 });
       continue;
     }
-    const junk = userPreferenceJunkReason(text);
-    if (junk) {
-      verdicts.push({ text, keep: false, reason: junk, keepScore: 0, dropScore: 0, margin: 0 });
+    const disallowed = userPreferenceDisallowedReason(text);
+    if (disallowed) {
+      verdicts.push({ text, keep: false, reason: disallowed, keepScore: 0, dropScore: 0, margin: 0 });
       continue;
     }
     plausible.push(text);
@@ -1874,7 +1961,9 @@ export const LONGTERM_HEADER =
 
 export const USER_CARDINAL_HEADER =
   "# USER_CARDINAL\n\n" +
-  "<!-- Cross-project user preferences read by Cardinal. Preferences are recorded automatically and can be edited by hand. Repository documentation (AGENTS.md, .ai/) takes precedence when they conflict. -->\n";
+  "<!-- Cross-project user preferences read by Cardinal. Preferences are recorded automatically and can be edited by hand. " +
+  "Only repository-agnostic preferences belong here; project-specific facts belong in the repository's .ai/LONGTERM.md or repository docs. " +
+  "Repository documentation (AGENTS.md, .ai/) takes precedence when they conflict. -->\n";
 
 export const USER_CARDINAL_FILENAME = "USER_CARDINAL.md";
 
@@ -2726,9 +2815,10 @@ export async function healProjectMemoryFile(root: string | undefined): Promise<n
 // Chooses the units the USER_CARDINAL.md auto-heal should remove. Unlike the
 // project variant it never applies the session-bound filter: user preferences
 // legitimately speak in the first person, so only junk shapes (logs, code,
-// HTML, credentials, fragments) and duplicate groups are removed here. Legacy
-// bucket-summary prefixes from older plugin versions are stripped before the
-// comparison so old files can collapse against newly captured facts.
+// HTML, credentials, fragments), repository-specific entries and duplicate
+// groups are removed here. Legacy bucket-summary prefixes from older plugin
+// versions are stripped before the comparison so old files can collapse against
+// newly captured facts.
 export function findRedundantUserMemoryUnits(units: MemoryUnit[]): MemoryUnit[] {
   const scan = units.slice(-MEMORY_HEAL_MAX_UNITS);
   const keptFacts: PreparedMemoryFact[] = [];
@@ -2743,7 +2833,7 @@ export function findRedundantUserMemoryUnits(units: MemoryUnit[]): MemoryUnit[] 
         break;
       }
     }
-    if (!text || isMemoryFactJunk(text) || userPreferenceJunkReason(text)) {
+    if (!text || userPreferenceDisallowedReason(text)) {
       removed.push(unit);
       continue;
     }
@@ -2800,10 +2890,11 @@ async function userMemoryHealSignature(file: string, semantic: boolean): Promise
 
 // Cleans the cross-project USER_CARDINAL.md the way healProjectMemoryFile cleans
 // .ai/LONGTERM.md: a deterministic pass removes junk-shaped units (terminal
-// output, code snippets, HTML, credentials, fragments) and duplicate groups;
-// when an embeddings client is available the most recent units are also
-// re-run through the preference classifier and units that clearly belong to a
-// transient category (task narration, project knowledge, logs) are dropped.
+// output, code snippets, HTML, credentials, fragments), repository-specific
+// entries and duplicate groups; when an embeddings client is available the most
+// recent units are also re-run through the preference classifier and units that
+// clearly belong to a transient category (task narration, project knowledge,
+// logs, repository-specific facts) are dropped.
 // Runs once per file change (a stat-only check otherwise), so repositories
 // written by older plugin versions heal automatically at startup. Failure is
 // silent and leaves the file untouched.
@@ -2843,11 +2934,17 @@ export async function healUserMemoryFile(
               const verdict =
                 verdictByText.get(unit.text.trim()) ?? verdictByText.get(memoryFactText(unit.text) ?? "");
               if (!verdict) continue;
-              if (
+              // Remove units that clearly don't belong to a durable preference category,
+              // including repository-specific facts that reference the current project.
+              const clearTransient =
                 !verdict.keep &&
                 verdict.keepScore < USER_PREFERENCE_MIN_SCORE &&
-                verdict.dropScore - verdict.keepScore >= USER_MEMORY_HEAL_CLEAR_MARGIN
-              ) {
+                verdict.dropScore - verdict.keepScore >= USER_MEMORY_HEAL_CLEAR_MARGIN;
+              const repositorySpecific =
+                !verdict.keep &&
+                verdict.category === "repositorySpecific" &&
+                verdict.dropScore - verdict.keepScore >= USER_PREFERENCE_MIN_MARGIN;
+              if (clearTransient || repositorySpecific) {
                 redundant.add(unit);
               }
             }
@@ -3049,7 +3146,7 @@ export async function retrieveUserMemory(
     maxChars: MEMORY_MAX_CHARS,
     maxChunks: USER_MEMORY_RETRIEVAL_MAX_CHUNKS,
     intro:
-      "[User preference memory] Standing preferences recorded in USER_CARDINAL.md, shared across every project and task " +
+      "[User preference memory] Repository-agnostic standing preferences shared across every project and task " +
       `(retrieved for this request; the full file is available if you need more). ${USER_MEMORY_PRECEDENCE_NOTE}` +
       " Preferences retrieved for this request:",
     removalTool: USER_MEMORY_FORGET_TOOL,
@@ -3211,6 +3308,7 @@ export interface MemoryWriteContext {
 export interface MemoryWriteResult {
   added: number;
   removed: string[];
+  rejected?: Array<{ text: string; reason: string }>;
 }
 
 // Appends facts to one memory file as a dated section. Duplicate lines are
@@ -3313,7 +3411,24 @@ export async function appendUserMemoryFacts(
 ): Promise<MemoryWriteResult> {
   if (!config.userMemory) return { added: 0, removed: [] };
   const file = await resolveUserMemoryFile(config);
-  return appendMemoryFacts(file, USER_CARDINAL_HEADER, "USER_CARDINAL.md", lines, sessionID, context);
+
+  // Validate each line with deterministic repository filtering before writing.
+  const accepted: string[] = [];
+  const rejected: Array<{ text: string; reason: string }> = [];
+  for (const line of lines) {
+    const text = memoryFactText(line);
+    if (!text) continue;
+    const disallowed = userPreferenceDisallowedReason(text);
+    if (disallowed) {
+      rejected.push({ text, reason: disallowed });
+      continue;
+    }
+    accepted.push(text);
+  }
+  if (accepted.length === 0) return rejected.length > 0 ? { added: 0, removed: [], rejected } : { added: 0, removed: [] };
+
+  const result = await appendMemoryFacts(file, USER_CARDINAL_HEADER, "USER_CARDINAL.md", accepted, sessionID, context);
+  return { ...result, rejected };
 }
 
 // Removes a fact named by the model. Literal matches (exact, then a unique

@@ -469,10 +469,7 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
 - **Cross-project user-preference memory** (with embeddings): a
   `USER_CARDINAL.md` at a user-chosen location (the system Documents directory by
   default) records standing preferences and is always active, with or without a
-  `.ai/` directory. `cardinal_remember_user` saves one explicitly and
-  `cardinal_forget_user` removes outdated ones. Repository instructions and
-  project documentation (`AGENTS.md`, anything under `.ai/`) always take
-  precedence over these preferences.
+  `.ai/` directory. **Only repository-agnostic preferences are stored; repository-specific facts, paths, and status are rejected and healed, and belong in `.ai/LONGTERM.md` or repository docs.** `cardinal_remember_user` saves one explicitly and `cardinal_forget_user` removes outdated ones. Repository instructions and project documentation (`AGENTS.md`, anything under `.ai/`) always take precedence over these preferences.
 - **Semantic search** (with embeddings): `semantic_search` returns the closest
   code/docs chunks with file paths and line ranges. It indexes text files
   incrementally and skips vendor/generated directories, lockfiles and
