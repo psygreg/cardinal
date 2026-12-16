@@ -470,7 +470,9 @@ limits `subagent` to the Burst agents plus the `document-reviewer` and
 and the file guard; untrusted input still follows the quarantine protocol; the
 legacy `task` tool is refused), and it accepts a worker assignment with one or
 more paths (`burstWorkerAssignmentError` builds the missing-`Files:` refusal
-message). In `"strict"` mode it also refuses a broad `grep`, `glob` or
+message); the parsed `Files:` list is recorded against the child session ID
+returned by the completed `subagent` launch so later ownership checks survive
+the child's context compaction. In `"strict"` mode it also refuses a broad `grep`, `glob` or
 `semantic_search` (a `grep` whose path is a single file stays direct) and every
 `patch`. `read` of one named file, a targeted one-file `grep`, a direct
 `edit`/`write` for a specific correction, `shell` verification and the planning
@@ -504,13 +506,15 @@ signatures and naming contract up front, a unique `oldString` with surrounding
 context, skipping an edit whose `oldString` and `newString` are identical,
 re-reading and extending context instead of retrying a multiple-match error, and
 verifying after each edit that the change landed exactly once and was not
-duplicated. `registerBurstGuards` reads each worker's `Files:` list from the
-first user message of its child session, denies an `edit` to any path outside
-that list, and denies an edit whose path another live worker still owns;
+duplicated. `registerBurstGuards` reads each worker's `Files:` list from its
+child session and remembers launch and earlier transcript lists per child
+session so the assignment survives the child's own context compaction, falling
+back to the parent's `subagent` call when a resumed worker has no cached list;
+it denies an `edit` to any path outside that list, and denies an edit whose
+path another live worker still owns;
 `multiLimit` is enforced there too by refusing a launch of any kind — an
 explorer, a worker or a fetcher — while the cap is reached, and the
-one-worker-per-file rule remains a separate conflict rule that bounds writers. The `subagent` action itself is refused inside any Burst agent
-and from any child session, so a burst cannot nest or be launched by a subagent.
+one-worker-per-file rule remains a separate conflict rule that bounds writers. The `subagent` (and legacy `task`) action itself is refused inside any Burst agent — in particular a worker edits its `Files:` list directly instead of launching another worker — and from any child session, so a burst cannot nest or be launched by a subagent.
 If a host rejects agent registration, the failure is logged and Burst Mode stays
 off instead of breaking setup.
 

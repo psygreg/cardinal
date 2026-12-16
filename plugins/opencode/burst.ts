@@ -787,23 +787,105 @@ async function readBurstChildTranscript(
   return { text: text.join("\n"), failures };
 }
 
-/** Paths a worker owns, read from the assignment the host gave its session. */
+/** Keep worker ownership across child context compaction. */
+const WORKER_ASSIGNED_FILES_LIMIT = 512;
+const workerAssignedFilesBySession = new Map<string, Set<string>>();
+
+function rememberWorkerAssignedFiles(sessionID: string, files: ReadonlyArray<string>): void {
+  if (!sessionID || files.length === 0) return;
+  const owned = workerAssignedFilesBySession.get(sessionID) ?? new Set<string>();
+  for (const file of files) owned.add(file);
+  workerAssignedFilesBySession.delete(sessionID);
+  workerAssignedFilesBySession.set(sessionID, owned);
+  if (workerAssignedFilesBySession.size > WORKER_ASSIGNED_FILES_LIMIT) {
+    const oldest = workerAssignedFilesBySession.keys().next().value;
+    if (typeof oldest === "string") workerAssignedFilesBySession.delete(oldest);
+  }
+}
+
+function cachedWorkerAssignedFiles(sessionID: string): ReadonlyArray<string> {
+  return [...(workerAssignedFilesBySession.get(sessionID) ?? [])];
+}
+
+async function assignedFilesFromParentTranscript(ctx: BurstContext, sessionID: string): Promise<string[]> {
+  try {
+    const session = await ctx.session.get({ sessionID });
+    if (!session?.parentID) return [];
+    const messages = await ctx.session.context({ sessionID: session.parentID });
+    const assignments = new Set<string>();
+    for (const message of messages) {
+      if (message.type !== "assistant") continue;
+      for (const part of message.content) {
+        if (part.type !== "tool" || part.name !== "subagent") continue;
+        const state = (part as { state?: { input?: { prompt?: unknown } } }).state;
+        const prompt = state?.input?.prompt;
+        if (typeof prompt !== "string") continue;
+        if (!JSON.stringify(part).includes(sessionID)) continue;
+        for (const file of parseAssignedFiles(prompt)) assignments.add(file);
+      }
+    }
+    return [...assignments];
+  } catch {
+    return [];
+  }
+}
+
+/** Paths a worker owns, read from its assignment and remembered across compaction. */
 async function assignedFilesFromTranscript(
   ctx: BurstContext,
   sessionID: string,
 ): Promise<ReadonlyArray<string>> {
+  let fromTranscript: string[] = [];
   try {
     const messages = await ctx.session.context({ sessionID });
-    return parseAssignedFiles(
+    fromTranscript = parseAssignedFiles(
       messages
         .map((message) => (message.type === "user" ? message.text : ""))
         .filter(Boolean)
         .join("\n\n"),
     );
   } catch {
-    // An unreadable transcript fails closed for file ownership: no list, no edit.
-    return [];
+    // Fall back to files remembered from the launch or an earlier transcript read.
   }
+  rememberWorkerAssignedFiles(sessionID, fromTranscript);
+  if (cachedWorkerAssignedFiles(sessionID).length === 0) {
+    rememberWorkerAssignedFiles(sessionID, await assignedFilesFromParentTranscript(ctx, sessionID));
+  }
+  return cachedWorkerAssignedFiles(sessionID);
+}
+
+function burstChildSessionIDFromResult(result: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  const visit = (value: unknown): string | undefined => {
+    if (typeof value === "string") {
+      return /\bses_[0-9a-f]{12}[0-9A-Za-z]{14}\b/.exec(value)?.[0];
+    }
+    if (!value || typeof value !== "object" || seen.has(value)) return undefined;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        const found = visit(entry);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    }
+    const record = value as Record<string, unknown>;
+    for (const key of ["sessionID", "sessionId"]) {
+      const candidate = record[key];
+      if (typeof candidate === "string" && isFullBurstSessionID(candidate)) return candidate.trim();
+    }
+    for (const key of ["metadata", "content", "result", "output", "data"]) {
+      if (!(key in record)) continue;
+      const found = visit(record[key]);
+      if (found !== undefined) return found;
+    }
+    for (const entry of Object.values(record)) {
+      const found = visit(entry);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  return visit(result);
 }
 
 type BurstChildState = {
@@ -1245,6 +1327,18 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
     return session?.agent ?? undefined;
   };
 
+  // Cache warm-up: pre-compute the worker's assigned files so the permission
+  // evaluate hook can use the cached list instead of re-reading the transcript.
+  await ctx.tool.hook("execute.before", async (event) => {
+    try {
+      if (cachedWorkerAssignedFiles(event.sessionID).length > 0) return;
+      if ((await agentOf(event)) !== BURST_WORKER_AGENT) return;
+      await assignedFiles(event.sessionID);
+    } catch {
+      /* advisory */
+    }
+  });
+
   await ctx.permission.hook("evaluate", async (event) => {
     const agent = await agentOf(event);
     const burstAgent = isBurstAgent(agent) && (agent !== BURST_FETCHER_AGENT || config.fetcher === true);
@@ -1253,6 +1347,17 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
     // conversation may start one. Other subagent launches keep the host's
     // normal rules.
     if (event.action === "subagent") {
+      if (burstAgent) {
+        if (agent === BURST_WORKER_AGENT) {
+          event.effect = "deny";
+          event.message = `\`${BURST_WORKER_AGENT}\` cannot start other subagents. Edit the files under your \`Files:\` list directly with \`edit\`/\`write\` and report the check back to the main agent.`;
+        } else {
+          event.effect = "deny";
+          event.message = `\`${agent ?? "Burst agent"}\` cannot start other subagents. Finish your assignment directly and report back to the main agent.`;
+        }
+        return;
+      }
+      // Non-burst agent trying to start a Burst agent: only deny if target is a Burst agent.
       const targetsBurst = event.resources.some(
         (resource) =>
           resource === BURST_EXPLORE_AGENT ||
@@ -1260,14 +1365,9 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
           (resource === BURST_FETCHER_AGENT && config.fetcher === true),
       );
       if (!targetsBurst) return;
-      if (burstAgent) {
-        event.effect = "deny";
-        event.message = "Burst subagents cannot start other subagents; finish the assignment you were given.";
-        return;
-      }
       if (!(await isPrimarySession(event.sessionID))) {
         event.effect = "deny";
-        event.message = "Burst subagents are available only in a main conversation, not from a child session.";
+        event.message = "Burst subagents are available only in a main conversation, not from a child session. Finish your assignment directly and report back to the main agent.";
       }
       return;
     }
@@ -1298,7 +1398,7 @@ export async function registerBurstGuards(ctx: BurstContext, config: BurstConfig
     if (files.length === 0) {
       event.effect = "deny";
       event.message =
-        "Burst worker has no `Files:` list in its assignment. Report the needed change instead of editing, or ask the main agent to relaunch with the owned paths.";
+        "Burst worker has no `Files:` list in its assignment. Do not edit or spawn another subagent; report the needed change to the main agent, who must relaunch the worker with the owned paths.";
       return;
     }
     const outside = event.resources.find((resource) => !files.some((file) => pathMatches(resource, file)));
@@ -2035,10 +2135,10 @@ export interface BurstEnforcementOptions {
  * Under `strict` the hook refuses a broad search (unless `grep` names a file)
  * and a `patch` that can span files. Under `writes` only the `patch` refusal
  * applies. `off` leaves everything advisory. A file owned by a live worker is
- * refused in every mode so all writers never race. Burst children may launch
- * only the three Burst agents (explore, worker, fetcher) or a safety agent; anything else bypasses
- * the configured agents. The legacy `task` tool is always refused because it
- * cannot name a Burst agent.
+ * refused in every mode so all writers never race. Burst children may not
+ * launch any subagent, so a worker edits its given paths directly instead of
+ * nesting workers. The legacy `task` tool is always refused because it cannot
+ * name a Burst agent.
  */
 export async function registerBurstEnforcement(
   ctx: BurstContext,
@@ -2047,6 +2147,9 @@ export async function registerBurstEnforcement(
 ): Promise<void> {
   if (config.enforce === "off") return;
   const isPrimarySession = options.isPrimarySession ?? createPrimarySessionResolver(ctx);
+
+  const pendingWorkerAssignments = new Map<string, ReadonlyArray<string>>();
+  const PENDING_WORKER_ASSIGNMENTS_LIMIT = 128;
 
   const agentOf = async (event: { agent?: string; sessionID: string }): Promise<string | undefined> => {
     if (event.agent) return event.agent;
@@ -2077,9 +2180,16 @@ export async function registerBurstEnforcement(
     ) {
       return;
     }
-    if (options.eligible && !options.eligible(event.sessionID)) return;
-
     const agent = await agentOf(event);
+    if (isBurstAgent(agent) && (tool === "subagent" || tool === LEGACY_SUBAGENT_TOOL)) {
+      const burstName = agent ?? "Burst agent";
+      throw new Error(
+        agent === BURST_WORKER_AGENT
+          ? `[Burst Mode] \`${BURST_WORKER_AGENT}\` cannot start other subagents. Edit the files under your \`Files:\` list directly with \`edit\`/\`write\` and report the result to the main agent.`
+          : `[Burst Mode] \`${burstName}\` cannot start other subagents; finish the assignment you were given and report back to the main agent.`,
+      );
+    }
+    if (options.eligible && !options.eligible(event.sessionID)) return;
     if (isBurstAgent(agent) && (agent !== BURST_FETCHER_AGENT || config.fetcher === true)) return;
     if (!(await isPrimarySession(event.sessionID))) return;
 
@@ -2121,15 +2231,30 @@ export async function registerBurstEnforcement(
       );
     }
 
-    const input = event.input as { agent?: unknown; prompt?: unknown } | undefined;
+    const input = event.input as { agent?: unknown; prompt?: unknown; sessionID?: unknown } | undefined;
     const target = input?.agent;
     if (target === BURST_EXPLORE_AGENT) return;
     if (target === BURST_WORKER_AGENT) {
-      const rawFollowUp = (input as { sessionID?: unknown } | undefined)?.sessionID;
+      const rawFollowUp = input?.sessionID;
       const followUp = typeof rawFollowUp === "string" && rawFollowUp.trim().length > 0;
-      if (followUp) return; // A follow-up reuses the files recorded for the existing child.
-      const message = burstWorkerAssignmentError(typeof input?.prompt === "string" ? input.prompt : "");
+      const prompt = typeof input?.prompt === "string" ? input.prompt : "";
+      const promptFiles = parseAssignedFiles(prompt);
+      if (followUp) {
+        rememberWorkerAssignedFiles(rawFollowUp.trim(), promptFiles);
+        return; // A follow-up keeps the files already recorded for the child.
+      }
+      const message = burstWorkerAssignmentError(prompt);
       if (message !== null) throw new Error(message);
+      if (promptFiles.length > 0) {
+        const callID = String(event.id ?? "");
+        if (callID) {
+          pendingWorkerAssignments.set(callID, promptFiles);
+          if (pendingWorkerAssignments.size > PENDING_WORKER_ASSIGNMENTS_LIMIT) {
+            const oldest = pendingWorkerAssignments.keys().next().value;
+            if (typeof oldest === "string") pendingWorkerAssignments.delete(oldest);
+          }
+        }
+      }
       return;
     }
     if (target === BURST_FETCHER_AGENT) {
@@ -2146,6 +2271,18 @@ export async function registerBurstEnforcement(
         `\`${typeof target === "string" ? target : "that agent"}\` would bypass the configured Burst agents. ` +
         "Prefer the explorer for read-only investigation and the worker for file changes; a worker accepts one file, and you may still correct a specific detail directly.",
     );
+  });
+
+  await ctx.tool.hook("execute.after", (event) => {
+    if (event.tool !== "subagent") return;
+    const key = String(event.id ?? "");
+    const files = pendingWorkerAssignments.get(key);
+    if (files === undefined) return;
+    pendingWorkerAssignments.delete(key);
+    if (event.status !== "completed") return;
+    const result = (event as { result?: unknown }).result;
+    const childID = burstChildSessionIDFromResult(result);
+    if (childID !== undefined) rememberWorkerAssignedFiles(childID, files);
   });
 }
 
