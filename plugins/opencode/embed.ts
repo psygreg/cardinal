@@ -3762,11 +3762,12 @@ export function scheduleUserMemoryCapture(
 // accumulates for the whole task and is replaced only when a different session
 // takes ownership of the file.
 //
-// The embeddings model is used in two places: the digest pass selects the
-// sentences worth keeping from a batch of reasoning, and the duplicate gate
-// compares a candidate with the stored plan/findings so repeated observations
-// do not accumulate. Both fail closed for the cache (nothing dirty is written)
-// and fail open for the session (the reminder and plan tools keep working).
+// The lexical selector keeps finding-shaped sentences, then the embeddings model
+// rates each candidate against concrete keep/drop exemplars: planning, tool
+// narration and status chatter are rejected before the cache is written. A
+// second embedding gate compares survivors with the stored plan/findings so
+// repeated observations do not accumulate. Both gates fail open for the cache
+// (an outage cannot discard findings), and the session always keeps working.
 
 export const SHORT_TERM_FILENAME = "SHORTTERM.md";
 export const SHORT_TERM_IGNORE_ENTRY = ".ai/SHORTTERM.md";
@@ -3816,6 +3817,242 @@ export const SHORT_TERM_CAPTURE_MAX_CHARS = 12_000;
 // the messages actually consumed are retired from the queue.
 export const SHORT_TERM_CAPTURE_BATCH_MESSAGES = 4;
 export const SHORT_TERM_CAPTURE_BATCH_CHARS = 8_000;
+// Keep categories describe evidence the agent established; drop categories
+// describe the work of producing that evidence. Scores are deliberately strict:
+// a marginal resemblance to a planning line must not evict a repository fact.
+export const SHORT_TERM_RELEVANCE_MIN_SCORE = 0.55;
+export const SHORT_TERM_RELEVANCE_MIN_MARGIN = 0.015;
+
+export const SHORT_TERM_FINDING_CATEGORIES: Record<string, MemoryDurabilityCategory> = {
+  repository_fact: {
+    keep: true,
+    examples: [
+      "The cache lives at .ai/SHORTTERM.md and holds the plan, decisions and findings for one task.",
+      "SHORT_TERM_MAX_FINDINGS_PER_PASS caps one reasoning batch at 24 findings.",
+      "Creating the short-term cache adds .ai/SHORTTERM.md to the repository .gitignore.",
+      "cardinal_reminder reads back both the findings and the user decisions from the cache.",
+      "SHORTTERM.md is local state and is never committed with the repository.",
+      "The short-term memory switch is the embeddings.shortTerm config key.",
+      "The cache file uses ## Plan and ## Findings sections under an owner marker.",
+      "A new session ID makes the plugin replace the existing short-term cache.",
+      "Each stored goal has text, a status and an optional note.",
+      "The plugin keeps short-term findings for the whole task instead of clearing them on completion.",
+    ],
+  },
+  function_chain: {
+    keep: true,
+    examples: [
+      "buildBurstNote is defined in burst.ts and registerBurstNote pushes it into event.system on every context hook.",
+      "captureShortTermFindings calls selectShortTermFindingLines before passing facts to appendShortTermFindings.",
+      "runShortTermCapture drains queued reasoning and invokes captureShortTermFindings for each batch.",
+      "queueMemoryWrite serializes every writeShortTermPlan and appendShortTermFindings call.",
+      "parseShortTermSnapshot reads the owner marker before splitting the Plan and Findings sections.",
+      "ensureShortTermMemoryLocked migrates the header before returning the snapshot to its caller.",
+      "cardinal_plan calls writeShortTermPlan, which preserves statuses for unchanged goals.",
+      "filterDuplicateShortTermFacts embeds candidates and references in one batched embed call.",
+      "captureShortTermPlanFromThought derives goals from the thought passed to the confidence check.",
+      "formatShortTermPlan builds the checklist that the plan tools return to the agent.",
+    ],
+  },
+  external_fact: {
+    keep: true,
+    examples: [
+      "The System One endpoint is called at <baseURL>/systemone with { model, state, questions }.",
+      "OpenCode V2 rebuilds the message list from the session store on every model call.",
+      "OpenCode exposes experimental hooks for chat.message and experimental.idle.",
+      "OpenRouter serves typed decision questions at /api/alpha/decisions.",
+      "The embeddings endpoint accepts POST /embeddings with a model and an input array.",
+      "OpenCode Go advertises qwen3-embedding-8b as its cheapest embeddings model.",
+      "The classifier returns choice grades for coverage and quality alongside a verdict.",
+      "Subagent child sessions receive neither the workflow note nor the confidence tool.",
+      "The host prefixes MCP tool ids with the server name when registering tools.",
+      "Local llama.cpp exposes /models so the plugin can read a reported context length.",
+    ],
+  },
+  root_cause: {
+    keep: true,
+    examples: [
+      "The stale goals appeared because cardinal_plan reset every status to pending on each call.",
+      "The first pass lost older findings because joined reasoning was truncated to its newest text.",
+      "Compaction had to run on every call because the host rebuilds the message list each time.",
+      "The cache filled up quickly because short findings were packed densely under a character budget.",
+      "The check loop continued because repeated draft calls each spent a fresh budget.",
+      "Paraphrases entered the cache because the duplicate score threshold was too high.",
+      "A follow-up redid the plan check because the request key reset without carrying verdicts.",
+      "The classifier stayed silent because a failed primary model was skipped with a short circuit.",
+      "Old reasoning leaked into the file because the stale owner's capture queue was never cleared.",
+      "The reminder missed a decision because the answer was appended behind an unfinished write.",
+    ],
+  },
+  constraint: {
+    keep: true,
+    examples: [
+      "Burst workers may edit only the paths listed under Files in their assignment.",
+      "Workers must never stage, commit or push their changes.",
+      "No Burst subagent may call shell; workers write through edit and write only.",
+      "Never place a literal secret in the config; use an {env:NAME} reference.",
+      "Documentation-only work is never promoted to the Code workflow.",
+      "Only the main conversation is held to the confidence check sequence.",
+      "The short-term cache must never be committed; .gitignore excludes it explicitly.",
+      "Embeddings outages fail open for short-term capture so queued reasoning is not lost.",
+      "A short-term finding must be a self-contained claim, not an instruction or status line.",
+      "Changed goals start pending unless their normalized text matches an existing goal.",
+    ],
+  },
+  planning: {
+    keep: false,
+    examples: [
+      "We need understand burst.ts note/guidance.",
+      "We can do check_confidence now with plan.",
+      "I should read the short-term section before choosing where to insert the constants.",
+      "Let me check the existing regex block before editing the filter.",
+      "Next I will wire the relevance gate into captureShortTermFindings.",
+      "We need a narrower scoped assignment for the next burst of work.",
+      "Better to update the plan comment after the code lands.",
+      "It likely distills reasoning blocks via plugin sampling assistant reasoning.",
+      "I plan to inspect the plan helpers once the filtering change is in.",
+      "Should we call check_confidence after the edits?",
+      "Maybe the culprit is the duplicate gate; could be the ranking step instead.",
+      "Probably best to revisit the score threshold after the first test run.",
+    ],
+  },
+  tool_narration: {
+    keep: false,
+    examples: [
+      "Use read directory listing.",
+      "Also find burst.ts and guidance mentioning subagents.",
+      "Now launch burst-explore to find guidance in burst.ts, README and SKILL.",
+      "We already have line references from the explorer.",
+      "Use shell git diff to inspect the outstanding changes.",
+      "Call burst_wait until the workers report their diffs.",
+      "Launch one or two explorers in parallel for the remaining checks.",
+      "Grep the plugin directory for shortTermFindingNoiseReason before editing.",
+      "Open the test file and read the assertions for the short-term section.",
+      "Run bun run check after the worker reports the edits.",
+      "Inspect the regex block with read before patching the declarations.",
+      "Use semantic_search on the plan helpers instead of reading the whole file.",
+    ],
+  },
+  task_meta: {
+    keep: false,
+    examples: [
+      "The task: instruct agent to always prefer deploying more subagents.",
+      "The user asked for a relevance gate on short-term findings.",
+      "This request concerns planner narration leaking into SHORTTERM.md.",
+      "The assignment lists four required changes for the short-term section.",
+      "The requirements say to keep comments short and purposeful.",
+      "Existing architecture separates provider, decision, embed and index modules.",
+      "The issue describes noisy lines polluting the short-term cache.",
+      "Guidance says the main agent owns verification because workers lack shell.",
+      "Our scope is plugins/opencode/embed.ts only.",
+      "The user's request emphasizes preserving question decisions.",
+      "This task mentions plan status handling as a secondary concern.",
+      "Problem 3 asks for a plan summary in the reminder.",
+    ],
+  },
+  progress: {
+    keep: false,
+    examples: [
+      "Explorer reported that the short-term section begins around line 3757.",
+      "Worker finished the first pass and moved on to the regex checks.",
+      "All tests pass after the latest round of edits.",
+      "Diff ready for the main session to review.",
+      "Now wait on burst-explore before starting the next patch.",
+      "Big but manageable given the contract supplied by the main agent.",
+      "Two subagents finished; the third one is still running.",
+      "The plan is drafted and ready for confidence review.",
+      "Status: implementation partly complete, with one helper remaining.",
+      "The main session will run bun run check once the files land.",
+      "Almost done with the deterministic filter now.",
+    ],
+  },
+  speculation: {
+    keep: false,
+    examples: [
+      "This is a good approach for cleaning the thought cache.",
+      "Wow, the cache accumulated dozens of irrelevant planning lines.",
+      "I wonder whether the duplicate gate also drops substantive facts.",
+      "This looks likely to solve the problem without affecting question decisions.",
+      "Perhaps the score threshold should be higher.",
+      "It seems the agent never marks goals done after finishing.",
+      "Not sure if the new requirement reaches the optimizer.",
+      "That could be the real reason the plan went stale.",
+      "May be worth revisiting once the tests pass.",
+      "Unclear whether the reporter checked the current branch.",
+    ],
+  },
+};
+
+interface ShortTermFindingExemplar {
+  category: string;
+  text: string;
+}
+
+const SHORT_TERM_FINDING_EXEMPLARS: ShortTermFindingExemplar[] = Object.entries(
+  SHORT_TERM_FINDING_CATEGORIES,
+).flatMap(([category, definition]) => definition.examples.map((text) => ({ category, text })));
+
+export function shortTermFindingEmbeddingTexts(): string[] {
+  return SHORT_TERM_FINDING_EXEMPLARS.map((entry) => entry.text);
+}
+
+// Keeps only findings that resemble a concrete keep category more than every
+// drop category. An unavailable endpoint returns the input unchanged: losing a
+// substantive finding is worse than admitting an occasional chatty line.
+export async function filterShortTermFindingRelevance(
+  client: EmbeddingClient,
+  facts: string[],
+): Promise<string[]> {
+  if (facts.length === 0) return [];
+  const exemplarCount = SHORT_TERM_FINDING_EXEMPLARS.length;
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed([...shortTermFindingEmbeddingTexts(), ...facts], {
+      stable: (_text, index) => index < exemplarCount,
+      task: "classification",
+    });
+  } catch {
+    return facts;
+  }
+  if (
+    vectors.length !== exemplarCount + facts.length ||
+    vectors.some((vector) => !vector || vector.length === 0)
+  ) {
+    return facts;
+  }
+
+  const perCategory = new Map<string, number[]>();
+  SHORT_TERM_FINDING_EXEMPLARS.forEach((entry, index) => {
+    const indexes = perCategory.get(entry.category) ?? [];
+    indexes.push(index);
+    perCategory.set(entry.category, indexes);
+  });
+
+  return facts.filter((_fact, factIndex) => {
+    const vector = vectors[exemplarCount + factIndex] as number[];
+    const ranked = [...perCategory.entries()]
+      .map(([category, indexes]) => {
+        const similarities = indexes
+          .map((index) => {
+            const exemplar = vectors[index];
+            return exemplar ? cosineSimilarity(vector, exemplar) : -1;
+          })
+          .sort((left, right) => right - left)
+          .slice(0, 2);
+        return {
+          keep: SHORT_TERM_FINDING_CATEGORIES[category].keep,
+          score: similarities.reduce((sum, value) => sum + value, 0) / Math.max(1, similarities.length),
+        };
+      })
+      .sort((left, right) => right.score - left.score);
+    const bestKeep = ranked.find((entry) => entry.keep)?.score ?? 0;
+    const bestDrop = ranked.find((entry) => !entry.keep)?.score ?? 0;
+    return (
+      bestKeep >= SHORT_TERM_RELEVANCE_MIN_SCORE &&
+      bestKeep - bestDrop >= SHORT_TERM_RELEVANCE_MIN_MARGIN
+    );
+  });
+}
 
 export type ShortTermGoalStatus = "pending" | "in-progress" | "done" | "blocked";
 
@@ -4137,6 +4374,8 @@ export function normalizeShortTermGoals(input: unknown): string[] {
   return goals;
 }
 
+// Explicit approval replaces the draft, but a goal whose normalized text is
+// unchanged keeps its status and note so completed work is not reopened.
 export async function writeShortTermPlan(
   root: string | undefined,
   sessionID: string,
@@ -4150,9 +4389,14 @@ export async function writeShortTermPlan(
     return await queueMemoryWrite(shortTermFileOf(root), async () => {
       const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
       if (!snapshot) return undefined;
+      const previous = new Map(snapshot.goals.map((goal) => [normalizeMemoryLine(goal.text), goal]));
+      const merged: ShortTermGoal[] = goals.map((text) => {
+        const prior = previous.get(normalizeMemoryLine(text));
+        return prior ? { text, status: prior.status, note: prior.note } : { text, status: "pending" as const };
+      });
       const next: ShortTermSnapshot = {
         ...snapshot,
-        goals: goals.map((text) => ({ text, status: "pending" as const })),
+        goals: merged,
         planDraft: false,
       };
       await writeShortTermSnapshot(root, next);
@@ -4168,8 +4412,9 @@ export async function writeShortTermPlan(
 // sees. Recording it here means the task memory works even when the model never
 // calls `cardinal_plan`; an explicit later call still replaces this draft with
 // the user-approved goals. Numbered or bulleted lines are split into goals;
-// otherwise sentences (or a single line) become the goals. An approved plan and
-// any recorded progress or notes are never overwritten by this capture.
+// otherwise sentences (or a single line) become the goals. A draft with pending
+// goals and no notes, or a fully done plan from an earlier prompt, may be
+// replaced; an approved plan still tracking work is never overwritten.
 export async function captureShortTermPlanFromThought(
   root: string | undefined,
   sessionID: string,
@@ -4183,8 +4428,10 @@ export async function captureShortTermPlanFromThought(
     return await queueMemoryWrite(shortTermFileOf(root), async () => {
       const snapshot = await ensureShortTermMemoryLocked(root, sessionID, task);
       if (!snapshot) return undefined;
+      const completed = snapshot.goals.length > 0 && snapshot.goals.every((goal) => goal.status === "done");
       if (
         snapshot.goals.length > 0 &&
+        !completed &&
         (!snapshot.planDraft ||
           snapshot.goals.some((goal) => goal.status !== "pending" || Boolean(goal.note)))
       ) {
@@ -4417,21 +4664,34 @@ export async function appendShortTermFindings(
 }
 
 // A short-term finding is a self-contained observation, root cause, decision or
-// constraint the agent established. Unlike durable project memory, the thought
-// cache is allowed to hold session state: "I found ..." and "The culprit is
-// ..." are exactly what the next step needs. Only shapes that cannot be a
-// finding (future action narration, status updates, questions, command output,
-// code) are rejected.
+// constraint the agent established. Planning, tool narration, task commentary
+// and guesses describe the work instead and are rejected before embedding.
 const SHORT_TERM_FUTURE_INTENT_RE =
-  /\b(?:i'll|i will|i'm going to|i am going to|let me|let's|let us|we'll|we will|next i|then i|now let)\b/i;
+  /\b(?:i'll|i will|i'm going to|i am going to|let me|let's|let us|we'll|we will|next i|then i|now let|i\s+(?:should|need|can|could|have to|want|plan)|we\s+(?:should|need|can|could|must|have to|want|plan|already|have)|need to|needs to)\b/i;
+const SHORT_TERM_PLANNING_OPEN_RE =
+  /^(?:need|needs|should|could|would|can|will|must|may|might|maybe|perhaps|likely|probably|better|also|then|now|next|but|so|and|or|given|since|avoid|still|just|per|use|call|read|launch|run|check|inspect|find|search|open|edit|write|split|mark|record|wait|ask|verify|test|confirm|review|remove|delete|update|add|create|try|consider|not necessary|what about|how about)\b/i;
 const SHORT_TERM_STATUS_RE =
   /\b(?:staged|uncommitted|not committed|all tests pass|tests pass|the build passes|build passes|cargo check passes|type check passes)\b|^(?:done|fixed|implemented|updated|added|removed|renamed|patched|confirmed|verified|restored|staged|completed|finished|almost there|just one)\b/i;
+const SHORT_TERM_TASK_META_RE =
+  /\b(?:the task|this task|the request|this request|user request|user's request|key user|user wants|user asked|(?:requirements?|guidance|instructions?|it|the docs?|docs|architecture)\s+(?:say|says|tell|tells)|burst mode says|existing architecture|user issue|issue\s+\d+|problem\s+\d+)\b/i;
+const SHORT_TERM_SPECULATION_RE =
+  /\b(?:maybe|perhaps|probably|likely|possibly|might be|could be|may be|unclear|not sure|i think|we think|it seems|seems like|i wonder|wonder whether)\b/i;
+const SHORT_TERM_TOOL_ACTION_RE =
+  /\b(?:launch|call|use|using|read|run|inspect|check|open|search|grep|wait on|find|split|record|mark|review|verify)\s+(?:(?:the|a|an|our|your|their|this|that|one|two|both|several)\s+)?(?:explorers?|workers?|fetchers?|subagents?|read|grep|glob|shell|tools?|cardinal_[\w-]+|burst[\w-]+|systemone_[\w-]+|check_confidence|directory|files?|lines?|ranges?|parallel|same turn|guidance|code|tests?|diff|commands?)\b/i;
+const SHORT_TERM_PROCESS_LABEL_RE =
+  /^(?:explorer|worker|fetcher|agent|subagent|task|workflow|plan|writes?|reads?|web|launch|wait|issue|problem|exact(?: phrase)?|potential concern|status|note|requirement|key user)\s*:/i;
+const SHORT_TERM_AGENT_START_RE =
+  /^(?:explorer|worker|fetcher|agent|subagent|the main session|main session)\b|^line\s+\d+\b/i;
+const SHORT_TERM_FILLER_START_RE =
+  /^(?:wow|ok(?:ay)?|yes|no|well|hmm|great|good|fine|sure|right|alright|anyway|basically|actually|wait)\b/i;
+const SHORT_TERM_VAGUE_PRONOUN_RE =
+  /^(?:it|that|these|those|they|there|here)\b|^this\b(?!\s+(?:project|repo|repository|module|file|function|plugin|tool|schema|contract|behavior|rule|change|endpoint|option|config|prompt|note|plan|task|feature|component|cache|classifier|embedding|model|hook|handler|server|client|service|pipeline|process|filter|table|map|set|array|object|response|request)\b)/i;
 const SHORT_TERM_FINDING_CUE_RE =
   /\b(?:root cause|because|since|therefore|so that|caused by|causes?|fails?|error|bug|issue|fix|patch|decided|decision|chose|instead of|must|should|requires?|depends? on|contract|schema|api|defaults?|missing|breaks?|evicts?|truncat\w*|caps?)\b/i;
 const SHORT_TERM_IMPERATIVE_RE =
-  /^(?:run|execute|check|read|open|inspect|verify|test|build|install|call|try|look|search|grep|list|show|print|write|edit|apply|commit|stage|revert|delete|remove)\b/i;
+  /^(?:run|execute|check|read|open|inspect|verify|test|build|install|call|try|look|search|grep|list|show|print|write|edit|apply|commit|stage|revert|delete|remove|use|using|launch|find|update|add|create|mark|record|review|confirm|split|wait|consider)\b/i;
 
-function shortTermFindingNoiseReason(value: string): string | null {
+export function shortTermFindingNoiseReason(value: string): string | null {
   const text = stripMemoryMarkup(value).replace(/^(?:(?:[-*+]|\d+[.)])\s+)+/, "").trim();
   if (!text || text.length < 24) return "too short";
   if (text.length > SHORT_TERM_MAX_FINDING_CHARS * 2) return "too long";
@@ -4439,6 +4699,13 @@ function shortTermFindingNoiseReason(value: string): string | null {
   if (SHORT_TERM_FUTURE_INTENT_RE.test(text)) return "future intent";
   if (SHORT_TERM_STATUS_RE.test(text)) return "status update";
   if (/\?\s*$/.test(text)) return "question";
+  if (SHORT_TERM_PLANNING_OPEN_RE.test(text)) return "planning opener";
+  if (SHORT_TERM_TASK_META_RE.test(text)) return "task commentary";
+  if (SHORT_TERM_SPECULATION_RE.test(text)) return "speculation";
+  if (SHORT_TERM_TOOL_ACTION_RE.test(text)) return "tool narration";
+  if (SHORT_TERM_PROCESS_LABEL_RE.test(text) || SHORT_TERM_AGENT_START_RE.test(text)) return "process narration";
+  if (SHORT_TERM_FILLER_START_RE.test(text)) return "filler";
+  if (SHORT_TERM_VAGUE_PRONOUN_RE.test(text)) return "vague reference";
   if (SHORT_TERM_IMPERATIVE_RE.test(text) && !/\b(?:because|since|so that|otherwise)\b/i.test(text)) {
     return "instruction";
   }
@@ -4490,9 +4757,11 @@ export function selectShortTermFindingLines(reasoningText: string): string[] {
     .map((candidate) => candidate.text);
 }
 
-// Extract the findings a reasoning block established. Unlike the durable-memory
-// gate, this keeps first-person observations and root-cause statements; the
-// embedding duplicate filter in appendShortTermFindings decides what is new.
+// Extract the substantive findings a reasoning block established: repository
+// facts, call chains, causal claims and constraints, not the agent's planning
+// or tool narration. Only reasoning goes through this relevance gate; question
+// decisions are appended directly. The duplicate filter still decides what is
+// new, and it fails open like the relevance gate.
 export async function captureShortTermFindings(
   client: EmbeddingClient,
   root: string | undefined,
@@ -4508,7 +4777,9 @@ export async function captureShortTermFindings(
       : reasoningText,
   );
   if (facts.length === 0) return { written: 0, answered: true };
-  return appendShortTermFindings(client, root, sessionID, task, facts, shouldWrite);
+  const relevant = await filterShortTermFindingRelevance(client, facts);
+  if (relevant.length === 0) return { written: 0, answered: true };
+  return appendShortTermFindings(client, root, sessionID, task, relevant, shouldWrite);
 }
 
 export interface ShortTermCaptureState {
@@ -4952,6 +5223,27 @@ export function scheduleShortTermCapture(
   void runShortTermCapture(sessionID);
 }
 
+export function shortTermPlanSummary(snapshot: ShortTermSnapshot): string {
+  const total = snapshot.goals.length;
+  if (total === 0) return "";
+  const statusLabel = (status: ShortTermGoalStatus): string =>
+    status === "in-progress" ? "in progress" : status;
+  const done = snapshot.goals.filter((goal) => goal.status === "done").length;
+  if (done === total) {
+    return `Plan status: all ${total} ${total === 1 ? "goal" : "goals"} are marked done; do not redo or re-review them unless the user asks for changes.`;
+  }
+  const open = snapshot.goals
+    .map((goal, index) => ({ goal, index }))
+    .filter(({ goal }) => goal.status !== "done")
+    .slice(0, 8)
+    .map(({ goal, index }) => {
+      const clipped = goal.text.length > 100 ? `${goal.text.slice(0, 99).trimEnd()}…` : goal.text;
+      return `${index + 1}.[${statusLabel(goal.status)}] ${clipped}`;
+    });
+  const extra = total - done - open.length;
+  return `Plan status (${done}/${total} done): ${open.join("; ")}${extra > 0 ? ` (+${extra} more)` : ""}. Mark a finished goal done with cardinal_progress immediately; do not redo goals already marked done.`;
+}
+
 export function formatShortTermPlan(snapshot: ShortTermSnapshot): string {
   const statusLabel = (status: ShortTermGoalStatus): string =>
     status === "in-progress" ? "in progress" : status;
@@ -4968,11 +5260,17 @@ export function formatShortTermPlan(snapshot: ShortTermSnapshot): string {
     lines.push(
       "Call cardinal_progress as soon as a goal starts (in-progress) and again when it finishes (done), before starting the next step; never batch the updates at the end.",
     );
+    lines.push(
+      "Do not redo or re-review goals already marked done. On a new user prompt, update this plan for the new request before running the fresh confidence checks.",
+    );
     if (
       snapshot.goals.some((goal) => goal.status === "pending") &&
       !snapshot.goals.some((goal) => goal.status === "in-progress")
     ) {
       lines.push("No goal is marked in progress. Mark the goal you are working on before continuing.");
+    }
+    if (snapshot.goals.every((goal) => goal.status === "done")) {
+      lines.push("All goals are marked done. Do not redo them; update the plan when a new prompt adds work.");
     }
   }
   return lines.join("\n");

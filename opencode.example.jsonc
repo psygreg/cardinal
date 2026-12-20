@@ -182,10 +182,16 @@
     //   memoryPrune (true; remove facts an explicit cardinal_remember
     //   supersedes, confirmed by update or negation language)
     //   shortTerm (true): per-task .ai/SHORTTERM.md thought cache for General,
-    //   Documentation and Code conversations. Reasoning-block findings and question-tool
-    //   answers are distilled and deduplicated, the plan from the confidence
-    //   check is captured automatically, and the cache persists for the whole
-    //   session instead of being wiped on completion; inert without a .ai/
+    //   Documentation and Code conversations. Reasoning-block findings are filtered
+    //   for substantive task facts (repository facts, function chains, external
+    //   facts, root causes, constraints) by an expanded noise filter plus an embedding
+    //   nearest-category relevance gate (fails open to the lexically kept lines) and a
+    //   duplicate filter; planning, tool narration, task meta, progress and
+    //   speculation are rejected. Question-tool answers are kept as decisions, the
+    //   plan from the confidence check is captured automatically and its current
+    //   status travels in the per-call reminder note; goal statuses are preserved and advanced
+    //   with cardinal_progress as work starts and finishes, and the cache persists
+    //   for the whole session instead of being wiped on completion; inert without a .ai/
     //   directory; the plugin adds it to the repository's .gitignore
     //   userMemory (true), userMemoryPath (default: USER_CARDINAL.md in the
     //   system Documents directory; a directory gets /USER_CARDINAL.md

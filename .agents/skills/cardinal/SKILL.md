@@ -379,11 +379,14 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   whether to keep going (two more attempts) or stop and summarize; a stop
   refuses further checks and the model reports what was accomplished and
   what remains. Plans and drafts are not final deliveries and never open the
-  gate; their check behavior is unchanged. A follow-up prompt is not a fresh
-  check round: the request key and budget reset, but completed plan/draft
-  verdicts and stages are carried forward, so a user follow-up after an
-  approved and executed plan does not redo the plan or draft checks; only the
-  final tied to the old deliverable is dropped and rechecked. Typed `choice`
+  gate; their check behavior is unchanged. Every new user prompt starts its own
+  plan → draft → final sequence: the request key, budget, completed stages,
+  stored verdicts and final gate all reset, so no verdict or stage carries over
+  from an earlier prompt. Only tool continuations within the same prompt share
+  state, so a follow-up cannot skip plan or draft checks or re-review the
+  previous turn's finished work; stage notes tell the agent to start a fresh
+  plan for the current prompt and not redo earlier finished work unless asked.
+  Typed `choice`
   questions grade
   coverage (complete/partial/missing) and quality (sound/weak/flawed for plans;
   strong/usable/weak for drafts and finals), while `noul` questions add
@@ -446,20 +449,31 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
   General, Documentation or Code conversation keeps a `.ai/SHORTTERM.md` thought cache
-  for the current task. Findings are extracted from the agent's reasoning
-  blocks and accumulate for the whole task up to a 512,000-character budget
+  for the current task. Only substantive findings are extracted from the
+  agent's reasoning blocks — repository facts, function structures and call
+  chains, web-fetched information, root causes and constraints — and accumulate
+  for the whole task up to a 512,000-character budget
   (oldest dropped first only when exceeded), with a 1,000-finding cap as a
-  safety valve, and restatements filtered
-  lexically and by embedding similarity so distinct findings survive. Answers
+  safety valve. An expanded lexical filter plus an embedding nearest-category
+  relevance gate reject planning, tool-choice and process narration, task
+  restatement and meta-commentary, progress reports, speculation and status
+  chatter; near-duplicates are still filtered lexically and by embedding
+  similarity, while genuinely distinct findings survive. When embeddings are
+  unavailable the gate fails open to the lexical result, so an outage never
+  loses an established fact. Answers
   to the agent's `question` tool are stored as user decisions, and the plan
-  submitted to the confidence check is captured automatically; the agent
-  revisits the findings and user decisions through `cardinal_reminder`,
-  replaces the captured plan with `cardinal_plan` after approval, and tracks
-  goal status with `cardinal_progress`. The plan tools return only the updated
-  plan checklist, never the findings, and their text tells the agent to call
-  `cardinal_progress` as soon as a goal starts and again when it finishes, before
-  the next step and never in a batch at the end, and warns when no goal is in
-  progress. The cache persists for the whole session instead of being wiped on
+  submitted to the confidence check is captured automatically; a newly
+  captured plan can replace a completed plan on a new prompt. The per-call
+  reminder note includes a compact current-plan status, while the agent
+  revisits findings and user decisions through `cardinal_reminder`,
+  replaces the captured plan with `cardinal_plan` once per plan change — not
+  once per assignment — with matching goals keeping their status and note,
+  and tracks goal status with `cardinal_progress`, marking a goal in-progress
+  as soon as it starts and done immediately at finish. Done goals must not be
+  redone or re-reviewed. The plan tools return only the updated
+  plan checklist, never the findings; their text calls for immediate
+  start/finish tracking, before the next step and never in a batch at the end,
+  and warns when no goal is in progress or all goals are done. The cache persists for the whole session instead of being wiped on
   completion. It is local state and is never committed: the plugin adds
   `.ai/SHORTTERM.md` to the repository's `.gitignore` when it creates the cache,
   while durable project knowledge belongs in `.ai/LONGTERM.md`.

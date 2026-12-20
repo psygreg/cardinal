@@ -504,15 +504,19 @@ export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boo
   return type === "general" || type === "documentation" || type === "code";
 }
 
-export function buildShortTermMemoryNote(noGoalInProgress = false): string {
+export function buildShortTermMemoryNote(planSummary = "", noGoalInProgress = false): string {
   const note =
     `[Short-term task memory] This task has a short-term memory file, .ai/SHORTTERM.md, that persists across tool calls and turns for the whole task. ` +
     `Call ${SHORT_TERM_REMINDER_TOOL} to revisit the recorded findings and user decisions before extending the work, or after a long run of tool calls; ${SHORT_TERM_PLAN_TOOL} and ${SHORT_TERM_PROGRESS_TOOL} return the current plan. ` +
-    `The plan you submit to the confidence check is captured automatically; after the user approves or changes it, record the final goals with ${SHORT_TERM_PLAN_TOOL} and track each one with ${SHORT_TERM_PROGRESS_TOOL} the moment it starts (in-progress) and the moment it finishes (done), before starting the next step; never batch the updates at the end. ` +
+    `The plan you submit to the confidence check is captured automatically; after the user approves or changes it, record the final goals with ${SHORT_TERM_PLAN_TOOL} (call it once per plan change, not per subagent assignment; goals with identical text keep their recorded status and note). ` +
+    `Call ${SHORT_TERM_PROGRESS_TOOL} the moment each goal starts (in-progress) and again the moment it finishes (done), before starting the next step; never batch the updates at the end or leave a finished goal pending or in-progress. ` +
+    `A new user prompt starts a fresh plan, draft and final confidence cycle for that prompt; update the plan for the new request and do not redo or re-review goals already marked done. ` +
     `Put durable, project-wide knowledge in .ai/LONGTERM.md (cardinal_remember), not here.`;
+  const trimmedSummary = planSummary.trim();
+  const withPlan = trimmedSummary ? `${note} ${trimmedSummary}` : note;
   return noGoalInProgress
-    ? `${note} No goal is marked in progress: call ${SHORT_TERM_PROGRESS_TOOL} with the goal you are starting before the next step.`
-    : note;
+    ? `${withPlan} No goal is marked in progress: call ${SHORT_TERM_PROGRESS_TOOL} with the goal you are starting before the next step.`
+    : withPlan;
 }
 
 // Messages whose content is entirely structural: tool results (role "tool"),
@@ -3526,35 +3530,18 @@ export function createConfidenceRequestState(promptKey: string): ConfidenceReque
   };
 }
 
-// A new user prompt starts a new request budget, but it does not invalidate a
-// plan and draft this task already checked. Replacing the state wholesale sent
-// an approved, executed plan back to the plan stage on every follow-up. Carry
-// the completed plan/draft stages and their stored verdicts forward, and drop
-// only the final: it is tied to the previous deliverable, so a new prompt asks
-// for a new final instead of repeating plan or draft.
+// Each new user prompt is a fresh request and must run its own plan, draft and
+// final sequence against the current prompt. Preserving an earlier prompt's
+// stages and verdicts skipped plan/draft and left the model rechecking or
+// reviewing the previous turn's work instead of handling the new request. A
+// repeated key means the same prompt continues through tool calls, so it keeps
+// its state.
 export function resumeConfidenceRequestState(
   previous: ConfidenceRequestState,
   promptKey: string,
 ): ConfidenceRequestState {
   if (previous.promptKey === promptKey) return previous;
-  const completed = new Set(previous.completed);
-  completed.delete("final");
-  const lastByKind = new Map<ConfidenceWorkKind, string>();
-  for (const kind of completed) {
-    const summary = previous.lastByKind.get(kind);
-    if (summary !== undefined) lastByKind.set(kind, summary);
-  }
-  return {
-    promptKey,
-    count: 0,
-    completed,
-    lastByKind,
-    finalGate: "open",
-    finalAccepted: false,
-    finalFails: 0,
-    finalWorkKey: "",
-    grantedChecks: 0,
-  };
+  return createConfidenceRequestState(promptKey);
 }
 
 export function nextConfidenceStage(completed: Iterable<ConfidenceWorkKind>): ConfidenceStage {
@@ -3595,11 +3582,11 @@ function confidenceWorkKey(thought: string): string {
 export function buildConfidenceStageNote(stage: ConfidenceWorkKind): string {
   switch (stage) {
     case "plan":
-      return `[Confidence check - plan] Before you start editing, running commands, or otherwise acting on this request, call the ${CONFIDENCE_TOOL} tool with kind="plan" and your intended approach in the "thought" argument. Do not commit to an approach until the check returns; follow its verdict.`;
+      return `[Confidence check - plan] Start a fresh plan for the current user prompt; do not re-plan or redo work that an earlier prompt already finished unless this request asks for it. Before you start editing, running commands, or otherwise acting on this request, call the ${CONFIDENCE_TOOL} tool with kind="plan" and your intended approach in the "thought" argument. Do not commit to an approach until the check returns; follow its verdict.`;
     case "draft":
-      return `[Confidence check - draft] The plan is checked. Before you finalize or extend your current work, call the ${CONFIDENCE_TOOL} tool with kind="draft" and the concrete partial result in the "thought" argument. Do not produce the final answer until the check returns; follow its verdict.`;
+      return `[Confidence check - draft] The plan for this prompt is checked. Before you finalize or extend your current work, call the ${CONFIDENCE_TOOL} tool with kind="draft" and the concrete partial result in the "thought" argument. Do not produce the final answer until the check returns; follow its verdict.`;
     case "final":
-      return `[Confidence check - final] Before you deliver the final answer, call the ${CONFIDENCE_TOOL} tool with kind="final" and the exact result you intend to deliver in the "thought" argument. Do not present it as final until the check returns; follow its verdict.`;
+      return `[Confidence check - final] Before you deliver the final answer to the current user prompt, call the ${CONFIDENCE_TOOL} tool with kind="final" and the exact result you intend to deliver in the "thought" argument. Do not present it as final until the check returns; follow its verdict.`;
   }
 }
 

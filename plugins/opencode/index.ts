@@ -142,6 +142,7 @@ import {
   formatShortTermFindings,
   formatShortTermPlan,
   scheduleShortTermCapture,
+  shortTermPlanSummary,
   updateShortTermProgress,
   writeShortTermPlan,
   ensureUserMemoryFile,
@@ -1443,7 +1444,9 @@ export default Plugin.define({
             const noGoalInProgress =
               shortTerm.goals.some((goal) => goal.status === "pending") &&
               !shortTerm.goals.some((goal) => goal.status === "in-progress");
-            event.system.push({ type: "text", text: buildShortTermMemoryNote(noGoalInProgress) });
+            // Carry the current plan status so finished goals are not redone.
+            const planSummary = shortTermPlanSummary(shortTerm);
+            event.system.push({ type: "text", text: buildShortTermMemoryNote(planSummary, noGoalInProgress) });
           }
         }
       }
@@ -1608,7 +1611,7 @@ export default Plugin.define({
       editor.add({
         name: CONFIDENCE_TOOL,
         description:
-          "Grade your current work against the user's request before proceeding. Required order: kind=\"plan\" with your approach, kind=\"draft\" with the partial result, kind=\"final\" with the exact result. Returns completion and quality scores plus CONTINUE, VERIFY, COMPLETE or RESTART; repeating a checked plan or draft returns its stored verdict.",
+          "Grade your current work against the user's request before proceeding. Required order: kind=\"plan\" with your approach, kind=\"draft\" with the partial result, kind=\"final\" with the exact result. Returns completion and quality scores plus CONTINUE, VERIFY, COMPLETE or RESTART; repeating a checked plan or draft returns its stored verdict. Each new user prompt starts a fresh plan, draft and final cycle against that prompt.",
         input: {
           type: "object",
           properties: {
@@ -1621,7 +1624,7 @@ export default Plugin.define({
             thought: {
               type: "string",
               description:
-                "The plan, draft, or final result to evaluate, with the concrete details that matter.",
+                "The plan, draft, or final result for the current user prompt to evaluate, with the concrete details that matter.",
             },
             // `summary` is not part of the contract, but models keep sending
             // it here because the task-type tool uses that key. It is declared
@@ -1707,9 +1710,9 @@ export default Plugin.define({
             const task = latestUserPromptBySession.get(sessionID) ?? "";
             // The confidence check is where the model states its approach even
             // when it never calls cardinal_plan. Capture the plan check's
-            // thought so the task memory is populated from the first plan
-            // check; a later cardinal_plan call still replaces it with the
-            // user-approved goals.
+            // thought for each user prompt, so this prompt's draft plan capture
+            // can replace a completed plan from an earlier prompt; a later
+            // cardinal_plan call still replaces it with the user-approved goals.
             if (
               config.embeddings?.shortTerm &&
               kind === "plan" &&
@@ -2319,7 +2322,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PLAN_TOOL,
           description:
-            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals and return the updated plan checklist. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Include every goal on each call. Track status with cardinal_progress. After approval, mark the first goal in-progress with cardinal_progress before starting it.",
+            "Replace the task's plan in .ai/SHORTTERM.md with the user-approved goals and return the updated plan checklist. Goals whose text matches an existing goal keep their recorded status and note. The plan you submit to the confidence check is captured automatically; call this after the user approves or changes it. Call it once per plan change, not for each subagent assignment. Include every goal on each call. Track status with cardinal_progress. After approval, mark the first goal in-progress with cardinal_progress before starting it.",
           input: {
             type: "object",
             properties: {
@@ -2358,7 +2361,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_PROGRESS_TOOL,
           description:
-            "Update one goal's status in .ai/SHORTTERM.md and return the updated plan checklist. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on. Call it immediately when a goal starts (in-progress) and again when it finishes (done), before starting the next goal; do not batch the updates at the end.",
+            "Update one goal's status in .ai/SHORTTERM.md and return the updated plan checklist. Pass the goal text or its 1-based number and a status: pending, in-progress, done or blocked. Add a note when the change carries a finding later steps depend on. Call it immediately when a goal starts (in-progress) and again the moment it finishes (done), before starting the next goal; never batch the updates at the end, never leave a finished goal pending or in-progress, and do not redo goals already marked done. Before delivering a prompt's final answer, ensure every completed goal is marked done.",
           input: {
             type: "object",
             properties: {
