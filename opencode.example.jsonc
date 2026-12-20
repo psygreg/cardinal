@@ -47,7 +47,9 @@
     // read/grep/glob/semantic_search, fetchers use read, web tools and Obscura
     // tools, workers write through edit/write only, and a worker reports the
     // Check command for the main session to run. A fetcher has no shell and
-    // edits no repository files.
+    // edits no repository files. Give each fetcher one narrowly scoped web task
+    // with an explicit stop condition; it stops when answered and ignores
+    // unrelated pages, code and links rather than widening its scope.
     // Before delegating, the main agent fixes the types, function signatures
     // and naming conventions; a worker that receives none stops instead of
     // inventing one. A worker keeps every oldString unique with surrounding
@@ -200,6 +202,9 @@
     //   project-specific facts belong in `.ai/LONGTERM.md` or repository docs.
     //   search (true), cache (false; opt-in), cacheThreshold (0.95),
     //   cacheMaxEntries (200)
+    //   With Burst enabled, this endpoint also powers the fetcher scope guard
+    //   described in the Burst Mode entry below; the guard is inactive when no
+    //   embeddings block is configured.
     // Local decision model plus the local embeddings endpoint that drives
     // orchestration: history compaction, skill suggestions, loop detection,
     // .ai/LONGTERM.md project memory, cross-project
@@ -255,7 +260,18 @@
     // types, signatures and naming contract. No Burst child may run shell:
     // writes go through edit/write, and a worker reports the Check command
     // for the main session to run. A fetcher uses Obscura's browser tools and
-    // edits no repository files. Add this block to the entry above to
+    // edits no repository files.
+    // A fetcher gets one narrow, self-contained web assignment with an explicit
+    // scope and stop condition: it stops once the question is answered or when
+    // further content is irrelevant, treating unrelated pages, code and links as
+    // out of scope. Never widen a fetcher's scope or ask it to analyze an entire
+    // remote site or codebase; launch a new targeted follow-up instead. With an
+    // `embeddings` block configured, a runtime guard scores fetcher tool outputs
+    // against the assignment and refuses further calls after 2 consecutive
+    // irrelevant outputs, telling it to stop and report; embedding failures fail
+    // open, and no new config option is involved. Without embeddings the guard is
+    // inactive, though the prompt-level stop rules still apply.
+    // Add this block to the entry above to
     // enable it. `model` is optional (cheapest paid tool-capable model of the
     // provider is used) and `multiLimit` caps every live Burst subagent — the
     // explorer, the file worker and, when active, the fetcher share it, not
@@ -345,7 +361,10 @@
     // `mcp.slim: true` hides that tool, so the combination warns. When both
     // `burst` and `obscura` are enabled, the optional `burst-fetcher` Burst
     // subagent is registered and shares the `burst.multiLimit` concurrency
-    // budget with `burst-explore` and `burst-worker`.
+    // budget with `burst-explore` and `burst-worker`. Its assignment is one
+    // narrowly scoped web task with an explicit stop condition; it stops when
+    // answered or when further content is irrelevant, and treats unrelated
+    // pages, code and links as out of scope.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {

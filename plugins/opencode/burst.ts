@@ -189,7 +189,7 @@ export const BURST_WORKER_DESCRIPTION =
   "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` using the host's `path` field, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers. Split a multi-part or multi-file change into narrower independent assignments and launch one worker per assignment instead of handing one worker a complex task.";
 
 export const BURST_FETCHER_DESCRIPTION =
-  "Burst Mode web-operations subagent available only when Obscura is enabled. Launch it for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and CDP work through Obscura. Use Obscura MCP tools (`obscura_*`, discovered with `cardinal_tool_search` if deferred), CLI tools `obscura_fetch`, `obscura_scrape`, `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`; it has no shell and does not edit repository files. Multiple fetchers can run concurrently within the shared Burst budget. Split multi-part web research into narrower independent assignments and launch one fetcher per assignment.";
+  "Burst Mode web-operations subagent available only when Obscura is enabled. Launch it with one narrow, self-contained assignment that states an explicit scope and stop condition: the target URLs, selectors or questions plus the exact answer or artifact needed; it stops as soon as the assignment is answered or further content is no longer relevant, treating unrelated pages, code and links as out of scope. Launch it for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and CDP work through Obscura. Use Obscura MCP tools (`obscura_*`, discovered with `cardinal_tool_search` if deferred), CLI tools `obscura_fetch`, `obscura_scrape`, `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`; it has no shell and does not edit repository files. Multiple fetchers can run concurrently within the shared Burst budget. Split multi-part web research into narrower independent assignments and launch one fetcher per assignment.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -229,6 +229,9 @@ Final rule: every \`edit\` uses \`path\`, one exact multi-line \`oldString\` fro
 
 export const BURST_FETCHER_INSTRUCTIONS = `You are a Burst Mode web-operations fetcher using Obscura.
 
+- Your assignment is the complete scope. Treat pages, code, links or results outside it as out of scope: do not analyze, summarize or keep following them; at most name them as an out-of-scope dead end.
+- Stop as soon as the assignment is answered or new outputs are no longer relevant to it. Never keep analyzing a remote, codebase or page just because it is reachable; when remaining content cannot change the answer, report immediately.
+- A runtime scope guard scores each tool output against the assignment. After repeated clearly unrelated outputs it refuses further tool calls and tells you to stop; report your findings instead of retrying.
 - Use Obscura tools only: call \`cardinal_tool_search\` first for deferred Obscura MCP/browser tool definitions.
 - Use live browser MCP tools for interactive navigation, snapshots, forms, screenshots/PDF, console/network, storage/cookies.
 - Use \`obscura_fetch\`/\`obscura_scrape\` for one-shot/batch extraction.
@@ -237,8 +240,8 @@ export const BURST_FETCHER_INSTRUCTIONS = `You are a Burst Mode web-operations f
 - Take fresh snapshots after navigation or rerender; refs go stale.
 - Save output only through Obscura options (\`--output\`, \`--screenshot\`, CDP file writes) under \`/tmp/opencode\` unless the assignment explicitly names a path; report saved paths.
 - Return compact evidence with URLs, titles and extracted data; report dead ends; never finish silently.
-- Finish with \`## Result\`, \`## Errors\` (exact tool/url/error text, or None) and \`## Next\`.
-- Stop when the answer is established.`;
+- Finish with \`## Result\`, \`## Errors\` (exact tool/url/error text, or None) and \`## Next\`. In the final report you may name an out-of-scope source briefly as a dead end instead of analyzing or following it further.
+- Stop when the answer is established: once it is, report immediately instead of opening another page or tool just because it is reachable.`;
 
 /**
  * Validate and normalise the `burst` block. Returns null when Burst Mode is
@@ -858,6 +861,21 @@ async function assignedFilesFromTranscript(
     rememberWorkerAssignedFiles(sessionID, await assignedFilesFromParentTranscript(ctx, sessionID));
   }
   return cachedWorkerAssignedFiles(sessionID);
+}
+
+/** The child's assignment text, from every user message in its transcript. */
+async function fetcherAssignmentText(ctx: BurstContext, sessionID: string): Promise<string | undefined> {
+  try {
+    const messages = await ctx.session.context({ sessionID });
+    const text = messages
+      .map((message) => (message.type === "user" ? message.text : ""))
+      .filter(Boolean)
+      .join("\n\n")
+      .trim();
+    return text.length > 0 ? text : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function burstChildSessionIDFromResult(result: unknown): string | undefined {
@@ -1833,6 +1851,37 @@ async function burstChildAgentOf(
   return session?.agent ?? undefined;
 }
 
+/**
+ * Human-readable text from a tool output, for relevance scoring only. Nested
+ * parts follow the common `content`/`text`/`output`/`result`/`data` shape and
+ * the depth cap keeps a malformed cyclic payload from hanging the hook.
+ */
+function burstToolOutputText(value: unknown, depth = 0): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined || depth > 3) return "";
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => burstToolOutputText(item, depth + 1))
+      .filter((part) => part.length > 0)
+      .join("\n");
+  }
+  if (typeof value !== "object") return "";
+  const record = value as Record<string, unknown>;
+  if (record.type === "text" && typeof record.text === "string") return record.text;
+  for (const key of ["content", "text", "output", "result", "data"] as const) {
+    if (!(key in record)) continue;
+    const text = burstToolOutputText(record[key], depth + 1);
+    if (text.length > 0) return text;
+  }
+  return "";
+}
+
+/** Tool output wherever the host puts it: `state.output` or a direct field. */
+function burstToolEventOutput(event: unknown): unknown {
+  const record = event as { state?: { output?: unknown }; output?: unknown; result?: unknown } | undefined;
+  return record?.state?.output ?? record?.output ?? record?.result;
+}
+
 /** Resolve a tool's file target against the workspace root. */
 function burstEditAbsolutePath(ctx: BurstContext, filePath: string): string {
   if (isAbsolutePath(filePath)) return filePath;
@@ -2023,6 +2072,14 @@ export async function registerBurstEditRepair(ctx: BurstContext): Promise<void> 
 const BURST_CHILD_ERROR_STREAK = 3;
 /** How many such directives a child may receive before every tool call is refused. */
 const BURST_CHILD_ERROR_BREAKS = 3;
+/** Consecutive irrelevant fetcher outputs before the next tool call is refused. */
+export const BURST_FETCHER_SCOPE_STREAK = 2;
+/** Utility/lifecycle tools whose output says nothing about assignment relevance. */
+export const BURST_FETCHER_SCOPE_SKIP_TOOLS: ReadonlySet<string> = new Set([
+  "cardinal_tool_search",
+  "obscura_cdp",
+  "obscura_identity",
+]);
 /**
  * One failed edit may be retried once, so two failed edit attempts in a child
  * session mean stop, even across successful reads that reset nothing.
@@ -2094,6 +2151,88 @@ export async function registerBurstChildGuards(ctx: BurstContext): Promise<void>
       );
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("[Burst Mode]")) throw error;
+      return;
+    }
+  });
+}
+
+export interface BurstFetcherRelevanceVerdict {
+  relevant: boolean;
+  source: "embedding" | "empty" | "unavailable";
+}
+
+export type BurstFetcherRelevanceScorer = (
+  assignment: string,
+  output: string,
+) => Promise<BurstFetcherRelevanceVerdict>;
+
+/**
+ * Keep a fetcher inside its assigned scope. Two consecutive tool outputs judged
+ * irrelevant by the injected scorer refuse the next calls with a directive to
+ * report; a relevant output, a fresh assignment or an unavailable/empty score
+ * resets or leaves the streak alone. All scoring is advisory: a hook error must
+ * never break the host's tool completion.
+ */
+export async function registerBurstFetcherScopeGuard(
+  ctx: BurstContext,
+  scoreRelevance: BurstFetcherRelevanceScorer,
+): Promise<void> {
+  const states = new Map<string, { assignment: string; streak: number; directives: number }>();
+
+  await ctx.tool.hook("execute.after", async (event) => {
+    try {
+      if ((await burstChildAgentOf(ctx, event)) !== BURST_FETCHER_AGENT) return;
+      const status: unknown = event.status;
+      if (status !== undefined && status !== null && status !== "completed") return;
+      if (typeof event.tool !== "string" || BURST_FETCHER_SCOPE_SKIP_TOOLS.has(event.tool)) return;
+      const assignment = await fetcherAssignmentText(ctx, event.sessionID);
+      if (assignment === undefined) return;
+      const existing = states.get(event.sessionID);
+      if (existing && existing.assignment !== assignment) {
+        states.set(event.sessionID, { assignment, streak: 0, directives: 0 });
+      }
+      const text = burstToolOutputText(burstToolEventOutput(event));
+      if (text.trim().length < 80) return;
+      const result = await scoreRelevance(assignment, text);
+      if (result.source === "unavailable" || result.source === "empty") return;
+      if (result.relevant) {
+        states.set(event.sessionID, { assignment, streak: 0, directives: 0 });
+        return;
+      }
+      const current = states.get(event.sessionID);
+      states.set(event.sessionID, {
+        assignment,
+        streak: (current?.streak ?? 0) + 1,
+        directives: current?.directives ?? 0,
+      });
+    } catch {
+      // Fail open: scoring must never interfere with a completed tool call.
+    }
+  });
+
+  await ctx.tool.hook("execute.before", async (event) => {
+    try {
+      const state = states.get(event.sessionID);
+      if (!state || state.streak < BURST_FETCHER_SCOPE_STREAK) return;
+      // A follow-up assignment to the same child starts a fresh scope.
+      const assignment = await fetcherAssignmentText(ctx, event.sessionID);
+      if (assignment !== undefined && assignment !== state.assignment) {
+        states.delete(event.sessionID);
+        return;
+      }
+      if (state.directives >= 1) {
+        throw new Error(
+          "[Burst Mode] This fetcher was already told to stop because recent outputs were unrelated to its assignment. Do not call more tools; report what you found now in the required format, including any out-of-scope source as a dead end.",
+        );
+      }
+      state.directives += 1;
+      states.set(event.sessionID, state);
+      throw new Error(
+        "[Burst Mode] Recent fetcher tool outputs were unrelated to this assignment (scope guard). Stop now and report: give the assignment's result or state that the needed information was not found, note the unrelated source as out of scope, and do not call more tools.",
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("[Burst Mode]")) throw error;
+      // Fail open: a lookup or transcript problem must not block a tool call.
       return;
     }
   });
@@ -2697,7 +2836,7 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Split those reads and writes into the smallest self-contained assignments, then delegate one assignment per subagent; never bundle unrelated work into one child to save launches. When short-term memory is available, record the approved plan once with `cardinal_plan` (every goal or assignment, not one rewrite per assignment) and track each goal with `cardinal_progress`, marking it in-progress when it starts and done the moment it finishes; rewriting the plan per assignment resets goal statuses and makes finished work look unfinished. The main session owns the plan, the specific corrections and the final review; the bulk of the work belongs to the children.",
     `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Break a broad or multi-part question into narrower single-topic questions and launch one explorer for each instead of one explorer for everything. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
     hasFetcher
-      ? `**Web:** launch \`${BURST_FETCHER_AGENT}\` for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and raw CDP work through Obscura whenever it is available, instead of running Obscura tools directly in the main session. It has no shell and does not edit repository files; it uses \`obscura_*\` tools and \`cardinal_tool_search\` for deferred Obscura MCP definitions.`
+      ? `**Web:** launch \`${BURST_FETCHER_AGENT}\` for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and raw CDP work through Obscura whenever it is available, instead of running Obscura tools directly in the main session. Give each fetcher one narrow, self-contained assignment with an explicit scope and stop condition: the target URLs, selectors or questions plus the exact answer or artifact needed. Require it to stop as soon as the assignment is answered or further content is no longer relevant; never widen its scope or ask it to analyze an entire remote site or codebase — launch a new targeted follow-up instead. With embeddings configured, a runtime scope guard scores each tool output against the assignment and refuses further tool calls after repeated irrelevant outputs. It has no shell and does not edit repository files; it uses \`obscura_*\` tools and \`cardinal_tool_search\` for deferred Obscura MCP definitions.`
       : "",
     `**Writes:** use \`${BURST_WORKER_AGENT}\` for file changes, including a single-file assignment. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. Split a multi-file or multi-part change into the smallest independent assignments and use one worker per assignment; do not hand one worker a complex, multi-part task. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit existing files with \`edit\`, create new files with \`write\`, keep every \`oldString\` unique and report the check for you to run. The plugin pre-checks and repairs a worker's edit arguments (aliases, fences, escaped newlines, whitespace drift), refuses a destructive \`write\` over an existing file, blocks a repeated failed edit, points a failed edit at the closest exact text, and stops a worker that fails edits instead of looping. Reserve direct \`edit\`/\`write\` calls for a specific correction you can name exactly — a changed value, a renamed symbol, one block you have already read — not for routine implementation work.`,
     "**Launch:** use the native `subagent` tool, one assignment per call, and keep every assignment narrow and self-contained. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",

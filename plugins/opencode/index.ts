@@ -110,6 +110,7 @@ import {
   refreshBurstMultiLimit,
   registerBurstAgents,
   registerBurstEnforcement,
+  registerBurstFetcherScopeGuard,
   registerBurstIdle,
   registerBurstNote,
   resolveBurstConfig,
@@ -161,6 +162,7 @@ import {
   retrieveUserMemory,
   scheduleProjectMemoryCapture,
   scheduleUserMemoryCapture,
+  scoreFetcherContentRelevance,
   selectSkillsSemantically,
   semanticSearchProject,
   skillEmbeddingDocument,
@@ -486,6 +488,16 @@ export default Plugin.define({
     // endpoint; discovery happens on first use, so a configured-but-down server
     // only fails the feature that needed it.
     const embeddings = config.embeddings ? createEmbeddingClient(config.embeddings) : null;
+    if (activeBurst && embeddings) {
+      try {
+        await registerBurstFetcherScopeGuard(ctx, (assignment, output) =>
+          scoreFetcherContentRelevance(embeddings, assignment, output),
+        );
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.warn(`[Burst Mode]: Could not register the fetcher scope guard (${detail}); fetcher prompts still apply.`);
+      }
+    }
     // The durable-memory exemplars are stable metadata used by background
     // capture and the compaction mirror. Warm them once, after the first
     // request's own semantic work, instead of paying the round-trip later.

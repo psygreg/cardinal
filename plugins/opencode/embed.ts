@@ -3823,6 +3823,14 @@ export const SHORT_TERM_CAPTURE_BATCH_CHARS = 8_000;
 export const SHORT_TERM_RELEVANCE_MIN_SCORE = 0.55;
 export const SHORT_TERM_RELEVANCE_MIN_MARGIN = 0.015;
 
+// Runtime relevance gate for Burst fetcher outputs. Bounded chunking keeps one
+// scrape from dominating an embedding request; infrastructure failures fail open.
+export const FETCHER_RELEVANCE_MIN_SCORE = 0.25;
+export const FETCHER_RELEVANCE_LEXICAL_RESCUE = 0.55;
+export const FETCHER_RELEVANCE_CHUNK_CHARS = 900;
+export const FETCHER_RELEVANCE_MAX_CHUNKS = 16;
+export const FETCHER_RELEVANCE_MAX_OUTPUT_CHARS = 24_000;
+
 export const SHORT_TERM_FINDING_CATEGORIES: Record<string, MemoryDurabilityCategory> = {
   repository_fact: {
     keep: true,
@@ -4052,6 +4060,161 @@ export async function filterShortTermFindingRelevance(
       bestKeep - bestDrop >= SHORT_TERM_RELEVANCE_MIN_MARGIN
     );
   });
+}
+
+// Verdict for one fetcher output. Empty inputs and failed embedding calls report
+// relevant:true so a scorer outage never stops a fetcher.
+export interface FetcherContentRelevance {
+  relevant: boolean;
+  score: number;
+  source: "embedding" | "empty" | "unavailable";
+}
+
+const FETCHER_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+  "can", "could", "would", "should", "have", "has", "had", "not", "but", "into", "about",
+  "what", "when", "where", "which", "who", "how", "why", "all", "any", "use", "using", "its",
+]);
+
+function fetcherTerms(text: string): Set<string> {
+  const terms = new Set<string>();
+  for (const token of String(text ?? "").toLowerCase().match(/[\p{L}\p{N}_./-]{3,}/gu) ?? []) {
+    if (!FETCHER_STOPWORDS.has(token)) terms.add(token);
+  }
+  return terms;
+}
+
+function fetcherLexicalScore(text: string, queryTerms: Set<string>): number {
+  const terms = fetcherTerms(text);
+  let overlap = 0;
+  for (const term of queryTerms) if (terms.has(term)) overlap++;
+  return overlap / Math.max(1, Math.min(queryTerms.size, terms.size));
+}
+
+// Paragraph and line boundaries win; oversized lines fall back to sentence
+// boundaries and then a hard cut, so code keeps its shape and no line is lost.
+function fetcherRawChunks(text: string): string[] {
+  const chunks: string[] = [];
+  let current: string[] = [];
+  let chars = 0;
+  const flush = (): void => {
+    const chunk = current.join("\n").trim();
+    if (chunk) chunks.push(chunk);
+    current = [];
+    chars = 0;
+  };
+  const add = (piece: string): void => {
+    if (!piece) return;
+    const cost = piece.length + (current.length > 0 ? 1 : 0);
+    if (current.length > 0 && chars + cost > FETCHER_RELEVANCE_CHUNK_CHARS) flush();
+    if (piece.length > FETCHER_RELEVANCE_CHUNK_CHARS) {
+      for (let offset = 0; offset < piece.length; offset += FETCHER_RELEVANCE_CHUNK_CHARS) {
+        chunks.push(piece.slice(offset, offset + FETCHER_RELEVANCE_CHUNK_CHARS));
+      }
+      return;
+    }
+    current.push(piece);
+    chars += piece.length + (current.length > 1 ? 1 : 0);
+  };
+  for (const paragraph of text.split(/\n\s*\n/)) {
+    for (const line of paragraph.split("\n")) {
+      const content = line.replace(/\s+$/g, "");
+      if (!content.trim()) continue;
+      if (content.length <= FETCHER_RELEVANCE_CHUNK_CHARS) {
+        add(content);
+        continue;
+      }
+      for (const sentence of content.split(/(?<=[.!?。！?;:])\s+/)) {
+        if (sentence.length <= FETCHER_RELEVANCE_CHUNK_CHARS) add(sentence);
+        else {
+          for (let offset = 0; offset < sentence.length; offset += FETCHER_RELEVANCE_CHUNK_CHARS) {
+            add(sentence.slice(offset, offset + FETCHER_RELEVANCE_CHUNK_CHARS));
+          }
+        }
+      }
+    }
+    flush();
+  }
+  flush();
+  const seen = new Set<string>();
+  return chunks
+    .filter((chunk) => {
+      const key = chunk.replace(/\s+/g, " ").trim();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 60);
+}
+
+// Head and tail anchor the output; the rest is the strongest lexical evidence,
+// then reordered by source position so the embedder sees the original flow.
+function fetcherSelectedChunks(chunks: string[], lexical: number[]): number[] {
+  if (chunks.length <= FETCHER_RELEVANCE_MAX_CHUNKS) return chunks.map((_chunk, index) => index);
+  const picked = new Set<number>();
+  for (let index = 0; index < 4 && index < chunks.length; index++) picked.add(index);
+  for (let index = Math.max(4, chunks.length - 2); index < chunks.length; index++) picked.add(index);
+  const ranked = chunks
+    .map((_chunk, index) => ({ index, score: lexical[index] ?? 0 }))
+    .filter((entry) => !picked.has(entry.index))
+    .sort((left, right) => right.score - left.score || left.index - right.index);
+  for (const entry of ranked) {
+    if (picked.size >= FETCHER_RELEVANCE_MAX_CHUNKS) break;
+    picked.add(entry.index);
+  }
+  return [...picked].sort((left, right) => left - right);
+}
+
+// Only a healthy embedding round-trip can mark a fetcher output as stale; a
+// strong lexical rescue keeps paraphrases the embeddings rank low.
+export async function scoreFetcherContentRelevance(
+  client: EmbeddingClient,
+  assignment: string,
+  output: string,
+): Promise<FetcherContentRelevance> {
+  const query = String(assignment ?? "").trim();
+  const text = String(output ?? "").replace(/\r\n?/g, "\n").trim().slice(0, FETCHER_RELEVANCE_MAX_OUTPUT_CHARS);
+  if (!query || !text) return { relevant: true, score: 1, source: "empty" };
+
+  const chunks = fetcherRawChunks(text);
+  const queryTerms = fetcherTerms(query);
+  const lexical = chunks.map((chunk) => fetcherLexicalScore(chunk, queryTerms));
+  const selected = fetcherSelectedChunks(chunks, lexical);
+  if (selected.length === 0) return { relevant: true, score: 1, source: "empty" };
+
+  const texts = [
+    assignment.slice(0, 2400),
+    ...selected.map((index) => chunks[index].slice(0, 1500)),
+  ];
+  let vectors: Array<number[] | null>;
+  try {
+    vectors = await client.embed(texts, {
+      task: "search",
+      role: (_text, index) => (index === 0 ? "query" : "document"),
+    });
+  } catch {
+    return { relevant: true, score: 1, source: "unavailable" };
+  }
+  if (vectors.length !== texts.length || vectors.some((vector) => !vector || vector.length === 0)) {
+    return { relevant: true, score: 1, source: "unavailable" };
+  }
+
+  const queryVector = vectors[0] as number[];
+  let bestCombined = -Infinity;
+  let bestLexical = 0;
+  selected.forEach((chunkIndex, position) => {
+    const score = lexical[chunkIndex] ?? 0;
+    const combined = cosineSimilarity(queryVector, vectors[position + 1] as number[]) + score * 0.08;
+    if (combined > bestCombined) bestCombined = combined;
+    if (score > bestLexical) bestLexical = score;
+  });
+  const relevant =
+    bestCombined >= FETCHER_RELEVANCE_MIN_SCORE || bestLexical >= FETCHER_RELEVANCE_LEXICAL_RESCUE;
+  return {
+    relevant,
+    score: Math.round(Math.max(bestCombined, bestLexical) * 10_000) / 10_000,
+    source: "embedding",
+  };
 }
 
 export type ShortTermGoalStatus = "pending" | "in-progress" | "done" | "blocked";

@@ -127,6 +127,11 @@ The optional `burst` block registers native subagents, `burst-explore`
 launches with the host's `subagent` tool for general, documentation and
 code conversations; when the optional `obscura` integration is also enabled, a
 third `burst-fetcher` agent specializes in web operations through Obscura tools.
+A fetcher gets one narrow, self-contained web assignment with an explicit scope
+and stop condition (target URLs, selectors or questions plus the exact answer or
+artifact needed): it stops as soon as the assignment is answered or further
+content is irrelevant, treats unrelated pages, code and links as out of scope,
+and reports instead of continuing to analyze reachable code.
 The main agent plans first, splits the reads and writes it needs
 into the smallest self-contained assignments, and launches one assignment per
 call; it always prefers more subagents with narrower task scopes over fewer
@@ -167,7 +172,9 @@ cap how many independent workers run. The per-request note opens with a
 share it, and advising one subagent per independent assignment when no cap is
 set; it is rebuilt on every model call and re-reads the configured limit. It
 also states the preference for more subagents with narrower task scopes over
-fewer subagents carrying complex, multi-part tasks.
+fewer subagents carrying complex, multi-part tasks. The note adds that the main
+agent must never widen a fetcher's scope or ask it to analyze an entire remote
+site or codebase; launch a targeted follow-up instead.
 
 The block also accepts a local OpenAI-compatible endpoint. Set
 `burst.baseURL` (for example `http://127.0.0.1:8080/v1`) — it implies
@@ -286,8 +293,16 @@ when absent or when `enabled: false`.
 the optional `burst-fetcher` subagent is registered. It specializes in web
 operations through Obscura tools (`obscura_fetch`, `obscura_scrape`, etc.),
 has Obscura CLI/CDP/MCP (`obscura_*`) plus `read`/`webfetch`/`websearch`
-permissions, no shell and no repository file edits. It shares the existing
-`multiLimit` concurrency budget with `burst-explore` and `burst-worker`. When
+permissions, no shell and no repository file edits. Its narrow assignment and
+stop rule are described in Burst Mode subagents above. With embeddings
+configured, a scope guard (`registerBurstFetcherScopeGuard` in `burst.ts`, using
+`scoreFetcherContentRelevance` in `embed.ts`) scores fetcher tool outputs against
+the assignment prompt by best-chunk embedding similarity with lexical rescue:
+two consecutive irrelevant outputs refuse the next tool calls with a
+stop-and-report directive, while relevant outputs or an assignment change reset
+the count; embedding failure fails open. The guard adds no config option. It
+shares the existing `multiLimit` concurrency budget with `burst-explore` and
+`burst-worker`. When
 Obscura is disabled, Burst behavior is unchanged (only `burst-explore` and
 `burst-worker`).
 
