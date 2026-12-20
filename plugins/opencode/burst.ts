@@ -183,13 +183,13 @@ export interface BurstModel {
 }
 
 export const BURST_EXPLORE_DESCRIPTION =
-  "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. It has no shell: use `grep`, `glob`, `semantic_search`, `read`, `webfetch` and `websearch` instead. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently.";
+  "Read-only explorer for Burst Mode. Launch it for broad searches, multi-file investigation and every \"where is this handled\" question: it keeps the main context small and returns compact `path:line` findings. It has no shell: use `grep`, `glob`, `semantic_search`, `read`, `webfetch` and `websearch` instead. The main session reads only a single file the next step already names. Launch one per independent question; several can run concurrently. Split a multi-part question into narrower independent questions and launch one explorer per question instead of one broad assignment.";
 
 export const BURST_WORKER_DESCRIPTION =
-  "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` using the host's `path` field, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers.";
+  "Implementation worker for Burst Mode. Launch it for any file change, including a single-file assignment, after fixing the types and signatures yourself. It has no shell: it edits with `edit`/`write` using the host's `path` field, the plugin pre-checks and repairs its edit arguments, and it reports the check for the main session to run. List every owned path under `Files:` in the prompt and never share a path between live workers. Split a multi-part or multi-file change into narrower independent assignments and launch one worker per assignment instead of handing one worker a complex task.";
 
 export const BURST_FETCHER_DESCRIPTION =
-  "Burst Mode web-operations subagent available only when Obscura is enabled. Launch it for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and CDP work through Obscura. Use Obscura MCP tools (`obscura_*`, discovered with `cardinal_tool_search` if deferred), CLI tools `obscura_fetch`, `obscura_scrape`, `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`; it has no shell and does not edit repository files. Multiple fetchers can run concurrently within the shared Burst budget.";
+  "Burst Mode web-operations subagent available only when Obscura is enabled. Launch it for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and CDP work through Obscura. Use Obscura MCP tools (`obscura_*`, discovered with `cardinal_tool_search` if deferred), CLI tools `obscura_fetch`, `obscura_scrape`, `obscura_identity`, `obscura_cdp`, `obscura_cdp_command`; it has no shell and does not edit repository files. Multiple fetchers can run concurrently within the shared Burst budget. Split multi-part web research into narrower independent assignments and launch one fetcher per assignment.";
 
 export const BURST_EXPLORE_INSTRUCTIONS = `You are a read-only Burst Mode explorer.
 
@@ -1074,7 +1074,7 @@ function renderBurstWait(
 export async function registerBurstSubagentGuidance(ctx: BurstContext): Promise<void> {
   const isPrimarySession = createPrimarySessionResolver(ctx);
   const guidance =
-    `Burst Mode is on. After launching, call \`${BURST_WAIT_TOOL}\` with the returned sessionIDs and keep polling it while any child runs: ` +
+    `Burst Mode is on. Split work into the smallest self-contained assignments and launch one subagent per assignment: always prefer more subagents with narrower task scopes over fewer subagents carrying complex, multi-part tasks. After launching, call \`${BURST_WAIT_TOOL}\` with the returned sessionIDs and keep polling it while any child runs: ` +
     "it sleeps a few seconds and returns each child as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. " +
     "Do not end the turn, sleep in prose or repeat a child's work before a report arrives. " +
     "If a child stops without a report or records an error, inspect that sessionID and send a follow-up instead of relaunching a duplicate. " +
@@ -2217,7 +2217,7 @@ export async function registerBurstEnforcement(
       if (tool === "grep" && target && looksLikeFileTarget(target)) return;
       throw new Error(
         `[Burst Mode] Broad \`${tool}\` is reserved for \`${BURST_EXPLORE_AGENT}\` in this main session. ` +
-          "Group this question with the other reads you need and launch one explorer per independent question in the same turn. " +
+          "Split this question into narrower independent questions and launch one explorer per question in the same turn; prefer more narrow explorers over one broad assignment. " +
           "Use `read` for one named file, or `grep` with a file path for a targeted check. " +
           "Only if launching a Burst agent fails because the subagent model is unavailable, fall back to a `shell` search.",
       );
@@ -2622,7 +2622,7 @@ export function createPrimarySessionResolver(ctx: BurstContext): (sessionID: str
  */
 function burstConcurrencyLine(config: BurstConfig): string {
   if (config.multiLimit === undefined) {
-    return "**Concurrency: no fixed cap.** Launch one subagent per independent assignment and let them all run at once; fanning out finishes a split task several times faster than walking it serially, so use every independent read or write group in the same turn.";
+    return "**Concurrency: no fixed cap.** Launch one subagent per independent assignment and let them all run at once; fanning out finishes a split task several times faster than walking it serially, so use every independent assignment in the same turn.";
   }
   const count = config.multiLimit;
   const noun = count === 1 ? "subagent" : "subagents";
@@ -2661,8 +2661,8 @@ export function refreshBurstMultiLimit(config: BurstConfig, rawBurst: unknown): 
 
 /**
  * The per-request note that advertises the agents, the concurrency budget and
- * the delegation policy. It tells the main agent to group reads and writes
- * into a plan, launch the whole budget concurrently, delegate every file change
+ * the delegation policy. It tells the main agent to split reads and writes
+ * into narrow assignments, launch the whole budget concurrently, delegate every file change
  * and keep only a specific correction direct, then poll with `burst_wait`
  * instead of ending the turn.
  */
@@ -2693,13 +2693,14 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     "## Burst Mode",
     `${label ? `This ${label} task qualifies` : "This conversation qualifies"} for Burst Mode. ${agentListing}`,
     concurrency,
-    "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Group those reads and writes into independent assignments, then delegate the groups. When short-term memory is available, record each group with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session owns the plan, the specific corrections and the final review; the bulk of the work belongs to the children.",
-    `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
+    "**Prefer more, narrower subagents.** Always prefer more subagents with narrower task scopes over fewer subagents carrying complex, multi-part tasks. Split each multi-part job into the smallest self-contained question or change and launch one subagent per assignment; a cheaper Burst model finishes one focused assignment faster and more reliably than a broad one.",
+    "**Plan first.** Before touching the repository, list the information you need and the files the change touches. Split those reads and writes into the smallest self-contained assignments, then delegate one assignment per subagent; never bundle unrelated work into one child to save launches. When short-term memory is available, record each assignment with `cardinal_plan` and mark it with `cardinal_progress` as it starts and finishes. The main session owns the plan, the specific corrections and the final review; the bulk of the work belongs to the children.",
+    `**Reads:** launch \`${BURST_EXPLORE_AGENT}\` for broad searches, multi-file investigation and every "where is this handled" question. Launch one explorer per independent question in the same turn; they run concurrently. Break a broad or multi-part question into narrower single-topic questions and launch one explorer for each instead of one explorer for everything. Read a single file directly only when the next step already names it, and use a targeted \`grep\` with a file path for a one-file check.`,
     hasFetcher
       ? `**Web:** launch \`${BURST_FETCHER_AGENT}\` for web research, fetching/scraping, live browser automation, screenshots/PDF, network/console diagnostics and raw CDP work through Obscura whenever it is available, instead of running Obscura tools directly in the main session. It has no shell and does not edit repository files; it uses \`obscura_*\` tools and \`cardinal_tool_search\` for deferred Obscura MCP definitions.`
       : "",
-    `**Writes:** use \`${BURST_WORKER_AGENT}\` for file changes, including a single-file assignment. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit existing files with \`edit\`, create new files with \`write\`, keep every \`oldString\` unique and report the check for you to run. The plugin pre-checks and repairs a worker's edit arguments (aliases, fences, escaped newlines, whitespace drift), refuses a destructive \`write\` over an existing file, blocks a repeated failed edit, points a failed edit at the closest exact text, and stops a worker that fails edits instead of looping. Reserve direct \`edit\`/\`write\` calls for a specific correction you can name exactly — a changed value, a renamed symbol, one block you have already read — not for routine implementation work.`,
-    "**Launch:** use the native `subagent` tool, one assignment per call. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
+    `**Writes:** use \`${BURST_WORKER_AGENT}\` for file changes, including a single-file assignment. Define the contract yourself before delegating: the TypeScript types, function signatures, naming conventions and exact change per file, plus the pattern under \`Example:\`, exclusions under \`Leave alone:\` and verification under \`Check:\`; list every path it owns under a \`Files:\` line. Split a multi-file or multi-part change into the smallest independent assignments and use one worker per assignment; do not hand one worker a complex, multi-part task. A worker that receives no contract stops instead of inventing one. Workers have no \`shell\`: they edit existing files with \`edit\`, create new files with \`write\`, keep every \`oldString\` unique and report the check for you to run. The plugin pre-checks and repairs a worker's edit arguments (aliases, fences, escaped newlines, whitespace drift), refuses a destructive \`write\` over an existing file, blocks a repeated failed edit, points a failed edit at the closest exact text, and stops a worker that fails edits instead of looping. Reserve direct \`edit\`/\`write\` calls for a specific correction you can name exactly — a changed value, a renamed symbol, one block you have already read — not for routine implementation work.`,
+    "**Launch:** use the native `subagent` tool, one assignment per call, and keep every assignment narrow and self-contained. Each call starts a child session and returns immediately, so issue every independent assignment in the same assistant turn and keep working on non-overlapping tasks. Never open a `burst-worker` for a file another live worker owns; sequence workers that share a path. The `subagent` description in this session restates the polling rule below; where it disagrees with the host's \"do not poll\" note, Burst Mode wins.",
     "**Wait:** right after launching, and while any child is running, call \`burst_wait\` with every returned \`sessionID\` you are waiting on, in one call. Pass the complete session IDs verbatim: they are 30 characters shaped like `ses_0123456789abABCDEFGHIJKLMN`, copied from the `subagent` result or `burst_wait` output; never shorten one to `ses` or a prefix. It sleeps and polls the children (default 20 seconds, max 60), then reports each as running, reported, failed or stopped without a report, with its last activity and exact transcript errors. Repeat \`burst_wait\` while a child runs: never end your turn, sleep in prose or repeat a child's work. Burst Mode also holds the turn open with an `experimental.idle` wait, and a `<background-result>` arrives when a child reports.",
     "If a child reports an error or stops without a report, read its exact failure text and inspect the child session behind the returned `sessionID` before retrying; do not launch a duplicate. Reuse that `sessionID` to send a follow-up instead of relaunching an identical assignment.",
     hasFetcher

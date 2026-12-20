@@ -28,9 +28,12 @@
     // code conversations get `burst-explore` (read-only) and `burst-worker` (file
     // edits) as native subagents, plus `burst-fetcher` (web operations) when the
     // optional Obscura integration is also enabled. The main agent plans and
-    // groups its reads and writes, launches each group through the host's
-    // `subagent` tool so several assignments run concurrently, and polls them
-    // with `burst_wait` instead of ending its turn. It is off until the block
+    // splits its reads and writes into the smallest self-contained assignments,
+    // always preferring more subagents with narrower task scopes over fewer
+    // subagents carrying complex, multi-part tasks, launches each assignment
+    // through the host's `subagent` tool so several assignments run
+    // concurrently, and polls them with `burst_wait` instead of ending its
+    // turn. It is off until the block
     // exists; setting `provider` turns it on automatically, and
     // `"enabled": true` without a provider reuses the main session model.
     // `multiLimit` caps every live Burst subagent — `burst-explore`,
@@ -233,9 +236,12 @@
     // Burst Mode: general, documentation and code conversations get native
     // `burst-explore` and `burst-worker` subagents, plus `burst-fetcher` when
     // the optional Obscura integration is also enabled. The main agent plans
-    // first, groups the reads and writes it needs, and launches one independent
-    // group per `subagent` call; each call returns immediately, so the groups
-    // run concurrently. It then calls `burst_wait` to sleep and poll them, which
+    // first, splits the reads and writes it needs into narrow, self-contained
+    // assignments, always preferring more subagents with narrower task scopes
+    // over fewer subagents carrying complex, multi-part tasks, and launches one
+    // assignment per `subagent` call; each call returns immediately, so the
+    // assignments run concurrently. It then calls `burst_wait` to sleep and poll
+    // them, which
     // reports running/reported/failed/stopped children with their last activity
     // and exact transcript errors, so the agent does not end its turn, poll in
     // prose or repeat a child's work. Explorers report path:line findings;
@@ -272,9 +278,12 @@
     // tells the main agent to launch all N independent assignments in the same
     // turn, because N concurrent children finish a fan-out several times faster
     // than a serial walk; with no cap configured it says there is no fixed cap
-    // and to launch one subagent per independent assignment. The note is rebuilt
-    // on every model call and re-reads the configured limit, so a limit changed
-    // between turns needs no plugin restart.
+    // and to launch one subagent per independent assignment. It also instructs
+    // the main agent to always prefer more subagents with narrower task scopes
+    // over fewer subagents carrying complex, multi-part tasks, splitting each
+    // multi-part job into the smallest self-contained assignment. The note is
+    // rebuilt on every model call and re-reads the configured limit, so a limit
+    // changed between turns needs no plugin restart.
     // {
     //   "package": "psygreg/cardinal",
     //   "options": {

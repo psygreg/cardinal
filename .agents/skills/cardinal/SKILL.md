@@ -127,9 +127,11 @@ The optional `burst` block registers native subagents, `burst-explore`
 launches with the host's `subagent` tool for general, documentation and
 code conversations; when the optional `obscura` integration is also enabled, a
 third `burst-fetcher` agent specializes in web operations through Obscura tools.
-The main agent plans first, groups the reads and writes it needs
-into independent assignments, and launches one assignment per call; each launch
-returns immediately, so the groups run concurrently. The main session keeps only
+The main agent plans first, splits the reads and writes it needs
+into the smallest self-contained assignments, and launches one assignment per
+call; it always prefers more subagents with narrower task scopes over fewer
+subagents carrying complex, multi-part tasks, and each launch returns
+immediately so the assignments run concurrently. The main session keeps only
 a `read` of one named file, a targeted one-file `grep`, direct `edit`/`write`
 calls for specific corrections and `shell` verification; delegation stays the
 default and there is no per-prompt direct-write cap. No Burst subagent may run
@@ -163,7 +165,9 @@ the one-worker-per-file rule is separate and still bounds writers, it does not
 cap how many independent workers run. The per-request note opens with a
 `**Concurrency: N.**` line stating the current cap, saying the Burst subagents
 share it, and advising one subagent per independent assignment when no cap is
-set; it is rebuilt on every model call and re-reads the configured limit.
+set; it is rebuilt on every model call and re-reads the configured limit. It
+also states the preference for more subagents with narrower task scopes over
+fewer subagents carrying complex, multi-part tasks.
 
 The block also accepts a local OpenAI-compatible endpoint. Set
 `burst.baseURL` (for example `http://127.0.0.1:8080/v1`) — it implies
