@@ -971,7 +971,8 @@ const MEMORY_SESSION_PROGRESS_START_RE =
 const MEMORY_SESSION_PROGRESS_RE =
   /\b(?:staged|uncommitted|not committed|implemented|fixed|patched|confirmed|verified|passes|passing|failing|failed|succeeded|completed|finished|pending|remaining|still (?:need|left|to do)|left to do|next step|was (?:updated|added|removed|changed|fixed|renamed)|git status|modified files|available locally for testing|for testing|if you need|were unaffected|was unaffected|was never used|was still|now (?:uses?|lives?|displays?|sits?)|py_compile|git diff|shellcheck|cargo check|npm test|pytest|compileall|(?:docs|documentation|readme|changelog)[^.]{0,40}(?:updated|added|removed|changed))\b|^the problem (?:was|is) that\b|^(?:now|almost there|just one)\b/i;
 const MEMORY_SESSION_OUTPUT_RE =
-  /(?:>>>|Traceback|Exception|panic:|Segmentation fault|MESA-LOADER|^(?:Warning|Error|ERROR):|^error:|^Building dependency tree|^Unpacking |^Processing triggers|^Errors were encountered|^Querying |^Scripts executed:|^Architecture preflight refused|^This may mean that you have requested|^\[|^(?:Requirements|Docs|References|Notes?):|^\||(?:temporary|behavioral) harness|\/tmp\/opencode\/)/i;
+  /(?:>>>|Traceback|Exception|panic:|Segmentation fault|MESA-LOADER|^(?:Warning|Error|ERROR):|^error:|^Building dependency tree|^Unpacking |^Processing triggers|^Errors were encountered|^Querying |^Scripts executed:|^Architecture preflight refused|^This may mean that you have requested|^\[|^(?:Requirements|Docs|References|Notes?):|^\|)/i;
+const MEMORY_SESSION_HARNESS_RE = /(?:temporary|behavioral) harness|\/tmp\/opencode\//i;
 const MEMORY_SESSION_HARDWARE_RE = /\b(?:CPU|RAM|GPU|Compositor|Desktop|Interface|Init):\s/i;
 const MEMORY_SESSION_CODE_RE =
   /(?:\$\(|\$\{|\w+=|:=|==|!=|=>|\bdef \w+\(|\bclass \w+\(|\bimport \w+|\breturn\s+[\w.]+\s*\(|\bprint\(|#include|\.py:\d+|\.sh:\d+|:\d+:\d+|^\w+\s+\/)/;
@@ -1006,6 +1007,7 @@ export function sessionBoundMemoryReason(value: string): string | null {
     return "progress or verification";
   }
   if (MEMORY_SESSION_OUTPUT_RE.test(text)) return "command or log output";
+  if (MEMORY_SESSION_HARNESS_RE.test(text)) return "harness output";
   if (MEMORY_SESSION_HARDWARE_RE.test(text)) return "environment dump";
   if (MEMORY_SESSION_PATH_START_RE.test(text)) return "path fragment";
   if (/^\w[\w.-]*\s*(?:=|\+=|:=)/.test(text)) return "code assignment";
@@ -3817,11 +3819,13 @@ export const SHORT_TERM_CAPTURE_MAX_CHARS = 12_000;
 // the messages actually consumed are retired from the queue.
 export const SHORT_TERM_CAPTURE_BATCH_MESSAGES = 4;
 export const SHORT_TERM_CAPTURE_BATCH_CHARS = 8_000;
-// Keep categories describe evidence the agent established; drop categories
-// describe the work of producing that evidence. Scores are deliberately strict:
-// a marginal resemblance to a planning line must not evict a repository fact.
-export const SHORT_TERM_RELEVANCE_MIN_SCORE = 0.55;
-export const SHORT_TERM_RELEVANCE_MIN_MARGIN = 0.015;
+// Keep categories describe evidence; drop categories describe production work.
+// Calibrated for the local 350M model: keep cosines cluster around 0.3-0.6 and
+// some valid facts score just below the best drop category. The lexical filter
+// already rejects obvious working narration before this gate.
+export const SHORT_TERM_RELEVANCE_MIN_SCORE = 0.20;
+export const SHORT_TERM_RELEVANCE_MIN_MARGIN = -0.065;
+export const SHORT_TERM_RELEVANCE_EXEMPLARS = 3;
 
 // Runtime relevance gate for Burst fetcher outputs. Bounded chunking keeps one
 // scrape from dominating an embedding request; infrastructure failures fail open.
@@ -4046,7 +4050,7 @@ export async function filterShortTermFindingRelevance(
             return exemplar ? cosineSimilarity(vector, exemplar) : -1;
           })
           .sort((left, right) => right - left)
-          .slice(0, 2);
+          .slice(0, SHORT_TERM_RELEVANCE_EXEMPLARS);
         return {
           keep: SHORT_TERM_FINDING_CATEGORIES[category].keep,
           score: similarities.reduce((sum, value) => sum + value, 0) / Math.max(1, similarities.length),
@@ -4836,7 +4840,7 @@ const SHORT_TERM_PLANNING_OPEN_RE =
 const SHORT_TERM_STATUS_RE =
   /\b(?:staged|uncommitted|not committed|all tests pass|tests pass|the build passes|build passes|cargo check passes|type check passes)\b|^(?:done|fixed|implemented|updated|added|removed|renamed|patched|confirmed|verified|restored|staged|completed|finished|almost there|just one)\b/i;
 const SHORT_TERM_TASK_META_RE =
-  /\b(?:the task|this task|the request|this request|user request|user's request|key user|user wants|user asked|(?:requirements?|guidance|instructions?|it|the docs?|docs|architecture)\s+(?:say|says|tell|tells)|burst mode says|existing architecture|user issue|issue\s+\d+|problem\s+\d+)\b/i;
+  /\b(?:(?:the|this) task\s+(?:is|was|seems|appears|needs|requires|involves|consists)\b|the request|this request|user request|user's request|key user|user wants|user asked|(?:requirements?|guidance|instructions?|it|the docs?|docs|architecture)\s+(?:say|says|tell|tells)|burst mode says|existing architecture|user issue|issue\s+\d+|problem\s+\d+)\b/i;
 const SHORT_TERM_SPECULATION_RE =
   /\b(?:maybe|perhaps|probably|likely|possibly|might be|could be|may be|unclear|not sure|i think|we think|it seems|seems like|i wonder|wonder whether)\b/i;
 const SHORT_TERM_TOOL_ACTION_RE =

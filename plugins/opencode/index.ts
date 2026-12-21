@@ -591,13 +591,49 @@ export default Plugin.define({
     const projectNoteBySession = new Map<string, { promptKey: string; text: string }>();
     // Workflow task type per conversation. It is classified once from the
     // opening request and never re-evaluated on follow-up prompts, so every
-    // later model call receives the same instruction set. The request-note map
-    // holds the opening-turn nudge until the agent calls the task-type tool; the
+    // later model call receives the same instruction set. The chosen type is
+    // also persisted per session so compaction, restart or resume can restore
+    // the same type and instruction set. The request-note map holds the
+    // opening-turn nudge until the agent calls the task-type tool; the
     // attempted map prevents a classifier outage from making the note loop for
     // the rest of that prompt.
     const workflowTaskTypeBySession = new Map<string, WorkflowTaskType>();
     const workflowTaskRequestBySession = new Map<string, { promptKey: string; text: string }>();
     const workflowTaskAttemptedBySession = new Map<string, string>();
+    const workflowTasksRestoredBySession = new Set<string>();
+    const workflowTaskStorageKey = (sessionID: string) => `cardinal:workflowTask:${sessionID}`;
+    const isWorkflowTaskType = (value: unknown): value is WorkflowTaskType =>
+      value === "information" || value === "general" || value === "documentation" || value === "code";
+    // A successful read marks the session even when nothing was stored, so a
+    // missing type is not re-read on every call. Storage failures fail open and
+    // leave the session unmarked for a later retry.
+    const restoreWorkflowTaskType = async (sessionID: string): Promise<WorkflowTaskType | null> => {
+      const existing = workflowTaskTypeBySession.get(sessionID);
+      if (existing) return existing;
+      if (workflowTasksRestoredBySession.has(sessionID)) return null;
+      try {
+        const stored = await ctx.storage.get(workflowTaskStorageKey(sessionID));
+        workflowTasksRestoredBySession.add(sessionID);
+        if (isWorkflowTaskType(stored)) {
+          workflowTaskTypeBySession.set(sessionID, stored);
+          return stored;
+        }
+      } catch {
+        // Storage unavailable: fail open and allow a later restore attempt.
+      }
+      return null;
+    };
+    // The in-memory verdict applies to this session even if storage rejects
+    // the write, so a storage failure never fails the classification itself.
+    const persistWorkflowTaskType = async (sessionID: string, type: WorkflowTaskType): Promise<void> => {
+      workflowTaskTypeBySession.set(sessionID, type);
+      workflowTasksRestoredBySession.add(sessionID);
+      try {
+        await ctx.storage.set(workflowTaskStorageKey(sessionID), type);
+      } catch {
+        // Classification succeeded; a storage failure must not fail the tool.
+      }
+    };
     // Real user prompts, tracked by the session "prompt" hook. A context
     // transcript can carry synthetic user-role messages (task wakeups and
     // similar) that inflate the user count without starting a new request, so
@@ -675,6 +711,9 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event) => {
       const messages = event.messages || [];
       if (messages.length < 1) return;
+
+      // Restore a persisted verdict before any workflow or short-term reads.
+      if (config.workflowTask) await restoreWorkflowTaskType(event.sessionID);
 
       // Burst Mode re-reads its configured cap on every model call so a limit
       // changed between turns reaches both the per-request note and the launch
@@ -1382,11 +1421,10 @@ export default Plugin.define({
       // one-call nudge asking the agent to summarize the request and call the
       // task-type tool; once classified, the same instruction set rides every
       // model call of the session, including all follow-up prompts. The nudge
-      // and the tool itself are available only while the transcript carries no
-      // assistant or tool messages: the first model call offers both, and the
-      // first tool continuation (or a later follow-up prompt) closes the window.
-      // A classification requested after the agent has already started working
-      // no longer describes the opening request. The prompt hook still owns the
+      // and the tool itself remain available throughout the opening request,
+      // even across tool/search round-trips: only calling the task-type tool (or
+      // the next user prompt) closes the window. Tool and search continuations
+      // no longer consume the one-call offer. The prompt hook still owns the
       // opening/follow-up boundary, so synthetic user-role messages cannot close
       // the window early. Subagent children are excluded (primarySession is
       // resolved once in B1): they execute a delegated assignment and never
@@ -1410,12 +1448,12 @@ export default Plugin.define({
         } else if (onOpeningPrompt && openingPromptKey) {
           const workflowRequest = workflowTaskRequestBySession.get(event.sessionID);
           if (workflowRequest) {
-            if (workflowRequest.promptKey !== openingPromptKey || hasAssistantOrTool) {
+            if (workflowRequest.promptKey !== openingPromptKey) {
               workflowTaskRequestBySession.delete(event.sessionID);
             } else if (!workflowTaskAttemptedBySession.has(event.sessionID)) {
               event.system.push({ type: "text", text: workflowRequest.text });
             }
-          } else if (!workflowTaskAttemptedBySession.has(event.sessionID) && !hasAssistantOrTool) {
+          } else if (!workflowTaskAttemptedBySession.has(event.sessionID)) {
             const text = buildWorkflowTaskRequestNote();
             workflowTaskRequestBySession.set(event.sessionID, { promptKey: openingPromptKey, text });
             event.system.push({ type: "text", text });
@@ -1560,6 +1598,19 @@ export default Plugin.define({
         }
       }
     });
+
+    // ==========================================
+    // HOOK 1B: NATIVE COMPACTION
+    // The compaction request itself must carry the fixed workflow policy, and
+    // the per-session persisted type is restored after compaction or a restart.
+    // ==========================================
+    if (config.workflowTask) {
+      await ctx.session.hook("compaction", async (event) => {
+        if (!config.workflowTask) return;
+        const workflowType = await restoreWorkflowTaskType(event.sessionID);
+        if (workflowType) event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
+      });
+    }
 
     // ==========================================
     // SEMANTIC ANSWER CACHE (LanguageModelV3 wrapper)
@@ -1889,7 +1940,7 @@ export default Plugin.define({
                   content: `[${TASK_TYPE_TOOL}] System One could not classify this request. Continue without a workflow instruction set.`,
                 };
               }
-              workflowTaskTypeBySession.set(sessionID, classification.type);
+              await persistWorkflowTaskType(sessionID, classification.type);
               const confidence =
                 classification.confidence == null ? "" : ` (confidence ${(classification.confidence * 100).toFixed(1)}%)`;
               console.log(`[System One Workflow]: Session ${sessionID} task type ${classification.type}${confidence}.`);

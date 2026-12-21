@@ -4350,6 +4350,38 @@ function workflowTaskProbability(
   return value;
 }
 
+// The decision model sometimes answers Information when a request starts as
+// research, investigation or code reading and then asks for a code change. A
+// research-then-modify summary belongs to Code unless its only target is docs
+// content. Explanatory summaries without a requested modification stay
+// Information.
+const WORKFLOW_RESEARCH_THEN_CHANGE_RE =
+  /\b(?:research|investigate|analy[sz]e|understand|explore|study|check|read|look into|search|examine|inspect|review)\b[\s\S]*?\b(?:and|then)\b[\s\S]*?\b(?:add|update|fix|implement|refactor|patch|modify|change|create|write|generate|wire|rename|configure|migrate|extend|replace|remove|delete|optimi[sz]e|integrate)\b/i;
+const WORKFLOW_CODE_SCOPE_RE =
+  /\b(?:code|codebase|script|config|configuration|test|tests|build|module|function|class|component|endpoint|parser|schema|database|cli|bug|file|files|hook|handler|typescript|package|dependency|dependencies)\b|\.(?:ts|tsx|js|jsx|json|jsonc|py|sh|yml|yaml|toml|rs|go)\b/i;
+const WORKFLOW_CODE_ARTIFACT_RE =
+  /\b(?:code|codebase|script|generator|test|tests|build|module|function|class|component|endpoint|parser|schema|database|cli|bug|hook|handler|typescript|package|dependency|dependencies)\b|\.(?:ts|tsx|js|jsx|json|jsonc|py|sh|yml|yaml|toml|rs|go)\b/i;
+const WORKFLOW_DOC_SCOPE_RE =
+  /\b(?:docs?|documentation|readme|guide|tutorial|reference|wiki|release notes|changelog|contributing)\b/i;
+const WORKFLOW_DOCS_AND_CODE_RE =
+  /\b(?:docs?|documentation|readme|guide|tutorial|reference|wiki|release notes|changelog)\b[\s\S]*\b(?:and|plus|then)\b[\s\S]*\b(?:add|create|write|generate|configure|build|update|modify)\b[\s\S]*\b(?:scripts?|generators?|code|site|theme|config(?:uration)?|tools?|plugins?|build)\b|\b(?:add|create|write|generate|configure|build|update|modify)\b[\s\S]*\b(?:scripts?|generators?|code|site|theme|config(?:uration)?|tools?|plugins?|build)\b[\s\S]*\b(?:and|plus|then)\b[\s\S]*\b(?:docs?|documentation|readme|guide|tutorial|reference|wiki|release notes|changelog)\b/i;
+
+function workflowTaskSummaryRequestsCode(summary: string): boolean {
+  const codeScoped = WORKFLOW_CODE_SCOPE_RE.test(summary);
+  const docScoped = WORKFLOW_DOC_SCOPE_RE.test(summary);
+  const docsAndCode = WORKFLOW_DOCS_AND_CODE_RE.test(summary);
+  if (!codeScoped) return false;
+  if (docsAndCode) return true;
+  if (docScoped && !WORKFLOW_CODE_ARTIFACT_RE.test(summary)) return false;
+  if (WORKFLOW_RESEARCH_THEN_CHANGE_RE.test(summary)) return true;
+  return (
+    !docScoped &&
+    !/^(?:explain|summari[sz]e|compare|list|describe|find out|what|why|how|when|where|which|who)\b/i.test(summary) &&
+    !/\bhow to\b/i.test(summary) &&
+    /\b(?:add|update|fix|implement|refactor|patch|modify|change|create|write|generate|wire|rename|configure|migrate|extend|replace|remove|delete|optimi[sz]e|integrate)\b/i.test(summary)
+  );
+}
+
 export function workflowTaskPrompt(summary: string): {
   state: string;
   questions: Record<string, SystemOneQuestion>;
@@ -4367,13 +4399,13 @@ export function workflowTaskPrompt(summary: string): {
         instructions: "Which workflow should the agent follow for this request? Choose exactly one option.",
         criteria: {
           information:
-            "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews and how-to answers delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable.",
+            "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews, how-to answers or explanations of code and bugs delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable. Requests that only ask to explain, investigate, summarize, compare or diagnose code behavior, with no requested edit, remain Information even when they mention source files or ask what causes a bug.",
           general:
-            "A task that does not fit the Information, Documentation or Code workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact or focused mechanical edit. Includes small scripts, even one generating docs or a table of contents, plus typo, broken-link, heading, formatting, version or metadata fixes. Not authoring documentation content and not a planned multi-file code change.",
+            "A task that does not fit the Information, Documentation or Code workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact, focused mechanical edit or single-value config change. Includes small scripts, even one generating docs or a table of contents, plus typo, broken-link, heading, formatting, version, metadata, default-port, table-of-contents or front-matter setup, even when the edit touches a docs, README or config file. Not authoring documentation content and not a planned multi-file code change.",
           documentation:
-            "Authoring or improving documentation content for a subject: creating, rewriting, proofreading, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Code, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Writing docs plus any code, script, generator, site configuration or theme change is Code. Explaining in chat is Information.",
+            "Authoring or improving documentation content for a subject: creating, rewriting, proofreading, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Code, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Mechanical edits to docs files that only add or fix a table of contents, front matter, heading, broken link, typo, formatting or version metadata are General, not Documentation, unless they rewrite or author actual documentation content. Explaining in chat is Information. Crucial: if the work also adds or changes any code, script, generator, site configuration or theme, the task is Code even when the main deliverable is a README, guide or docs page.",
           code:
-            "A code, config or tooling job needing a plan: several dependent steps or requirements, multiple files or areas, a new module or subsystem, or exploration plus implementation. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Code even in one file, unless every change is docs content only (Documentation). A single small script is General.",
+            "A code, config or tooling job needing a plan: several dependent steps or requirements, multiple files or areas, a new module or subsystem, exploration plus implementation. A request that explicitly asks to fix, update, implement, add, refactor or change code is Code even when it starts by asking to research, read, inspect or explain how that code works. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Code even in one file, unless every change is docs content only (Documentation). A single small script or single-value config change is General.",
         },
       },
     },
@@ -4405,6 +4437,15 @@ export async function classifyWorkflowTask(
       type === "general" &&
       codeProbability > 0 &&
       generalProbability - codeProbability < WORKFLOW_CODE_MARGIN
+    ) {
+      type = "code";
+    }
+    // The argmax can land on Information for research-then-change or
+    // Documentation for docs combined with code; keep pure explanation and
+    // docs-only requests untouched.
+    if (
+      (type === "information" || type === "documentation") &&
+      workflowTaskSummaryRequestsCode(requestSummary)
     ) {
       type = "code";
     }
