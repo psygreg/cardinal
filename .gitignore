@@ -6,6 +6,9 @@ package-lock.json
 npm-debug.log*
 *.tsbuildinfo
 
+# Python cache
+__pycache__
+
 # Build / bundle output
 dist/
 build/

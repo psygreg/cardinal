@@ -284,10 +284,10 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
             runtime, key, "burst_wait", {"ids": params.ids, "timeout_s": params.timeout_s}, cwd=_safe_cwd(ctx)
         )
 
-    skill_dir = Path(__file__).resolve().parent / "skills" / "cardinal"
-    if hasattr(plugin, "skill") and skill_dir.is_dir():
+    skill_file = Path(__file__).resolve().parent / "skills" / "cardinal" / "SKILL.md"
+    if hasattr(plugin, "skill") and skill_file.is_file():
         try:
-            plugin.skill("cardinal", skill_dir, "Cardinal workflow, memory and delegation guidance")
+            plugin.skill("cardinal", str(skill_file), "Cardinal workflow, memory and delegation guidance")
         except Exception:
             pass
 

@@ -391,12 +391,12 @@ class LegacyAdapter:
 
         register_skill = getattr(self.ctx, "register_skill", None)
         if callable(register_skill):
-            skill_dir = Path(__file__).resolve().parent / "skills" / "cardinal"
-            if skill_dir.is_dir():
+            skill_file = Path(__file__).resolve().parent / "skills" / "cardinal" / "SKILL.md"
+            if skill_file.is_file():
                 attempts = (
-                    {"name": "cardinal", "path": str(skill_dir), "description": "Cardinal workflow guidance"},
-                    ("cardinal", str(skill_dir)),
-                    {"path": str(skill_dir)},
+                    {"name": "cardinal", "path": str(skill_file), "description": "Cardinal workflow guidance"},
+                    ("cardinal", str(skill_file)),
+                    {"path": str(skill_file)},
                 )
                 for attempt in attempts:
                     try:
