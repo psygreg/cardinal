@@ -70,6 +70,110 @@ _OFF_VALUES = _FALSE_STRINGS | {"none", "null"}
 _AUTO_MODEL_VALUES = frozenset({"auto", "cheapest"})
 _LOCAL_PROVIDERS = frozenset({"local", "llamacpp", "lmstudio", "ollama"})
 
+SETTINGS_KEYS: tuple[str, ...] = (
+    "decision",
+    "embeddings",
+    "burst",
+    "debug_log",
+    "loop_detection",
+    "agent_docs",
+    "tiny_enhancer",
+    "tool_search",
+    "inference_concurrency",
+    "decision_provider",
+    "decision_model",
+    "decision_base_url",
+    "decision_timeout_ms",
+    "decision_api_key",
+    "embeddings_provider",
+    "embeddings_model",
+    "embeddings_base_url",
+    "embeddings_timeout_ms",
+    "embeddings_api_key",
+    "embeddings_batch_size",
+    "embeddings_max_input_chars",
+    "embeddings_skill_min_score",
+    "embeddings_memory_enabled",
+    "embeddings_memory_top_k",
+    "embeddings_memory_min_score",
+    "embeddings_memory_prune",
+    "embeddings_short_term_enabled",
+    "embeddings_search_enabled",
+    "embeddings_search_top_k",
+    "embeddings_search_max_file_bytes",
+    "embeddings_search_max_total_bytes",
+    "embeddings_cache_enabled",
+    "embeddings_cache_threshold",
+    "embeddings_cache_max_entries",
+    "embeddings_cache_ttl_hours",
+    "burst_enabled",
+    "burst_enforce",
+    "burst_multi_limit",
+    "burst_provider",
+    "burst_base_url",
+    "burst_model",
+)
+
+DECISION_FLAT_KEYS: dict[str, str] = {
+    "provider": "decision_provider",
+    "model": "decision_model",
+    "baseURL": "decision_base_url",
+    "timeoutMs": "decision_timeout_ms",
+    "apiKey": "decision_api_key",
+}
+
+EMBEDDINGS_FLAT_KEYS: dict[str, str] = {
+    "provider": "embeddings_provider",
+    "model": "embeddings_model",
+    "baseURL": "embeddings_base_url",
+    "timeoutMs": "embeddings_timeout_ms",
+    "apiKey": "embeddings_api_key",
+    "batchSize": "embeddings_batch_size",
+    "maxInputChars": "embeddings_max_input_chars",
+    "skillMinScore": "embeddings_skill_min_score",
+    "memoryEnabled": "embeddings_memory_enabled",
+    "memoryTopK": "embeddings_memory_top_k",
+    "memoryMinScore": "embeddings_memory_min_score",
+    "memoryPrune": "embeddings_memory_prune",
+    "shortTermEnabled": "embeddings_short_term_enabled",
+    "searchEnabled": "embeddings_search_enabled",
+    "searchTopK": "embeddings_search_top_k",
+    "searchMaxFileBytes": "embeddings_search_max_file_bytes",
+    "searchMaxTotalBytes": "embeddings_search_max_total_bytes",
+    "cacheEnabled": "embeddings_cache_enabled",
+    "cacheThreshold": "embeddings_cache_threshold",
+    "cacheMaxEntries": "embeddings_cache_max_entries",
+    "cacheTtlHours": "embeddings_cache_ttl_hours",
+}
+
+BURST_FLAT_KEYS: dict[str, str] = {
+    "enabled": "burst_enabled",
+    "enforce": "burst_enforce",
+    "multiLimit": "burst_multi_limit",
+    "provider": "burst_provider",
+    "baseURL": "burst_base_url",
+    "model": "burst_model",
+}
+
+
+def collect_settings_snapshot(getter: object) -> dict[str, object]:
+    snapshot: dict[str, object] = {}
+    if not callable(getter):
+        return snapshot
+    for key in SETTINGS_KEYS:
+        try:
+            value = getter(key, None)
+        except TypeError:
+            try:
+                value = getter(key)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if value is not None:
+            snapshot[key] = value
+    return snapshot
+
 
 @dataclass(frozen=True)
 class DecisionConfig:
@@ -257,6 +361,32 @@ def _is_explicit_off(value: object) -> bool:
     return False
 
 
+def _merged_section(
+    root: object, block_key: str, flat_map: Mapping[str, str]
+) -> object:
+    nested = _lookup(root, block_key)
+    if _is_explicit_off(nested):
+        return nested
+    source: dict[str, object] = {}
+    if isinstance(nested, Mapping):
+        source.update(nested)
+    elif isinstance(nested, str) and nested.strip():
+        source["baseURL"] = nested.strip()
+    flat_present = False
+    for target_key, flat_key in flat_map.items():
+        value = _lookup(root, flat_key)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        flat_present = True
+        if target_key not in source:
+            source[target_key] = value
+    if flat_present or source:
+        return source
+    return None
+
+
 def _resolve_api_key(
     source: object, env: Mapping[str, str], env_key: str, provider: str
 ) -> str:
@@ -423,7 +553,13 @@ def resolve_embeddings_config(
         _pick(source, "skillMinScore", "skill_min_score"), 0.2, 0.0, 1.0
     )
 
-    memory_enabled, memory_details = _feature(_pick(source, "memory"), True)
+    memory_enabled, memory_details = _feature(
+        _first_present(
+            _pick(source, "memory"),
+            _pick(source, "memoryEnabled", "memory_enabled"),
+        ),
+        True,
+    )
     memory_top_k = coerce_int(
         _first_present(
             _pick(memory_details, "topK", "top_k"),
@@ -450,11 +586,29 @@ def resolve_embeddings_config(
         False,
     )
 
-    short_term_enabled, _ = _feature(_pick(source, "shortTerm", "short_term"), True)
+    short_term_enabled, _ = _feature(
+        _first_present(
+            _pick(source, "shortTerm", "short_term"),
+            _pick(source, "shortTermEnabled", "short_term_enabled"),
+        ),
+        True,
+    )
 
-    search_enabled, search_details = _feature(_pick(source, "search"), True)
+    search_enabled, search_details = _feature(
+        _first_present(
+            _pick(source, "search"),
+            _pick(source, "searchEnabled", "search_enabled"),
+        ),
+        True,
+    )
     search_top_k = coerce_int(
-        _pick(search_details, "topK", "top_k"), 6, 1, 20
+        _first_present(
+            _pick(search_details, "topK", "top_k"),
+            _pick(source, "searchTopK", "search_top_k"),
+        ),
+        6,
+        1,
+        20,
     )
     search_max_file_bytes = coerce_int(
         _first_present(
@@ -475,7 +629,13 @@ def resolve_embeddings_config(
         2**31 - 1,
     )
 
-    cache_enabled, cache_details = _feature(_pick(source, "cache"), False)
+    cache_enabled, cache_details = _feature(
+        _first_present(
+            _pick(source, "cache"),
+            _pick(source, "cacheEnabled", "cache_enabled"),
+        ),
+        False,
+    )
     cache_threshold = coerce_float(
         _first_present(
             _pick(cache_details, "threshold"),
@@ -672,9 +832,15 @@ def load_plugin_config(
     )
 
     return PluginConfig(
-        decision=resolve_decision_config(_lookup(root, "decision"), environ),
-        embeddings=resolve_embeddings_config(_lookup(root, "embeddings"), environ),
-        burst=resolve_burst_config(_lookup(root, "burst"), environ),
+        decision=resolve_decision_config(
+            _merged_section(root, "decision", DECISION_FLAT_KEYS), environ
+        ),
+        embeddings=resolve_embeddings_config(
+            _merged_section(root, "embeddings", EMBEDDINGS_FLAT_KEYS), environ
+        ),
+        burst=resolve_burst_config(
+            _merged_section(root, "burst", BURST_FLAT_KEYS), environ
+        ),
         debug_log=debug_log,
         loop_detection=loop_detection,
         agent_docs=agent_docs,

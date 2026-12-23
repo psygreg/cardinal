@@ -36,15 +36,20 @@ matching manifest entry and warns when a declared capability is not registered.
 
 ## Configuration
 
-Settings are read from `plugins.entries.cardinal.settings` in
-`services.settings` (legacy hosts use `ctx.get_config()`). The `decision`,
-`embeddings` and optional `burst` blocks hold model-specific options;
-everything else is top-level. Full keys, defaults and the exact environment
-fallback names are in
+`plugin.yaml` declares the settings fields via `config_schema`, so
+`hermes plugins config cardinal` (or Desktop Settings → Plugins → Cardinal)
+edits them. Fields are flat keys grouped by prefix — `decision_*`,
+`embeddings_*` and `burst_*` — plus top-level controls. The SDK adapter reads
+each key with `services.settings.get(key)` and the legacy adapter with
+`ctx.get_config(key)`. Nested `decision` / `embeddings` / `burst` blocks remain
+accepted when editing `config.yaml` manually. Full keys, defaults and the exact
+environment fallback names are in
 [references/configuration.md](skills/cardinal/references/configuration.md).
-Never write a literal key into a config file or example: use the documented
-environment fallback or an `{ env: NAME }` reference with the secret exported
-outside the conversation.
+
+`decision_api_key` and `embeddings_api_key` are secret fields stored in
+`~/.hermes/.env` as `CARDINAL_DECISION_API_KEY` and
+`CARDINAL_EMBEDDINGS_API_KEY`, never in `config.yaml`. Never write a literal
+secret into a config file or example.
 
 With no decision block the classifier tools are inactive. With no embeddings
 block the embedding-backed features are inactive. Classifier and embedding

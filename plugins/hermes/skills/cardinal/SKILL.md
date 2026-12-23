@@ -6,10 +6,13 @@ description: Operate the Cardinal Hermes plugin: task routing, staged confidence
 # Cardinal plugin (Hermes)
 
 Cardinal adds a tiny System One decision model and an embedding client to the
-Hermes loop. Use the tools below only when their backend is configured: with no
-`decision` block the classifier tools are absent; with no `embeddings` block
-the semantic features are absent. Failures are advisory except for a confident
-shell-danger verdict and Burst ownership/concurrency guards.
+Hermes loop. Configure it with `hermes plugins config cardinal` (or Desktop
+Settings → Plugins → Cardinal) using the flat `decision_*`, `embeddings_*` and
+`burst_*` schema fields; secret fields stay in `~/.hermes/.env`. Use the tools
+below only when their backend is configured: with no `decision_*` settings the
+classifier tools are absent; with no `embeddings_*` settings the semantic
+features are absent. Failures are advisory except for a confident shell-danger
+verdict and Burst ownership/concurrency guards.
 
 ## Workflow and confidence (decision configured)
 

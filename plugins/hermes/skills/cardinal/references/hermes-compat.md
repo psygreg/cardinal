@@ -47,6 +47,19 @@ cannot rewrite arbitrary tool schemas or individual `edit_args` in the way SDK
 middleware can. Registration failures in one channel must not suppress other
 features: degrade per capability, never abandon the whole plugin.
 
+## Configuration surface
+
+Both adapters enumerate the declared setting keys explicitly: the SDK adapter
+reads each one with `services.settings.get(key)`, the legacy adapter with
+`ctx.get_config(key)`. Those keys are the flat `decision_*`, `embeddings_*` and
+`burst_*` fields plus top-level controls declared in `plugin.yaml`'s
+`config_schema`, which is the surface Hermes' settings UI edits (`hermes plugins
+config cardinal`). Optional nested `decision` / `embeddings` / `burst` blocks
+remain accepted for hand-edited `config.yaml`. Secret fields
+(`decision_api_key`, `embeddings_api_key`) live in `~/.hermes/.env` as
+`CARDINAL_DECISION_API_KEY` / `CARDINAL_EMBEDDINGS_API_KEY`, never in
+`config.yaml`.
+
 ## Degradation matrix
 
 | Capability | SDK host | Legacy host |

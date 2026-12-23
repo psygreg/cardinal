@@ -4,27 +4,51 @@
 
 `load_plugin_config(settings, env=None)` in `plugins/hermes/config.py` reads
 `plugins.entries.cardinal.settings` from the SDK's `services.settings` tree.
-The legacy adapter obtains an equivalent object from `ctx.get_config()`. The
-same keys and snake_case aliases work in both paths; an env mapping may be
+The legacy adapter reads the declared keys individually through
+`ctx.get_config(key)`, and the SDK reads them through `services.settings.get(key)`;
+the same keys and snake_case aliases work in both paths. An env mapping may be
 passed explicitly in tests, otherwise the host process environment is used.
+Flat `config_schema` keys, nested `decision` / `embeddings` / `burst` blocks and
+a bare settings mapping are all accepted; see [Configuring in Hermes](#configuring-in-hermes)
+below for the preferred path. Unknown keys are ignored; numeric values are
+clamped.
+
+## Configuring in Hermes
+
+Hermes exposes Cardinal's option fields because `plugin.yaml` declares
+`config_schema`. Run `hermes plugins config cardinal`, or open
+Settings → Plugins → Cardinal in Hermes Desktop, to edit them. Values are written
+under `plugins.entries.cardinal.settings` in `~/.hermes/config.yaml` using flat
+snake_case keys: `decision_provider`, `decision_model`, `decision_base_url`,
+`decision_timeout_ms`, `embeddings_provider`, `embeddings_model`,
+`embeddings_base_url`, `embeddings_timeout_ms`, the `embeddings_*` feature keys
+listed below, `debug_log`, `loop_detection`, `agent_docs`, `tiny_enhancer`,
+`tool_search`, `inference_concurrency`, `burst_enabled`, `burst_enforce`,
+`burst_multi_limit`, `burst_provider`, `burst_base_url` and `burst_model`.
 
 ```yaml
 plugins:
   entries:
     cardinal:
       settings:
-        decision:
-          provider: opencode-go
-          apiKey: { env: HERMES_DECISION_KEY }   # placeholder; never a literal secret
-        embeddings:
-          provider: local
-        burst:
-          enabled: true
-          multiLimit: 6
+        decision_provider: opencode-go
+        decision_model: auto
+        embeddings_provider: local
+        embeddings_model: auto
+        burst_enabled: false
 ```
 
-`plugins.cardinal.settings` and a bare settings object are also recognized by
-the resolver. Unknown keys are ignored; numeric values are clamped.
+`decision_api_key` and `embeddings_api_key` are secret fields in
+`hermes plugins config cardinal`. They are stored in `~/.hermes/.env` as
+`CARDINAL_DECISION_API_KEY` and `CARDINAL_EMBEDDINGS_API_KEY`, never in
+`config.yaml`. Existing provider env keys (`OPENROUTER_API_KEY`, etc.) are also
+honored by the resolver. If setting env variables manually, export them before
+starting Hermes.
+
+The legacy nested `decision` / `embeddings` / `burst` blocks and a bare settings
+mapping remain accepted for manual config and SDK compatibility, with nested
+values taking precedence over equivalent flat keys. Hermes' CLI and Desktop edit
+only the flat `config_schema` keys.
 
 ## Decision model
 
@@ -45,8 +69,14 @@ an `openrouter.ai` host) uses `/api/alpha/decisions`; every other provider uses
 
 ## Embeddings model
 
-With no embeddings block, semantic search, both memory systems, short-term
+With no embeddings configuration (neither flat `embeddings_*` keys nor a
+nested `embeddings` block), semantic search, both memory systems, short-term
 plans, skill ranking and answer caching are inactive.
+
+The key names below are the nested-block form. In flat `config.yaml` settings,
+use the `embeddings_*` keys described in Configuring in Hermes above (for
+example `embeddings_provider`, `embeddings_cache_enabled`); the names below stay
+valid as aliases inside a nested block.
 
 | Key | Meaning / default |
 | --- | --- |
@@ -75,7 +105,8 @@ referenced with `{ env: NAME }`; do not place literal keys in files or examples.
 
 ## Top-level controls
 
-These live beside `decision`, `embeddings` and `burst` under `settings`.
+These are flat keys under `settings`, beside the optional legacy `decision`,
+`embeddings` and `burst` blocks.
 
 | Key | Meaning / default |
 | --- | --- |
@@ -88,9 +119,11 @@ These live beside `decision`, `embeddings` and `burst` under `settings`.
 
 ## Burst Mode
 
-Absent, `false`, `null` or `off` disables Burst entirely. A mapping enables it
-when `enabled: true`, a provider field (`provider`, `baseURL`, `base_url`,
-`model`) is present, or the corresponding `CARDINAL_BURST_*` env values are set.
+Absent, `false`, `null` or `off` disables Burst entirely. Set
+`burst_enabled: true` in flat Hermes settings, or use the legacy nested `burst`
+block: a mapping enables it when `enabled: true`, a provider field (`provider`,
+`baseURL`, `base_url`, `model`) is present, or the corresponding
+`CARDINAL_BURST_*` env values are set.
 
 | Key | Meaning / default |
 | --- | --- |
@@ -102,8 +135,10 @@ when `enabled: true`, a provider field (`provider`, `baseURL`, `base_url`,
 ## Exact environment fallbacks
 
 Handled in `config.py` by `resolve_decision_config`,
-`resolve_embeddings_config`, `resolve_burst_config` and `load_plugin_config`
-(the latter reading them after the explicit settings keys):
+`resolve_embeddings_config`, `resolve_burst_config` and `load_plugin_config`:
+the latter normalizes flat schema keys and nested blocks into the resolver
+inputs, and the env fallbacks below remain unchanged, applying after the
+explicit settings keys.
 
 - Decision: `CARDINAL_DECISION_PROVIDER`, `CARDINAL_DECISION_BASE_URL`,
   `CARDINAL_DECISION_MODEL`, `CARDINAL_DECISION_API_KEY`; provider keys

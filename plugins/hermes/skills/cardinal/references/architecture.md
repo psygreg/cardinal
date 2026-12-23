@@ -11,10 +11,13 @@ Both paths share `runtime.py` logic and `config.py` resolution so behavior is
 consistent wherever the host permits it. See
 [hermes-compat.md](hermes-compat.md) for the exact surface and degraded modes.
 
-Configuration enters as `plugins.entries.cardinal.settings` from
-`services.settings` (or `ctx.get_config()` in legacy mode) and is normalized by
-`config.py`. Nothing here mutates host state before config resolves; a missing
-backend disables only its dependent features.
+Configuration enters as declared flat keys (`decision_*`, `embeddings_*`,
+`burst_*` and top-level controls; optional nested `decision` / `embeddings` /
+`burst` blocks are still accepted) read from SDK `services.settings.get(key)`
+or legacy `ctx.get_config(key)`, then normalized by `config.py`. Those keys are
+declared in `plugin.yaml`'s `config_schema`, which exposes them to Hermes'
+settings UI (`hermes plugins config cardinal`). Nothing here mutates host state
+before config resolves; a missing backend disables only its dependent features.
 
 ## Module map
 
@@ -50,10 +53,10 @@ are operational guidance, not executable code.
 | User preference memory | `memory.py` | Embeddings | Repository-agnostic standing preferences via `cardinal_remember_user` / `cardinal_forget_user`. Repository instructions and `.ai/` docs always win conflicts. |
 | Short-term planning | `memory.py` | Embeddings plus a `.ai/` directory | `.ai/SHORTTERM.md` holds an approved plan, findings and decisions; `cardinal_progress` marks in-progress at start and done at finish. Fresh plan per prompt, never stale goals. |
 | Answer cache | `memory.py` | Embeddings with `cacheEnabled` | Near-duplicate opening questions above the similarity threshold reuse a stored answer without a provider call; bounded size and TTL. Disabled by default. |
-| Tiny enhancer | `enhancer.py`, `runtime.py` | Top-level `tinyEnhancer`, local/named small model | Compact task contract, context folding, tool-output compression. On SDK hosts this runs as `llm_request` / `transform_tool_result` middleware; remote models are untouched. |
-| Tool search / deferral | `search.py`, `runtime.py` | Top-level `toolSearch` | Non-core tool schemas show `[d]` stubs until `cardinal_tool_search` reveals them. Lexical, no embeddings needed; SDK-only request middleware performs deferral. |
-| Loop detection | `decision.py`, `runtime.py` | Decision/top-level `loopDetection` | Exact and near-identical repeated tool calls emit a change-approach warning; repeated assistant text is detected locally. Advisory only. |
-| Burst Mode | `burst.py` | Optional `burst` block | Registers/expects `burst-explore`, `burst-worker` and optional `burst-fetcher` launched via `delegate_task`; enforces read-only/no-shell rules, file ownership and the advertised concurrency cap, tracks children and polls them with `burst_wait`. |
+| Tiny enhancer | `enhancer.py`, `runtime.py` | `tiny_enhancer`, local/named small model | Compact task contract, context folding, tool-output compression. On SDK hosts this runs as `llm_request` / `transform_tool_result` middleware; remote models are untouched. |
+| Tool search / deferral | `search.py`, `runtime.py` | `tool_search` | Non-core tool schemas show `[d]` stubs until `cardinal_tool_search` reveals them. Lexical, no embeddings needed; SDK-only request middleware performs deferral. |
+| Loop detection | `decision.py`, `runtime.py` | `loop_detection` | Exact and near-identical repeated tool calls emit a change-approach warning; repeated assistant text is detected locally. Advisory only. |
+| Burst Mode | `burst.py` | `burst_enabled` | Registers/expects `burst-explore`, `burst-worker` and optional `burst-fetcher` launched via `delegate_task`; enforces read-only/no-shell rules, file ownership and the advertised concurrency cap, tracks children and polls them with `burst_wait`. |
 
 ## Failure boundary
 

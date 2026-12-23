@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .compat import register_legacy
+from .config import collect_settings_snapshot
 from .runtime import CardinalRuntime, _content_to_text
 from .tools import dispatch_tool
 
@@ -294,31 +295,13 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
     def _setup(setup_context: Any) -> None:
         services = getattr(setup_context, "services", None)
         settings_service = getattr(services, "settings", None)
-        if settings_service is None or not hasattr(settings_service, "get"):
+        if settings_service is None or not callable(getattr(settings_service, "get", None)):
             return
-        snapshot: dict[str, Any] = {}
-        for key in (
-            "decision",
-            "embeddings",
-            "burst",
-            "debug_log",
-            "loop_detection",
-            "agent_docs",
-            "tiny_enhancer",
-            "tool_search",
-            "inference_concurrency",
-        ):
-            try:
-                value = settings_service.get(key, None)
-            except Exception:
-                continue
-            if value is not None:
-                snapshot[key] = value
-        if snapshot:
-            try:
-                runtime.reconfigure(snapshot)
-            except Exception:
-                pass
+        snapshot = collect_settings_snapshot(settings_service.get)
+        try:
+            runtime.reconfigure(snapshot)
+        except Exception:
+            pass
 
     for registrar in ("setup", "initializer"):
         method = getattr(plugin, registrar, None)
@@ -588,21 +571,11 @@ else:
 
 def register(ctx: Any) -> Any:
     """Legacy Hermes plugin registration hook."""
-    settings: Any = None
     getter = getattr(ctx, "get_config", None)
     if callable(getter):
         try:
-            settings = getter("cardinal")
-        except TypeError:
-            try:
-                settings = getter()
-            except Exception:
-                settings = None
-        except Exception:
-            settings = None
-    if isinstance(settings, Mapping):
-        try:
-            RUNTIME.reconfigure(settings)
+            snapshot = collect_settings_snapshot(getter)
+            RUNTIME.reconfigure(snapshot)
         except Exception:
             pass
     return register_legacy(ctx, RUNTIME)

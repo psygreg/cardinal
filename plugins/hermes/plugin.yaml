@@ -5,6 +5,190 @@ description: >-
   for semantic search, memory, short-term planning, confidence checks, shell
   guardrail, loop detection, tiny model enhancer and Burst subagent
   orchestration.
+config_schema:
+  decision_provider:
+    type: str
+    label: Decision provider
+    choices:
+      - openrouter
+      - opencode-go
+      - opencode
+      - llamacpp
+      - lmstudio
+      - ollama
+      - custom
+    default: "custom"
+    description: "Provider preset for the tiny System One decision model. Leave unset to disable classification/confidence."
+  decision_model:
+    type: str
+    default: "auto"
+    description: "Decision model ID; auto picks the provider preset default (perplexity/pplx-decider-flash-v1.2 for OpenRouter, jev-1.14 for OpenCode)."
+  decision_base_url:
+    type: str
+    default: ""
+    description: "Optional base URL override for the decision endpoint (preset is used when empty)."
+  decision_timeout_ms:
+    type: int
+    default: 20000
+    description: "Decision request timeout in milliseconds (1000-120000)."
+  decision_api_key:
+    type: secret
+    env: CARDINAL_DECISION_API_KEY
+    description: "Decision endpoint API key (stored in ~/.hermes/.env; provider env keys are also honored)."
+  embeddings_provider:
+    type: str
+    label: Embeddings provider
+    choices:
+      - local
+      - openrouter
+      - opencode-go
+      - opencode
+      - llamacpp
+      - lmstudio
+      - ollama
+      - custom
+    default: "local"
+    description: "Provider preset for embeddings; set provider and model (or auto) to enable semantic search, memory, short-term plans and caching."
+  embeddings_model:
+    type: str
+    default: "auto"
+    description: "Embedding model ID; auto resolves preset defaults or local /models discovery."
+  embeddings_base_url:
+    type: str
+    default: "http://127.0.0.1:1118/v1"
+    description: "OpenAI-compatible embeddings endpoint root."
+  embeddings_timeout_ms:
+    type: int
+    default: 20000
+    description: "Embeddings request timeout in milliseconds (1000-120000)."
+  embeddings_api_key:
+    type: secret
+    env: CARDINAL_EMBEDDINGS_API_KEY
+    description: "Embeddings endpoint API key (stored in ~/.hermes/.env; provider env keys are also honored)."
+  embeddings_batch_size:
+    type: int
+    default: 4
+    description: "Texts per embeddings request (1-64; remote defaults to 16 when unset)."
+  embeddings_max_input_chars:
+    type: int
+    default: 2000
+    description: "Per-text input clip in characters (256-32000; remote defaults to 8000 when unset)."
+  embeddings_skill_min_score:
+    type: float
+    default: 0.2
+    description: "Minimum similarity for description-based skill ranking (0-1)."
+  embeddings_memory_enabled:
+    type: bool
+    default: true
+    description: "Enable durable .ai/LONGTERM.md project memory."
+  embeddings_memory_top_k:
+    type: int
+    default: 4
+    description: "Project memory retrieval limit (1-32)."
+  embeddings_memory_min_score:
+    type: float
+    default: 0.3
+    description: "Minimum similarity for project memory retrieval (0-1)."
+  embeddings_memory_prune:
+    type: bool
+    default: false
+    description: "Remove facts explicitly superseded by a new memory."
+  embeddings_short_term_enabled:
+    type: bool
+    default: true
+    description: "Enable per-task .ai/SHORTTERM.md plan/progress memory."
+  embeddings_search_enabled:
+    type: bool
+    default: true
+    description: "Enable the incremental semantic_search project index."
+  embeddings_search_top_k:
+    type: int
+    default: 6
+    description: "semantic_search results returned (1-20)."
+  embeddings_search_max_file_bytes:
+    type: int
+    default: 524288
+    description: "Per-file semantic search index cap in bytes."
+  embeddings_search_max_total_bytes:
+    type: int
+    default: 6291456
+    description: "Whole semantic search index cap in bytes."
+  embeddings_cache_enabled:
+    type: bool
+    default: false
+    description: "Enable the semantic answer cache."
+  embeddings_cache_threshold:
+    type: float
+    default: 0.95
+    description: "Similarity required to reuse a cached answer (0.5-1)."
+  embeddings_cache_max_entries:
+    type: int
+    default: 200
+    description: "Maximum cached answers (1-2000)."
+  embeddings_cache_ttl_hours:
+    type: float
+    default: 24.0
+    description: "Cached answer lifetime in hours (0.1-720)."
+  debug_log:
+    type: bool
+    default: false
+    description: "Verbose Cardinal diagnostics."
+  loop_detection:
+    type: str
+    choices:
+      - auto
+      - "on"
+      - "off"
+    default: "auto"
+    description: "Repeated tool-call/text loop detection mode."
+  agent_docs:
+    type: str
+    choices:
+      - auto
+      - "on"
+      - "off"
+    default: "auto"
+    description: "Project AGENTS.md/.ai orientation nudge mode."
+  tiny_enhancer:
+    type: bool
+    default: true
+    description: "Enable tiny local decision-model prompt/output enhancement."
+  tool_search:
+    type: bool
+    default: true
+    description: "Defer non-core tool schemas behind cardinal_tool_search."
+  inference_concurrency:
+    type: int
+    default: 4
+    description: "Shared decision/embedding inference concurrency gate (1-8)."
+  burst_enabled:
+    type: bool
+    default: false
+    description: "Enable Burst Mode subagent orchestration."
+  burst_enforce:
+    type: str
+    choices:
+      - strict
+      - writes
+      - "off"
+    default: "strict"
+    description: "Burst ownership/guard enforcement level."
+  burst_multi_limit:
+    type: int
+    default: 6
+    description: "Maximum concurrent Burst children; set the intended cap when Burst is enabled."
+  burst_provider:
+    type: str
+    default: ""
+    description: "Optional provider preset for Burst subagent model selection."
+  burst_base_url:
+    type: str
+    default: ""
+    description: "Optional OpenAI-compatible base URL for Burst subagent model selection."
+  burst_model:
+    type: str
+    default: ""
+    description: "Optional model ID for Burst subagent model selection."
 provides_tools:
   - burst_wait
   - cardinal_forget
