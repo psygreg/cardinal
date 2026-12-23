@@ -24,7 +24,7 @@ before config resolves; a missing backend disables only its dependent features.
 | Module | Responsibility |
 | --- | --- |
 | `config.py` | Dataclasses and resolvers for decision, embeddings and burst settings; provider presets, auto-model mappings, numeric/boolean coercion, exact env fallback names and System One endpoint construction. |
-| `decision.py` | Typed System One client with short outage cooldown; `systemone_task_type`, staged `systemone_check_confidence`, shell guardrail with local structural pre-screen and confident block, and repeated-call/text loop detection. |
+| `decision.py` | Typed System One client with short outage cooldown; `systemone_task_type`, staged `systemone_check_confidence`, shell guardrail with local structural pre-screen and confident block, ACP edit guardrail with sensitive-path pre-screen, and repeated-call/text loop detection. |
 | `embeddings.py` | OpenAI-compatible embeddings client with bounded batched requests, two-tier vector cache and model discovery; `semantic_search` with a lazy, bounded, incrementally refreshed project index. |
 | `memory.py` | `.ai/LONGTERM.md` project memory, `.ai/SHORTTERM.md` plan/progress/findings (`cardinal_plan`, `cardinal_progress`, `cardinal_reminder`) and the semantic answer cache. |
 | `user_memory.py` | Cross-project `USER_CARDINAL.md` preference memory (`cardinal_remember_user`, `cardinal_forget_user`). |
@@ -34,6 +34,7 @@ before config resolves; a missing backend disables only its dependent features.
 | `burst.py` | Burst-mode configuration, subagent guidance, concurrency guard and `burst_wait`. |
 | `search.py` | Lexical tool deferral (`[d]` stubs) and `cardinal_tool_search`, which reveals deferred tool schemas for the rest of a session. |
 | `plugin.py` | Hermes SDK plugin builder, hook/middleware registration, setup reload and legacy `register(ctx)` entry. |
+| `acp_bridge.py` | Wraps Hermes' ACP edit-approval functions so the edit guardrail can auto-approve safe edits; guarded no-op when the module is absent and disabled under host isolation. |
 | `compat.py` | Legacy-host adapter and capability shims where SDK middleware is unavailable. |
 | `__init__.py` | SDK-first entry and legacy fallback export. |
 
@@ -48,6 +49,7 @@ are operational guidance, not executable code.
 | Workflow task type | `decision.py` | Decision model | One typed `choice` question per conversation from a one-sentence request summary; selects the persistent workflow instructions. Classifier failure leaves the conversation unclassified. |
 | Staged confidence | `decision.py` | Decision model | `systemone_check_confidence` grades coverage and quality at `plan`, `draft` and `final`; `CONTINUE` / `VERIFY` / `COMPLETE` / `RESTART` directs the next step. Outages fail open. |
 | Shell guardrail | `decision.py` | Decision model plus local pre-screen | Ordinary development commands are allowed without a model call; structural risks are confirmed by typed questions. Confident danger blocks the command, uncertain risk asks for approval. The only safety verdict allowed to block. |
+| Edit approval guardrail | `decision.py`, `acp_bridge.py` | Decision model plus ACP host module | Auto-approves `write_file`/`patch` proposals the classifier confidently labels safe in ACP sessions; risky, dangerous or uncertain edits and sensitive paths always keep the editor's approval prompt. Failures fall back to the host policy. |
 | Semantic search | `embeddings.py` | Embeddings endpoint | `semantic_search` over bounded text chunks with file paths and line ranges; vendor/credential files skipped, index refreshed incrementally. Unreachable endpoint suggests `grep`/`read`. |
 | Project memory | `memory.py` | Embeddings plus a `.ai/` directory | `.ai/LONGTERM.md` retrieval and explicit/additional durable-fact capture; `cardinal_remember` / `cardinal_forget` edit it. Inert outside projects with `.ai/`. |
 | User preference memory | `memory.py` | Embeddings | Repository-agnostic standing preferences via `cardinal_remember_user` / `cardinal_forget_user`. Repository instructions and `.ai/` docs always win conflicts. |
@@ -64,6 +66,8 @@ Decision and embedding calls are fail-open with caches and cooldowns: no tool
 disappears because of a transient outage, although its suggestion may be
 skipped. The only deliberate hard stops are a confident shell-danger verdict
 and Burst guard refusals, which always name the offending agent, owned path or
-cap and state the concrete next action. Repository-visible artifacts are
-limited to `.ai/LONGTERM.md`, `.ai/SHORTTERM.md` and preference storage; the
-short-term file is local scratch state, never committed by the plugin.
+cap and state the concrete next action. The edit guardrail never adds a hard
+stop: it only omits auto-approval, leaving the editor's prompt in place.
+Repository-visible artifacts are limited to `.ai/LONGTERM.md`,
+`.ai/SHORTTERM.md` and preference storage; the short-term file is local scratch
+state, never committed by the plugin.

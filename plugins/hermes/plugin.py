@@ -302,6 +302,12 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
             runtime.reconfigure(snapshot)
         except Exception:
             pass
+        try:
+            from .acp_bridge import install_acp_edit_guard
+
+            install_acp_edit_guard(runtime)
+        except Exception:
+            pass
 
     for registrar in ("setup", "initializer"):
         method = getattr(plugin, registrar, None)
@@ -552,6 +558,12 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
                 return None
             return sdk.ReplaceOutput(compressed)
 
+    try:
+        from .acp_bridge import install_acp_edit_guard
+
+        install_acp_edit_guard(runtime)
+    except Exception:
+        pass
     return plugin
 
 

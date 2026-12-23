@@ -2,13 +2,16 @@
 
 Cardinal adds a small embedding client and a tiny System One decision model to
 the Hermes agent loop. It supplies semantic search, durable and short-term
-memory, plan/confidence checks, a shell guardrail, loop detection, a tiny-model
-enhancer and Burst subagent orchestration. Every remote call fails open: a
-classifier or embeddings outage may skip one suggestion, but it must not break
-the session or strand the agent without its tools. The shell guardrail is the
-only feature allowed to block an action on a safety verdict, and only on a
-confident danger score; Burst delegation can also refuse a launch that violates
-its ownership or concurrency rules, always with a concrete next step.
+memory, plan/confidence checks, a shell guardrail, an ACP edit-approval
+guardrail, loop detection, a tiny-model enhancer and Burst subagent
+orchestration. Every remote call fails open: a classifier or embeddings outage
+may skip one suggestion, but it must not break the session or strand the agent
+without its tools. The shell guardrail is the only feature allowed to block an
+action on a safety verdict, and only on a confident danger score; the edit
+guardrail only auto-approves edits it confidently classifies as safe and leaves
+everything else to the editor's own approval prompt; Burst delegation can also
+refuse a launch that violates its ownership or concurrency rules, always with a
+concrete next step.
 
 ## Loading
 
@@ -72,7 +75,7 @@ precedence over these instructions and over remembered preferences.
 | Module | Responsibility |
 | --- | --- |
 | `config.py` | Settings, presets, coercion and env fallbacks |
-| `decision.py` | System One client, task type, confidence, shell guardrail and loop detection |
+| `decision.py` | System One client, task type, confidence, shell guardrail, edit guardrail and loop detection |
 | `embeddings.py` | Embeddings client and semantic search index |
 | `memory.py` | Project memory, short-term plan file and answer cache |
 | `user_memory.py` | Cross-project `USER_CARDINAL.md` preference memory |
@@ -80,6 +83,7 @@ precedence over these instructions and over remembered preferences.
 | `search.py` | Lexical tool deferral and `cardinal_tool_search` |
 | `burst.py` | Burst agents, delegation guards and `burst_wait` |
 | `runtime.py` | Hook and tool wiring shared by the two host adapters |
+| `acp_bridge.py` | Opt-in ACP edit-approval bridge for the edit guardrail (in-process hosts only) |
 | `tools.py` | Tool schemas and dispatch shared by the two host adapters |
 | `plugin.py` | Hermes SDK plugin builder and entry registration |
 | `compat.py` | Legacy host adapter |

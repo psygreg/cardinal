@@ -409,6 +409,12 @@ class LegacyAdapter:
                         continue
                     except Exception:
                         break
+        try:
+            from .acp_bridge import install_acp_edit_guard
+
+            install_acp_edit_guard(runtime)
+        except Exception:
+            pass
         return self
 
 

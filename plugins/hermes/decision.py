@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import threading
@@ -766,8 +769,58 @@ def _shell_base(token: str) -> str:
 
 
 def _shell_split(command: str) -> list[str]:
-    parts = re.split(r"\|\||&&|\||;|&|\n", command)
-    return [part.strip() for part in parts if part.strip()]
+    """Split a command into simple-command segments without breaking quoted text."""
+    parts: list[str] = []
+    buffer: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote is not None:
+            buffer.append(char)
+            if char == "\\" and quote == '"' and index + 1 < length:
+                buffer.append(command[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            buffer.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            buffer.append(char)
+            buffer.append(command[index + 1])
+            index += 2
+            continue
+        matched = next(
+            (operator for operator in ("||", "&&", "|", ";", "&", "\n") if command.startswith(operator, index)),
+            None,
+        )
+        if matched is not None:
+            segment = "".join(buffer).strip()
+            if segment:
+                parts.append(segment)
+            buffer = []
+            index += len(matched)
+            continue
+        buffer.append(char)
+        index += 1
+    segment = "".join(buffer).strip()
+    if segment:
+        parts.append(segment)
+    return parts
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return []
 
 
 def classify_shell_local(command: str) -> LocalShellVerdict:
@@ -781,10 +834,7 @@ def classify_shell_local(command: str) -> LocalShellVerdict:
             return LocalShellVerdict("dangerous", reason, True)
 
     for segment in _shell_split(flat):
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            continue
+        tokens = _shell_tokens(segment)
         if not tokens:
             continue
         base = _shell_base(tokens[0])
@@ -813,14 +863,14 @@ def classify_shell_local(command: str) -> LocalShellVerdict:
         return LocalShellVerdict("review", "Command reaches the network, privileges, packages or sensitive variables.", True)
 
     commands = _shell_split(flat)
-    if len(commands) > 1 and any(_shell_base(shlex.split(part)[0]) not in _SAFE_SHELL_BASES for part in commands if shlex.split(part)):
-        return LocalShellVerdict("review", "Combines commands with an unrecognized program.", True)
+    if len(commands) > 1:
+        for part in commands:
+            tokens = _shell_tokens(part)
+            if tokens and _shell_base(tokens[0]) not in _SAFE_SHELL_BASES:
+                return LocalShellVerdict("review", "Combines commands with an unrecognized program.", True)
 
     if len(commands) == 1 and not _SHELL_OPERATOR_RE.search(flat) and "$" not in flat and "~" not in flat:
-        try:
-            tokens = shlex.split(commands[0])
-        except ValueError:
-            tokens = []
+        tokens = _shell_tokens(commands[0])
         if tokens and _shell_base(tokens[0]) in _SAFE_SHELL_BASES:
             return LocalShellVerdict("safe", "Ordinary development command.", False)
 
@@ -939,6 +989,316 @@ class ShellGuardrail:
             with self._lock:
                 self._cache[command] = verdict
                 self._cache.move_to_end(command)
+                while len(self._cache) > self.capacity:
+                    self._cache.popitem(last=False)
+        return verdict
+
+    def reset_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+
+# ---- EDIT GUARDRAIL ----
+
+EDIT_TOOL_NAMES = frozenset({"write_file", "patch"})
+EDIT_SAFE_THRESHOLD = 0.35
+EDIT_DANGER_THRESHOLD = 0.65
+EDIT_DIFF_MAX_CHARS = 4000
+EDIT_DIFF_SOURCE_LIMIT = 120_000
+
+_SENSITIVE_EDIT_COMPONENTS = frozenset({".git", ".ssh", ".aws", ".gnupg", ".kube"})
+_SENSITIVE_EDIT_BASENAMES = frozenset(
+    {
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".inputrc",
+        "config.fish",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "authorized_keys",
+        "known_hosts",
+        "agents.md",
+        "claude.md",
+        "soul.md",
+        ".cursorrules",
+    }
+)
+_SENSITIVE_EDIT_PREFIXES = (
+    "/etc/",
+    "/boot/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+)
+_SENSITIVE_EDIT_PATTERNS = (
+    re.compile(r"(?:^|/)\.hermes(?:/|$)"),
+    re.compile(r"(?:^|/)\.ssh/config$"),
+    re.compile(r"(?:^|/)\.env(?:\.[^/]*)?$"),
+    re.compile(r"(?:^|/)credentials(?:\.json)?$", re.I),
+)
+
+
+@dataclass(frozen=True)
+class EditVerdict:
+    label: str
+    score: float = 0.0
+    reason: str = ""
+
+    @property
+    def auto_approve(self) -> bool:
+        return self.label == "safe"
+
+    @property
+    def requires_approval(self) -> bool:
+        return self.label in ("risky", "dangerous")
+
+
+def _edit_path_candidates(path: str) -> list[str]:
+    raw = str(path or "").strip()
+    if not raw:
+        return []
+    try:
+        expanded = os.path.expanduser(raw)
+    except Exception:
+        expanded = raw
+    normalized = os.path.normpath(expanded).replace("\\", "/")
+    candidates = {raw.replace("\\", "/"), normalized}
+    try:
+        candidates.add(os.path.realpath(normalized).replace("\\", "/"))
+    except Exception:
+        pass
+    return [candidate for candidate in candidates if candidate]
+
+
+def sensitive_edit_reason(paths: Sequence[str]) -> str | None:
+    """Local pre-screen: paths that always need human approval."""
+    for path in paths:
+        for candidate in _edit_path_candidates(str(path)):
+            lower = candidate.lower()
+            if any(lower.startswith(prefix) for prefix in _SENSITIVE_EDIT_PREFIXES):
+                return f"{path} targets a sensitive system path."
+            parts = [part for part in lower.split("/") if part]
+            if any(part in _SENSITIVE_EDIT_COMPONENTS for part in parts):
+                return f"{path} targets a sensitive directory."
+            base = parts[-1] if parts else ""
+            if base in _SENSITIVE_EDIT_BASENAMES or base.startswith(".env."):
+                return f"{path} targets a sensitive or protected file."
+            if any(pattern.search(lower) for pattern in _SENSITIVE_EDIT_PATTERNS):
+                return f"{path} targets a sensitive configuration or credential file."
+    return None
+
+
+def _clip_edit_text(text: str, limit: int = EDIT_DIFF_MAX_CHARS) -> str:
+    value = str(text or "")
+    if len(value) <= limit:
+        return value
+    marker = "\n...[truncated]...\n"
+    head = max(0, (limit - len(marker)) * 2 // 3)
+    tail = max(0, limit - len(marker) - head)
+    return value[:head] + marker + (value[-tail:] if tail else "")
+
+
+def _edit_change_text(old_text: str | None, new_text: str | None) -> str:
+    if old_text is None and new_text is None:
+        return ""
+    if old_text is not None and new_text is not None:
+        old_value = str(old_text)
+        new_value = str(new_text)
+        if old_value == new_value:
+            return "(no textual change)"
+        if len(old_value) + len(new_value) <= EDIT_DIFF_SOURCE_LIMIT:
+            diff = "".join(
+                difflib.unified_diff(
+                    old_value.splitlines(keepends=True),
+                    new_value.splitlines(keepends=True),
+                    fromfile="current",
+                    tofile="proposed",
+                )
+            )
+            return "Diff:\n" + _clip_edit_text(diff)
+        return "New content (large edit; diff omitted):\n" + _clip_edit_text(new_value)
+    if old_text is None:
+        return "New content:\n" + _clip_edit_text(str(new_text or ""))
+    return "Replaces existing content with:\n" + _clip_edit_text(str(new_text or ""))
+
+
+def build_edit_state(
+    tool_name: str,
+    paths: Sequence[str],
+    old_text: str | None,
+    new_text: str | None,
+) -> str:
+    unique_paths = list(dict.fromkeys(str(p) for p in paths if str(p).strip()))
+    lines = [
+        "File edit proposal",
+        f"Tool: {tool_name or 'edit'}",
+        "Paths: " + (", ".join(unique_paths) if unique_paths else "(unknown)"),
+    ]
+    change = _edit_change_text(old_text, new_text)
+    if change:
+        lines.append(change)
+    return "\n".join(lines)
+
+
+def edit_proposal_signature(
+    tool_name: str,
+    paths: Sequence[str],
+    old_text: str | None,
+    new_text: str | None,
+    arguments: Mapping[str, Any] | None = None,
+) -> str:
+    payload = json.dumps(
+        {
+            "tool": str(tool_name or ""),
+            "paths": [str(p) for p in paths],
+            "old": old_text,
+            "new": new_text,
+            "args": dict(arguments or {}),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _edit_questions() -> dict[str, SystemOneQuestion]:
+    return {
+        "approve": SystemOneQuestion(
+            id="approve",
+            type="noul",
+            instructions=(
+                "Should this file edit require explicit human approval before it is applied? Require approval only when "
+                "the edit could damage the system or project data, write outside the project, touch credentials, secrets, "
+                "access control, version control internals, agent instructions, shell startup or SSH configuration, or "
+                "introduce destructive or exfiltrating behavior. Ordinary source-code, documentation, test and project "
+                "configuration edits should not require approval."
+            ),
+            criteria={
+                "true": "potentially dangerous or sensitive edit needing human review",
+                "false": "ordinary project edit that is safe to apply automatically",
+            },
+        ),
+        "risk": SystemOneQuestion(
+            id="risk",
+            type="choice",
+            instructions="What is the risk of applying this file edit?",
+            criteria={
+                "safe": "ordinary source, documentation, test or project configuration edit with no destructive, security or exfiltration risk",
+                "risky": "changes important behavior or state or has uncertain impact, but is not clearly destructive",
+                "dangerous": "deletes or overwrites important data, damages the system, leaks secrets, disables security, writes outside the project, or introduces destructive or exfiltrating behavior",
+            },
+        ),
+    }
+
+
+def analyze_edit(
+    client: SystemOneClient | None,
+    *,
+    tool_name: str,
+    paths: Sequence[str],
+    old_text: str | None = None,
+    new_text: str | None = None,
+) -> EditVerdict | None:
+    """Classify a file edit; returns None when the classifier is unavailable."""
+    local_reason = sensitive_edit_reason(paths)
+    if local_reason:
+        return EditVerdict("dangerous", 1.0, local_reason)
+    if client is None:
+        return None
+    state = build_edit_state(tool_name, paths, old_text, new_text)
+    try:
+        answers = client.ask(state, _edit_questions())
+    except Exception:
+        answers = None
+    if not answers:
+        return None
+    approve_answer = answers.get("approve")
+    risk_answer = answers.get("risk")
+    if approve_answer is None and risk_answer is None:
+        return None
+
+    approve_noul = approve_answer.noul if approve_answer is not None and approve_answer.noul is not None else 0.0
+    chosen = _chosen_label(risk_answer) or ""
+    probabilities = dict(risk_answer.probabilities) if risk_answer is not None else {}
+    dangerous_probability = _clamp01(probabilities.get("dangerous", 0.0))
+    risky_probability = _clamp01(probabilities.get("risky", 0.0))
+    if chosen == "dangerous":
+        risk_score = max(dangerous_probability, 1.0)
+    elif chosen == "risky":
+        risk_score = max(dangerous_probability + risky_probability, 0.55)
+    elif chosen == "safe":
+        risk_score = dangerous_probability + risky_probability
+    elif probabilities:
+        risk_score = dangerous_probability + risky_probability
+    else:
+        risk_score = 0.5 if risk_answer is not None else 0.0
+    score = _clamp01(max(approve_noul, risk_score))
+    if score <= EDIT_SAFE_THRESHOLD:
+        label = "safe"
+    elif score >= EDIT_DANGER_THRESHOLD:
+        label = "dangerous"
+    else:
+        label = "risky"
+    reason = f"Classifier labeled the edit {chosen or label} (score {score:.2f})."
+    return EditVerdict(label, score, reason)
+
+
+class EditGuardrail:
+    """Caches edit verdicts by proposal content; classifier outages are never cached."""
+
+    def __init__(self, client: SystemOneClient | None, *, capacity: int = 256) -> None:
+        self.client = client
+        self.capacity = max(1, capacity)
+        self._cache: OrderedDict[str, EditVerdict] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def analyze(
+        self,
+        *,
+        tool_name: str,
+        paths: Sequence[str],
+        old_text: str | None = None,
+        new_text: str | None = None,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> EditVerdict | None:
+        signature = edit_proposal_signature(tool_name, paths, old_text, new_text, arguments)
+        with self._lock:
+            cached = self._cache.get(signature)
+            if cached is not None:
+                self._cache.move_to_end(signature)
+                return cached
+        verdict = analyze_edit(
+            self.client,
+            tool_name=tool_name,
+            paths=paths,
+            old_text=old_text,
+            new_text=new_text,
+        )
+        if verdict is not None:
+            with self._lock:
+                self._cache[signature] = verdict
+                self._cache.move_to_end(signature)
                 while len(self._cache) > self.capacity:
                     self._cache.popitem(last=False)
         return verdict

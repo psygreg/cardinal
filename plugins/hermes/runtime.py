@@ -24,6 +24,7 @@ from .decision import (
     WORKFLOW_TASK_LABELS,
     LoopDetector,
     ShellGuardrail,
+    EditGuardrail,
     SystemOneClient,
     build_short_term_memory_note,
     check_confidence,
@@ -238,6 +239,7 @@ class CardinalRuntime:
         self.tool_search = ToolSearch(CORE_TOOL_NAMES | PLUGIN_TOOL_NAMES)
         self.loop_detector = LoopDetector()
         self.shell_guardrail = ShellGuardrail(self.decision_client)
+        self.edit_guardrail = EditGuardrail(self.decision_client)
         self.burst = burst_module.BurstState(
             self.config.burst, fetcher_enabled=self._fetcher_enabled()
         )
@@ -281,6 +283,7 @@ class CardinalRuntime:
             )
             self.tool_search = ToolSearch(CORE_TOOL_NAMES | PLUGIN_TOOL_NAMES)
             self.shell_guardrail = ShellGuardrail(self.decision_client)
+            self.edit_guardrail = EditGuardrail(self.decision_client)
             self.burst = burst_module.BurstState(
                 self.config.burst, fetcher_enabled=self._fetcher_enabled()
             )
@@ -768,6 +771,38 @@ class CardinalRuntime:
         return self.rewrite_request(key, payload, cwd=cwd)
 
     # -- hooks -------------------------------------------------------------
+    def evaluate_edit_proposal(self, proposal: Any) -> Any:
+        """Classify an ACP edit proposal; None leaves host approval policy unchanged."""
+        if not self.config.edit_guardrail or self.decision_client is None or self.edit_guardrail is None:
+            return None
+        tool_name = str(getattr(proposal, "tool_name", "") or "edit")
+        raw_paths = getattr(proposal, "paths", None) or ()
+        paths = [str(path) for path in raw_paths if str(path).strip()]
+        if not paths:
+            single = getattr(proposal, "path", "")
+            if single:
+                paths = [str(single)]
+        if not paths:
+            return None
+        old_text = getattr(proposal, "old_text", None)
+        new_text = getattr(proposal, "new_text", None)
+        arguments = getattr(proposal, "arguments", None)
+        if isinstance(arguments, Mapping) and isinstance(arguments.get("patch"), str):
+            # V4A proposals carry the patch body in new_text; old_text is only the
+            # pre-edit file and must not be diffed against the V4A syntax itself.
+            old_text = None
+            new_text = arguments["patch"]
+        try:
+            return self.edit_guardrail.analyze(
+                tool_name=tool_name,
+                paths=paths,
+                old_text=old_text,
+                new_text=new_text,
+                arguments=dict(arguments) if isinstance(arguments, Mapping) else None,
+            )
+        except Exception:
+            return None
+
     def before_tool_call(self, key: str, tool_name: str, args: Mapping[str, Any] | None = None) -> ToolDecision:
         payload = dict(args or {})
         try:

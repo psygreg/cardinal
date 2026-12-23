@@ -1,6 +1,6 @@
 ---
 name: cardinal
-description: Operate the Cardinal Hermes plugin: task routing, staged confidence, memory, short-term plans, shell safety and Burst delegation.
+description: Operate the Cardinal Hermes plugin: task routing, staged confidence, memory, short-term plans, shell safety, edit approval and Burst delegation.
 ---
 
 # Cardinal plugin (Hermes)
@@ -36,6 +36,11 @@ verdict and Burst ownership/concurrency guards.
   through, a confidently dangerous command is blocked, and borderline commands
   need explicit human approval before execution. If a call is refused, explain
   the reason and offer a safer equivalent; never bypass the guardrail.
+- In ACP editor sessions, `write_file` and `patch` calls pass an automatic edit
+  guardrail: the decision model auto-approves edits it confidently classifies
+  as safe, while sensitive paths and risky, dangerous or uncertain edits still
+  require user approval. Set `edit_guardrail: false` to disable it. A
+  classifier outage leaves the editor's normal approval policy in place.
 - Use `semantic_search` (embeddings configured) to find code or docs by meaning
   when an exact identifier search won't answer the question. Keep queries
   narrow; narrow the path and retry if the index reports truncation.

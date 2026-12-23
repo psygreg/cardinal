@@ -79,6 +79,7 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "agent_docs",
     "tiny_enhancer",
     "tool_search",
+    "edit_guardrail",
     "inference_concurrency",
     "decision_provider",
     "decision_model",
@@ -229,6 +230,7 @@ class PluginConfig:
     agent_docs: str = "auto"
     tiny_enhancer: bool = True
     tool_search: bool = True
+    edit_guardrail: bool = True
     inference_concurrency: int = 4
 
     @property
@@ -820,6 +822,14 @@ def load_plugin_config(
         ),
         True,
     )
+    edit_guardrail = coerce_bool(
+        _first_present(
+            _lookup(root, "editGuardrail"),
+            _lookup(root, "edit_guardrail"),
+            _env_text(environ, "CARDINAL_EDIT_GUARDRAIL") or None,
+        ),
+        True,
+    )
     inference_concurrency = coerce_int(
         _first_present(
             _lookup(root, "inferenceConcurrency"),
@@ -846,6 +856,7 @@ def load_plugin_config(
         agent_docs=agent_docs,
         tiny_enhancer=tiny_enhancer,
         tool_search=tool_search,
+        edit_guardrail=edit_guardrail,
         inference_concurrency=inference_concurrency,
     )
 

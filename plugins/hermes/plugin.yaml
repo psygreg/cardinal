@@ -157,6 +157,10 @@ config_schema:
     type: bool
     default: true
     description: "Defer non-core tool schemas behind cardinal_tool_search."
+  edit_guardrail:
+    type: bool
+    default: true
+    description: "Let the decision model auto-approve safe ACP file edits while potentially dangerous or uncertain edits still ask the user."
   inference_concurrency:
     type: int
     default: 4

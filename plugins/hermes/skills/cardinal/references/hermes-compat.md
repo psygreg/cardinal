@@ -67,6 +67,7 @@ remain accepted for hand-edited `config.yaml`. Secret fields
 | Workflow task type (`systemone_task_type`) | Tool + contextual note | Available |
 | Staged confidence (`systemone_check_confidence`) | Tool + stage notes | Available; follow the returned verdict |
 | Shell guardrail | Blocks confident danger, asks for approval at the boundary | Same block/approve behavior |
+| Edit approval guardrail | Wraps ACP edit approval when `acp_adapter` is importable (in-process host) | Same bridge; unavailable when the plugin runs under host isolation or outside an ACP session |
 | Burst delegation guards, subagent tracking and `burst_wait` | Full registration through `delegate_task` | Available where the host exposes subagents and tools |
 | Skill registration (`@plugin.skill` / `ctx.register_skill`) | Bundled `cardinal` skill | Attached when supported; documentation remains readable on disk |
 | Loop warning and tool-output compression | Via `transform_tool_result` middleware | Via `ctx.register_hook("transform_tool_result", ...)`, when provided |

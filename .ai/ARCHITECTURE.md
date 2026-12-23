@@ -640,3 +640,28 @@ The invariant is consistent: classifier and embeddings failures degrade features
 - Memory maintenance scans the most recent 500 units for `cardinal_forget` / `cardinal_forget_user` candidates and 400 stored bullets for supersession, so very large memory files are cleaned incrementally from the newest end; an older fact can still be removed explicitly by its text.
 - User-preference capture reads only the user's own turns, and only prose-shaped sentences that the preference classifier scores as durable are stored; a preference stated only in an assistant paraphrase, as mid-task narration, or in a shape the junk filter rejects is not captured automatically (save it explicitly with `cardinal_remember_user`). The startup heal likewise drops only clear transient verdicts, so borderline lines written by older plugin versions may need a manual edit or `cardinal_forget_user`.
 - The `context` hook remains the orchestration point in `index.ts`: it combines retrieval, skill and memory verdicts into one request. The capability implementations live in `decision.ts` and `embed.ts`, so extending a feature usually means editing the owning module and wiring it in `index.ts`.
+
+## 20. Hermes plugin — `plugins/hermes/`
+
+The Hermes port is a Python plugin with an SDK-first entry and a legacy `register(ctx)` adapter; its operational guide lives in `plugins/hermes/skills/cardinal/` and its manifest in `plugin.yaml`.
+
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | Flat `decision_*`, `embeddings_*`, `burst_*` plus top-level settings (`debug_log`, `loop_detection`, `agent_docs`, `tiny_enhancer`, `tool_search`, `edit_guardrail`, `inference_concurrency`) with nested-block and env fallbacks. |
+| `decision.py` | Typed System One client; task type, staged confidence, shell guardrail, edit guardrail and loop detection. |
+| `embeddings.py` | OpenAI-compatible embeddings client and bounded incremental semantic search index. |
+| `memory.py`, `user_memory.py` | `.ai/LONGTERM.md`, `.ai/SHORTTERM.md` plan/findings, answer cache and `USER_CARDINAL.md`. |
+| `enhancer.py` | Tiny-model prompt contracts, compaction and tool-output compression. |
+| `search.py` | Lexical tool deferral and `cardinal_tool_search`. |
+| `burst.py` | Burst agent guidance, ownership/concurrency guards and `burst_wait`. |
+| `runtime.py` | Shared session state, hooks, tools and edit proposal evaluation. |
+| `tools.py` | Tool schemas shared by both adapters. |
+| `plugin.py`, `compat.py`, `__init__.py` | SDK plugin builder, legacy `register(ctx)` adapter and package entry. |
+| `acp_bridge.py` | Wraps Hermes' `acp_adapter.edit_approval` functions so the edit guardrail can auto-approve safe ACP edits; guarded no-op when absent and unavailable under `plugins.isolation: host`. |
+
+### Edit approval guardrail
+
+`write_file` / `patch` proposals in ACP sessions pass `EditGuardrail.analyze` before the editor prompt. A local pre-screen always marks sensitive paths (credentials/secrets names, `.env*`, `.git`, `.ssh`, `.aws`, `.gnupg`, `.kube`, Hermes state, agent instruction files, shell rc and SSH config, system directories) as dangerous. Otherwise the decision model receives the paths and a clipped unified diff and answers typed `noul` ("should require approval") plus `choice` (`safe` / `risky` / `dangerous`) questions. A score at or below `EDIT_SAFE_THRESHOLD` (`0.35`) auto-approves; a score at or above `EDIT_DANGER_THRESHOLD` (`0.65`) or any `risky` result keeps the user prompt, even under Accept-Edits/Don't-Ask policies; an outage returns `None` so the host's normal policy runs unchanged. Verdicts are cached by proposal content; `edit_guardrail: false` disables the feature.
+
+The shell local analyzer now splits commands with quote awareness, so semicolons inside quoted arguments (for example `python3 -c "a; b"`) no longer crash the pre-screen.
+
