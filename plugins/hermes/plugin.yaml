@@ -1,0 +1,32 @@
+name: cardinal
+version: 1.0.0
+description: >-
+  Puts embeddings and a tiny System One decision model in the Hermes agent loop
+  for semantic search, memory, short-term planning, confidence checks, shell
+  guardrail, loop detection, tiny model enhancer and Burst subagent
+  orchestration.
+provides_tools:
+  - burst_wait
+  - cardinal_forget
+  - cardinal_forget_user
+  - cardinal_plan
+  - cardinal_progress
+  - cardinal_remember
+  - cardinal_remember_user
+  - cardinal_reminder
+  - cardinal_tool_search
+  - semantic_search
+  - systemone_check_confidence
+  - systemone_task_type
+provides_hooks:
+  - on_session_end
+  - on_session_start
+  - post_tool_call
+  - pre_llm_call
+  - pre_tool_call
+  - subagent_start
+  - subagent_stop
+  - transform_llm_output
+  - transform_tool_result
+provides_middleware:
+  - llm_request
