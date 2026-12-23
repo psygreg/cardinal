@@ -22,9 +22,11 @@ Registration uses decorators on that object:
 
 Tests that exercise the host surface can construct
 `hermes_sdk.testing.TestHost()` and load `plugin`; pure resolver/client tests
-can call the module functions directly without a host. Generated manifest
-fields (`provides_tools`, `provides_hooks`, `provides_middleware`) are produced
-by `hermes plugins manifest`, not hand-maintained here.
+can call the module functions directly without a host. Manifest fields
+(`provides_tools`, `provides_hooks`, `provides_middleware`) are hand-maintained
+in `plugin.yaml` and checked against registrations with
+`hermes plugins validate plugins/hermes` and
+`hermes plugins doctor plugins/hermes --ci`.
 
 ## Legacy fallback
 

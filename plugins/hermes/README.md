@@ -21,16 +21,18 @@ for the exact registration surface and the degradation matrix.
 
 ## Manifest
 
-This `plugin.yaml` intentionally carries only `name`, `version` and
-`description`. The `provides_tools`, `provides_hooks` and
-`provides_middleware` fields are generated: run
+`plugin.yaml` is hand-maintained. Hermes no longer ships a manifest generator;
+`provides_tools`, `provides_hooks` and `provides_middleware` document the
+capabilities the plugin registers and must be updated alongside registration
+changes. Validate them against the real runtime contracts:
 
 ```
-hermes plugins manifest
+hermes plugins validate plugins/hermes
+hermes plugins doctor plugins/hermes --ci
 ```
 
-to regenerate them after changing registrations. Do not hand-edit those
-generated fields or they will drift from the code.
+The validator fails when a tool, hook or middleware is registered without a
+matching manifest entry and warns when a declared capability is not registered.
 
 ## Configuration
 
