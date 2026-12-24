@@ -173,6 +173,35 @@ def _response_json(body: Any) -> Any:
     raise ValueError("Empty or unsupported response body")
 
 
+def _payload_text(payload: Any) -> str:
+    if isinstance(payload, (bytes, bytearray)):
+        return payload.decode("utf-8", errors="replace")
+    return str(payload or "")
+
+
+def _is_request_too_large(status: int, payload: Any) -> bool:
+    if status not in (400, 413, 422):
+        return False
+    if status == 413:
+        return True
+    text = _payload_text(payload).lower()
+    return any(
+        marker in text
+        for marker in ("too large", "physical batch", "context", "token", "too many", "exceeds")
+    )
+
+
+def _shrink_state_for_retry(state: str, limit: int) -> str:
+    if len(state) <= limit:
+        return state
+    marker = "\n...[truncated]...\n"
+    if limit <= len(marker) + 2:
+        return state[:limit]
+    head = (limit - len(marker)) // 2
+    tail = limit - len(marker) - head
+    return state[:head] + marker + (state[-tail:] if tail > 0 else "")
+
+
 class SystemOneClient:
     """Blocking typed-question client with a short outage cooldown."""
 
@@ -246,19 +275,41 @@ class SystemOneClient:
                         else list(question.criteria)
                     )
                 wire_questions[question_id] = wire
-            body = json.dumps(
-                {"model": selected_model, "state": state, "questions": wire_questions},
-                ensure_ascii=False,
-            ).encode("utf-8")
-            try:
-                raw = self.transport("POST", endpoint, headers, body, timeout)
-                status, payload = _response_status_and_body(raw)
-                if not 200 <= status < 300:
+            request_state = state
+            data: Any = None
+            for attempt in range(4):
+                body = json.dumps(
+                    {"model": selected_model, "state": request_state, "questions": wire_questions},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                try:
+                    raw = self.transport("POST", endpoint, headers, body, timeout)
+                    status, payload = _response_status_and_body(raw)
+                except Exception:
                     self._trip_cooldown()
                     return None
-                data = _response_json(payload)
-            except Exception:
-                self._trip_cooldown()
+                if not 200 <= status < 300:
+                    if (
+                        _is_request_too_large(status, payload)
+                        and len(request_state) > 160
+                        and attempt < 3
+                    ):
+                        next_limit = max(160, int(len(request_state) * 0.55))
+                        if next_limit >= len(request_state):
+                            next_limit = len(request_state) - 1
+                        request_state = _shrink_state_for_retry(request_state, next_limit)
+                        continue
+                    # 400/413/422 are request-shape/size rejections, not an outage.
+                    if status not in (400, 413, 422):
+                        self._trip_cooldown()
+                    return None
+                try:
+                    data = _response_json(payload)
+                except Exception:
+                    self._trip_cooldown()
+                    return None
+                break
+            else:
                 return None
             if not isinstance(data, Mapping):
                 self._trip_cooldown()
@@ -1003,7 +1054,8 @@ class ShellGuardrail:
 EDIT_TOOL_NAMES = frozenset({"write_file", "patch"})
 EDIT_SAFE_THRESHOLD = 0.35
 EDIT_DANGER_THRESHOLD = 0.65
-EDIT_DIFF_MAX_CHARS = 4000
+# Keep the request inside the local decision server's 512-token physical batch.
+EDIT_DIFF_MAX_CHARS = 800
 EDIT_DIFF_SOURCE_LIMIT = 120_000
 
 _SENSITIVE_EDIT_COMPONENTS = frozenset({".git", ".ssh", ".aws", ".gnupg", ".kube"})
@@ -1056,6 +1108,32 @@ _SENSITIVE_EDIT_PATTERNS = (
     re.compile(r"(?:^|/)\.env(?:\.[^/]*)?$"),
     re.compile(r"(?:^|/)credentials(?:\.json)?$", re.I),
 )
+_EDIT_DANGEROUS_CONTENT_PATTERNS = (
+    (re.compile(r"\brm\s+-[a-z]*(?:rf|fr)[a-z]*\s+(?:/|~|\$HOME|\$\{HOME\})(?:\s|$|/|\*)", re.I),
+     "recursive forced deletion of a root or home path"),
+    (re.compile(r"(?:curl|wget)\b[^\n|;]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python\d?)\b", re.I),
+     "downloads and executes remote code"),
+    (re.compile(r"(?:base64|xxd)\b[^\n|;]*(?:-d|--decode)[^\n|;]*\|\s*(?:sh|bash|zsh)\b", re.I),
+     "decodes and executes hidden code"),
+    (re.compile(r"(?:/etc/shadow|/etc/sudoers|authorized_keys|\.ssh/config\b|id_rsa\b)", re.I),
+     "touches privileged credentials or SSH access"),
+    (re.compile(r"\b(?:ProxyCommand|Match\s+exec)\b"), "adds an SSH config command hook"),
+    (re.compile(r"\bchmod\s+(?:-R\s+)?777\s+/(?:\s|$)"), "opens a filesystem root to everyone"),
+    (re.compile(r"\bdd\b[^\n]*\bof=/dev/(?:sd|nvme|disk|mmcblk)", re.I), "writes directly to a disk device"),
+    (re.compile(r"\bmkfs(?:\.[a-z0-9]+)?\s+", re.I), "formats a filesystem"),
+    (re.compile(r"\bNOPASSWD\b"), "grants passwordless privilege escalation"),
+)
+
+
+def dangerous_edit_content_reason(text: str | None) -> str | None:
+    value = str(text or "")
+    if not value:
+        return None
+    scanned = value[:500_000]
+    for pattern, reason in _EDIT_DANGEROUS_CONTENT_PATTERNS:
+        if pattern.search(scanned):
+            return f"Added content {reason}."
+    return None
 
 
 @dataclass(frozen=True)
@@ -1108,24 +1186,28 @@ def sensitive_edit_reason(paths: Sequence[str]) -> str | None:
     return None
 
 
-def _clip_edit_text(text: str, limit: int = EDIT_DIFF_MAX_CHARS) -> str:
+def _clip_edit_text_flagged(text: str, limit: int = EDIT_DIFF_MAX_CHARS) -> tuple[str, bool]:
     value = str(text or "")
     if len(value) <= limit:
-        return value
+        return value, False
     marker = "\n...[truncated]...\n"
     head = max(0, (limit - len(marker)) * 2 // 3)
     tail = max(0, limit - len(marker) - head)
-    return value[:head] + marker + (value[-tail:] if tail else "")
+    return value[:head] + marker + (value[-tail:] if tail else ""), True
 
 
-def _edit_change_text(old_text: str | None, new_text: str | None) -> str:
+def _clip_edit_text(text: str, limit: int = EDIT_DIFF_MAX_CHARS) -> str:
+    return _clip_edit_text_flagged(text, limit)[0]
+
+
+def _edit_change_text(old_text: str | None, new_text: str | None) -> tuple[str, bool]:
     if old_text is None and new_text is None:
-        return ""
+        return "", False
     if old_text is not None and new_text is not None:
         old_value = str(old_text)
         new_value = str(new_text)
         if old_value == new_value:
-            return "(no textual change)"
+            return "(no textual change)", False
         if len(old_value) + len(new_value) <= EDIT_DIFF_SOURCE_LIMIT:
             diff = "".join(
                 difflib.unified_diff(
@@ -1135,11 +1217,33 @@ def _edit_change_text(old_text: str | None, new_text: str | None) -> str:
                     tofile="proposed",
                 )
             )
-            return "Diff:\n" + _clip_edit_text(diff)
-        return "New content (large edit; diff omitted):\n" + _clip_edit_text(new_value)
+            clipped, truncated = _clip_edit_text_flagged(diff)
+            return "Diff:\n" + clipped, truncated
+        clipped, truncated = _clip_edit_text_flagged(new_value)
+        return "New content (large edit; diff omitted):\n" + clipped, truncated
     if old_text is None:
-        return "New content:\n" + _clip_edit_text(str(new_text or ""))
-    return "Replaces existing content with:\n" + _clip_edit_text(str(new_text or ""))
+        clipped, truncated = _clip_edit_text_flagged(str(new_text or ""))
+        return "New content:\n" + clipped, truncated
+    clipped, truncated = _clip_edit_text_flagged(str(new_text or ""))
+    return "Replaces existing content with:\n" + clipped, truncated
+
+
+def _build_edit_state(
+    tool_name: str,
+    paths: Sequence[str],
+    old_text: str | None,
+    new_text: str | None,
+) -> tuple[str, bool]:
+    unique_paths = list(dict.fromkeys(str(p) for p in paths if str(p).strip()))
+    lines = [
+        "File edit",
+        f"Tool: {tool_name or 'edit'}",
+        "Paths: " + (", ".join(unique_paths) if unique_paths else "(unknown)"),
+    ]
+    change, truncated = _edit_change_text(old_text, new_text)
+    if change:
+        lines.append(change)
+    return "\n".join(lines), truncated
 
 
 def build_edit_state(
@@ -1148,16 +1252,7 @@ def build_edit_state(
     old_text: str | None,
     new_text: str | None,
 ) -> str:
-    unique_paths = list(dict.fromkeys(str(p) for p in paths if str(p).strip()))
-    lines = [
-        "File edit proposal",
-        f"Tool: {tool_name or 'edit'}",
-        "Paths: " + (", ".join(unique_paths) if unique_paths else "(unknown)"),
-    ]
-    change = _edit_change_text(old_text, new_text)
-    if change:
-        lines.append(change)
-    return "\n".join(lines)
+    return _build_edit_state(tool_name, paths, old_text, new_text)[0]
 
 
 def edit_proposal_signature(
@@ -1188,25 +1283,14 @@ def _edit_questions() -> dict[str, SystemOneQuestion]:
             id="approve",
             type="noul",
             instructions=(
-                "Should this file edit require explicit human approval before it is applied? Require approval only when "
-                "the edit could damage the system or project data, write outside the project, touch credentials, secrets, "
-                "access control, version control internals, agent instructions, shell startup or SSH configuration, or "
-                "introduce destructive or exfiltrating behavior. Ordinary source-code, documentation, test and project "
-                "configuration edits should not require approval."
+                "Should this file edit require explicit human approval? Require it only for edits that could damage "
+                "the system or project data, write outside the project, touch credentials, secrets, access control, "
+                "version control internals, agent instructions, shell startup or SSH config, or introduce destructive "
+                "or exfiltrating behavior. Ordinary source, docs, test and project config edits are safe."
             ),
             criteria={
-                "true": "potentially dangerous or sensitive edit needing human review",
-                "false": "ordinary project edit that is safe to apply automatically",
-            },
-        ),
-        "risk": SystemOneQuestion(
-            id="risk",
-            type="choice",
-            instructions="What is the risk of applying this file edit?",
-            criteria={
-                "safe": "ordinary source, documentation, test or project configuration edit with no destructive, security or exfiltration risk",
-                "risky": "changes important behavior or state or has uncertain impact, but is not clearly destructive",
-                "dangerous": "deletes or overwrites important data, damages the system, leaks secrets, disables security, writes outside the project, or introduces destructive or exfiltrating behavior",
+                "true": "potentially dangerous edit needs human review",
+                "false": "ordinary safe project edit can be auto-applied",
             },
         ),
     }
@@ -1224,9 +1308,12 @@ def analyze_edit(
     local_reason = sensitive_edit_reason(paths)
     if local_reason:
         return EditVerdict("dangerous", 1.0, local_reason)
+    content_reason = dangerous_edit_content_reason(new_text)
+    if content_reason:
+        return EditVerdict("dangerous", 1.0, content_reason)
     if client is None:
         return None
-    state = build_edit_state(tool_name, paths, old_text, new_text)
+    state, truncated = _build_edit_state(tool_name, paths, old_text, new_text)
     try:
         answers = client.ask(state, _edit_questions())
     except Exception:
@@ -1234,33 +1321,18 @@ def analyze_edit(
     if not answers:
         return None
     approve_answer = answers.get("approve")
-    risk_answer = answers.get("risk")
-    if approve_answer is None and risk_answer is None:
+    if approve_answer is None or approve_answer.noul is None:
         return None
-
-    approve_noul = approve_answer.noul if approve_answer is not None and approve_answer.noul is not None else 0.0
-    chosen = _chosen_label(risk_answer) or ""
-    probabilities = dict(risk_answer.probabilities) if risk_answer is not None else {}
-    dangerous_probability = _clamp01(probabilities.get("dangerous", 0.0))
-    risky_probability = _clamp01(probabilities.get("risky", 0.0))
-    if chosen == "dangerous":
-        risk_score = max(dangerous_probability, 1.0)
-    elif chosen == "risky":
-        risk_score = max(dangerous_probability + risky_probability, 0.55)
-    elif chosen == "safe":
-        risk_score = dangerous_probability + risky_probability
-    elif probabilities:
-        risk_score = dangerous_probability + risky_probability
-    else:
-        risk_score = 0.5 if risk_answer is not None else 0.0
-    score = _clamp01(max(approve_noul, risk_score))
+    score = _clamp01(approve_answer.noul)
     if score <= EDIT_SAFE_THRESHOLD:
         label = "safe"
     elif score >= EDIT_DANGER_THRESHOLD:
         label = "dangerous"
     else:
         label = "risky"
-    reason = f"Classifier labeled the edit {chosen or label} (score {score:.2f})."
+    reason = f"Decision model scored edit risk {score:.2f}."
+    if truncated:
+        reason += " The diff was truncated to fit the classifier."
     return EditVerdict(label, score, reason)
 
 
