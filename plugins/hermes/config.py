@@ -911,12 +911,13 @@ def default_http_transport(
     method: str,
     url: str,
     headers: Mapping[str, str],
-    body: bytes | None,
+    body: bytes | str | bytearray | None,
     timeout_s: float,
 ) -> tuple[int, bytes]:
+    data = body.encode("utf-8") if isinstance(body, str) else bytes(body) if body else None
     request = urllib.request.Request(
         url,
-        data=body if body else None,
+        data=data,
         headers=dict(headers),
         method=method.upper(),
     )

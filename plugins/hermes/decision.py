@@ -249,7 +249,7 @@ class SystemOneClient:
             body = json.dumps(
                 {"model": selected_model, "state": state, "questions": wire_questions},
                 ensure_ascii=False,
-            )
+            ).encode("utf-8")
             try:
                 raw = self.transport("POST", endpoint, headers, body, timeout)
                 status, payload = _response_status_and_body(raw)
