@@ -34,7 +34,7 @@ before config resolves; a missing backend disables only its dependent features.
 | `burst.py` | Burst-mode configuration, subagent guidance, concurrency guard and `burst_wait`. |
 | `search.py` | Lexical tool deferral (`[d]` stubs) and `cardinal_tool_search`, which reveals deferred tool schemas for the rest of a session. |
 | `plugin.py` | Hermes SDK plugin builder, hook/middleware registration, setup reload and legacy `register(ctx)` entry. |
-| `acp_bridge.py` | Wraps Hermes' ACP edit-approval functions so the edit guardrail can auto-approve safe edits; guarded no-op when the module is absent and disabled under host isolation. |
+| `acp_bridge.py` | Installs a classifier-aware ACP edit-approval requester through the module's context-local setter from `tool_request` middleware; no runtime rebinding of Hermes core, and a guarded no-op when the module is absent. |
 | `compat.py` | Legacy-host adapter and capability shims where SDK middleware is unavailable. |
 | `__init__.py` | SDK-first entry and legacy fallback export. |
 
@@ -49,7 +49,7 @@ are operational guidance, not executable code.
 | Workflow task type | `decision.py` | Decision model | One typed `choice` question per conversation from a one-sentence request summary; selects the persistent workflow instructions (Information, General, Documentation, Document Review, Code, Code Review). Classifier failure leaves the conversation unclassified. |
 | Staged confidence | `decision.py` | Decision model | `systemone_check_confidence` grades coverage and quality at `plan`, `draft` and `final`; `CONTINUE` / `VERIFY` / `COMPLETE` / `RESTART` directs the next step. Outages fail open. |
 | Shell guardrail | `decision.py` | Decision model plus local pre-screen | Ordinary development commands are allowed without a model call; structural risks are confirmed by typed questions. Confident danger blocks the command, uncertain risk asks for approval. The only safety verdict allowed to block. |
-| Edit approval guardrail | `decision.py`, `acp_bridge.py` | Decision model plus ACP host module | Auto-approves `write_file`/`patch` proposals that pass the sensitive-path/content pre-screen and a compact `noul` risk score at or below `0.35`; risky, dangerous or unavailable verdicts keep the editor prompt. Oversized local requests shrink and retry without tripping the outage cooldown. |
+| Edit approval guardrail | `decision.py`, `acp_bridge.py` | Decision model plus `tool_request` middleware and ACP requester context | Auto-approves `write_file`/`patch` proposals that pass the sensitive-path/content pre-screen and a compact `noul` risk score at or below `0.35`; risky, dangerous, sensitive or unavailable verdicts delegate to the editor prompt. Oversized local requests shrink and retry without tripping the outage cooldown. |
 | Semantic search | `embeddings.py` | Embeddings endpoint | `semantic_search` over bounded text chunks with file paths and line ranges; vendor/credential files skipped, index refreshed incrementally. Unreachable endpoint suggests `grep`/`read`. |
 | Project memory | `memory.py` | Embeddings plus a `.ai/` directory | `.ai/LONGTERM.md` retrieval and explicit/additional durable-fact capture; `cardinal_remember` / `cardinal_forget` edit it. Inert outside projects with `.ai/`. |
 | User preference memory | `memory.py` | Embeddings | Repository-agnostic standing preferences via `cardinal_remember_user` / `cardinal_forget_user`. Repository instructions and `.ai/` docs always win conflicts. |

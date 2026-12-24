@@ -302,12 +302,6 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
             runtime.reconfigure(snapshot)
         except Exception:
             pass
-        try:
-            from .acp_bridge import install_acp_edit_guard
-
-            install_acp_edit_guard(runtime)
-        except Exception:
-            pass
 
     for registrar in ("setup", "initializer"):
         method = getattr(plugin, registrar, None)
@@ -543,6 +537,18 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
                 return None
         except Exception:
             pass
+        try:
+            @plugin.middleware(_target(middleware_domain, "tool_request"))
+            def on_tool_request(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    from .acp_bridge import install_acp_edit_guard
+
+                    install_acp_edit_guard(runtime)
+                except Exception:
+                    pass
+                return None
+        except Exception:
+            pass
 
     if terminal_domain is not None:
         @_on(plugin, _target(terminal_domain, "transform_output"))
@@ -558,12 +564,6 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
                 return None
             return sdk.ReplaceOutput(compressed)
 
-    try:
-        from .acp_bridge import install_acp_edit_guard
-
-        install_acp_edit_guard(runtime)
-    except Exception:
-        pass
     return plugin
 
 

@@ -387,6 +387,17 @@ class LegacyAdapter:
         self._register_hook("transform_llm_output", transform_llm_output)
         self._register_hook("subagent_start", subagent_start)
         self._register_hook("subagent_stop", subagent_stop)
+
+        def tool_request_middleware(*args: Any, **kwargs: Any) -> None:
+            try:
+                from .acp_bridge import install_acp_edit_guard
+
+                install_acp_edit_guard(runtime)
+            except Exception:
+                pass
+            return None
+
+        self._register_middleware("tool_request", tool_request_middleware)
         self._register_middleware("llm_request", llm_request_middleware)
 
         register_skill = getattr(self.ctx, "register_skill", None)
@@ -409,12 +420,6 @@ class LegacyAdapter:
                         continue
                     except Exception:
                         break
-        try:
-            from .acp_bridge import install_acp_edit_guard
-
-            install_acp_edit_guard(runtime)
-        except Exception:
-            pass
         return self
 
 

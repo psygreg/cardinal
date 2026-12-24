@@ -218,3 +218,4 @@ provides_hooks:
   - transform_tool_result
 provides_middleware:
   - llm_request
+  - tool_request

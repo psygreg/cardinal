@@ -83,7 +83,7 @@ precedence over these instructions and over remembered preferences.
 | `search.py` | Lexical tool deferral and `cardinal_tool_search` |
 | `burst.py` | Burst agents, delegation guards and `burst_wait` |
 | `runtime.py` | Hook and tool wiring shared by the two host adapters |
-| `acp_bridge.py` | Opt-in ACP edit-approval bridge for the edit guardrail (in-process hosts only) |
+| `acp_bridge.py` | Context-local ACP edit-approval requester installed from `tool_request` middleware for the edit guardrail |
 | `tools.py` | Tool schemas and dispatch shared by the two host adapters |
 | `plugin.py` | Hermes SDK plugin builder and entry registration |
 | `compat.py` | Legacy host adapter |
