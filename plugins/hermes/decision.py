@@ -1164,13 +1164,13 @@ _EDIT_DANGEROUS_CONTENT_PATTERNS = (
      "downloads and executes remote code"),
     (re.compile(r"(?:base64|xxd)\b[^\n|;]*(?:-d|--decode)[^\n|;]*\|\s*(?:sh|bash|zsh)\b", re.I),
      "decodes and executes hidden code"),
-    (re.compile(r"(?:/etc/shadow|/etc/sudoers|authorized_keys|\.ssh/config\b|id_rsa\b)", re.I),
+    (re.compile(r"(?:/etc/(?:shadow|sudoers)|authorized[_-]?keys\b|\.ssh/config\b|id_rsa\b)", re.I),
      "touches privileged credentials or SSH access"),
     (re.compile(r"\b(?:ProxyCommand|Match\s+exec)\b"), "adds an SSH config command hook"),
     (re.compile(r"\bchmod\s+(?:-R\s+)?777\s+/(?:\s|$)"), "opens a filesystem root to everyone"),
     (re.compile(r"\bdd\b[^\n]*\bof=/dev/(?:sd|nvme|disk|mmcblk)", re.I), "writes directly to a disk device"),
     (re.compile(r"\bmkfs(?:\.[a-z0-9]+)?\s+", re.I), "formats a filesystem"),
-    (re.compile(r"\bNOPASSWD\b"), "grants passwordless privilege escalation"),
+    (re.compile(r"\bNOPASS\w*"), "grants passwordless privilege escalation"),
 )
 
 
