@@ -77,18 +77,25 @@ conversation.
 - `decision.fallbackModel`, `decision.contextWindow`, and `decision.apiKey` are
   optional and live in the same block.
 - `decision.workflowTask` (default `true`) classifies the conversation's
-  opening request as Information, General, Documentation or Code and
-  injects the matching workflow instructions on every model call.
-  General covers tasks that do not fit the other workflows and should be done
-  straightforwardly and objectively; Documentation covers writing or editing
-  docs for a subject or set of subjects in one or many files, with investigation
-  and fact verification but no code, config or product change; Code covers
+  opening request as Information, General, Documentation, Document Review, Code
+  or Code Review and injects the matching workflow instructions on every model
+  call. General covers tasks that do not fit the other workflows and should be
+  done straightforwardly and objectively; Documentation covers writing or
+  editing docs for a subject or set of subjects in one or many files, with
+  investigation and fact verification but no code, config or product change;
+  Document Review covers proofreading or auditing an existing document for
+  factual accuracy, spelling, grammar, punctuation, syntax, terminology,
+  repetition and subtle writing mistakes without rewriting it; Code covers
   planned code, config or tooling work and adds accuracy and cleanliness rules
   such as following local conventions, running available linters, formatters,
-  type checks and tests, and keeping comments short and purposeful.
-  Documentation-only work is never promoted to Code. A conversation keeps its first classification; classifier
-  failure leaves it uninjected. Only the main conversation is classified;
-  subagent child sessions are excluded.
+  type checks and tests, and keeping comments short and purposeful; Code Review
+  covers reviewing a pull request, diff, patch or contributed code for bugs,
+  unintended interactions with the existing codebase, missing case handling and
+  test gaps, confirming findings with temporary tests or harnesses when
+  practical. Documentation-only and review-only work stays on its own type; a
+  request to fix or implement changes is Code. A conversation keeps its first
+  classification; classifier failure leaves it uninjected. Only the main
+  conversation is classified; subagent child sessions are excluded.
 - OpenCode Go uses the account signed in through the OpenCode integration; no
   separate key is needed. An explicit `decision.apiKey` (prefer `{env:NAME}`)
   still wins.
@@ -124,8 +131,8 @@ availability can change; the automatic selection reads the live catalog.
 
 The optional `burst` block registers native subagents, `burst-explore`
 (read-only exploration) and `burst-worker` (file edits), that the main agent
-launches with the host's `subagent` tool for general, documentation and
-code conversations; when the optional `obscura` integration is also enabled, a
+launches with the host's `subagent` tool for general, documentation, document
+review, code and code review conversations; when the optional `obscura` integration is also enabled, a
 third `burst-fetcher` agent specializes in web operations through Obscura tools.
 A fetcher gets one narrow, self-contained web assignment with an explicit scope
 and stop condition (target URLs, selectors or questions plus the exact answer or
@@ -419,9 +426,15 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   (gather and present only), General (tasks that do not fit the other workflows
   and should be done straightforwardly and objectively), Documentation (writing
   or editing docs for a subject or set of subjects in one or many files; complex
-  docs-only work stays Documentation and is never promoted) or Code (planning,
-  deeper verification and careful execution, with accuracy and cleanliness rules
-  such as running available linters and avoiding long comments). The matching instruction payload is returned immediately
+  docs-only work stays Documentation and is never promoted), Document Review
+  (proofreading or auditing an existing document for factual accuracy,
+  orthography, syntax, terminology, repetition and subtle writing mistakes
+  without rewriting it), Code (planning, deeper verification and careful
+  execution, with accuracy and cleanliness rules such as running available
+  linters and avoiding long comments) or Code Review (reviewing a pull request,
+  diff or contributed code for bugs, unintended interactions with the existing
+  codebase, missing case handling and test gaps, using temporary tests or
+  harnesses when practical). The matching instruction payload is returned immediately
   and injected on every later model call; the type stays fixed for the whole
   conversation. Only the main
   conversation is classified: subagent child sessions receive no nudge, no
@@ -463,7 +476,7 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   compared with each skill description and the closest matches are suggested.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
-  General, Documentation or Code conversation keeps a `.ai/SHORTTERM.md` thought cache
+  General, Documentation, Document Review, Code or Code Review conversation keeps a `.ai/SHORTTERM.md` thought cache
   for the current task. Only substantive findings are extracted from the
   agent's reasoning blocks — repository facts, function structures and call
   chains, web-fetched information, root causes and constraints — and accumulate

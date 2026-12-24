@@ -414,11 +414,18 @@ class CardinalRuntime:
                 provider if isinstance(provider, str) else None,
             )
         )
+        task_type = self._task_types.get(key)
+        if task_type == "document-review":
+            kind = "docs"
+        elif task_type == "code-review":
+            kind = "code"
+        else:
+            kind = enhancer.route_task_kind(task_type or self._queries.get(key, ""))
         info = {
             "model": model,
             "provider": provider,
             "context_window": detected_window,
-            "kind": enhancer.route_task_kind(self._task_types.get(key) or self._queries.get(key, "")),
+            "kind": kind,
         }
         self._tiny_active[key] = info
         return info
@@ -561,7 +568,7 @@ class CardinalRuntime:
     def _burst_guidance_text(self, key: str) -> str:
         if not self.config.burst or not self.config.burst.enabled:
             return ""
-        if self._task_types.get(key) != "code":
+        if self._task_types.get(key) not in {"code", "code-review", "document-review"}:
             return ""
         limit = self.burst.limit
         guidance = burst_module.burst_guidance(limit, self.burst.fetcher_enabled)
@@ -1132,7 +1139,10 @@ class CardinalRuntime:
         if not self._short_term_enabled():
             return "Short-term memory is disabled."
         if not self._short_term_allowed(key):
-            return "Short-term task memory is only used for general, documentation, and code tasks."
+            return (
+                "Short-term task memory is only used for general, documentation, document review, "
+                "code, and code review tasks."
+            )
         memory = self._short_term(key)
         if not memory.enabled:
             return "Short-term memory is unavailable because this project has no .ai/ directory."
@@ -1151,7 +1161,10 @@ class CardinalRuntime:
         if not self._short_term_enabled():
             return "Short-term memory is disabled."
         if not self._short_term_allowed(key):
-            return "Short-term task memory is only used for general, documentation, and code tasks."
+            return (
+                "Short-term task memory is only used for general, documentation, document review, "
+                "code, and code review tasks."
+            )
         memory = self._short_term(key)
         if not memory.enabled:
             return "Short-term memory is unavailable because this project has no .ai/ directory."
@@ -1186,7 +1199,10 @@ class CardinalRuntime:
         if not self._short_term_enabled():
             return "Short-term memory is disabled."
         if not self._short_term_allowed(key):
-            return "Short-term task memory is only used for general, documentation, and code tasks."
+            return (
+                "Short-term task memory is only used for general, documentation, document review, "
+                "code, and code review tasks."
+            )
         memory = self._short_term(key)
         if not memory.enabled:
             return "Short-term memory is unavailable because this project has no .ai/ directory."

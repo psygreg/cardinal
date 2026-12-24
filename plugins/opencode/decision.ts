@@ -501,7 +501,13 @@ export function reasoningOfMessage(msg: any): string {
 // multiple turns. Information questions do not accumulate task state, so the
 // cache would be noise there.
 export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boolean {
-  return type === "general" || type === "documentation" || type === "code";
+  return (
+    type === "general" ||
+    type === "documentation" ||
+    type === "document-review" ||
+    type === "code" ||
+    type === "code-review"
+  );
 }
 
 export function buildShortTermMemoryNote(planSummary = "", noGoalInProgress = false): string {
@@ -1155,13 +1161,21 @@ export const WORKFLOW_TASK_SUMMARY_MAX_CHARS = 1_200;
 // covers both straightforward and complex documentation tasks.
 export const WORKFLOW_CODE_MARGIN = 0.15;
 
-export type WorkflowTaskType = "information" | "general" | "documentation" | "code";
+export type WorkflowTaskType =
+  | "information"
+  | "general"
+  | "documentation"
+  | "document-review"
+  | "code"
+  | "code-review";
 
 export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
   information: "Information",
   general: "General",
   documentation: "Documentation",
+  "document-review": "Document Review",
   code: "Code",
+  "code-review": "Code Review",
 };
 
 // The payloads are injected verbatim; each one is the complete workflow policy
@@ -1176,6 +1190,10 @@ export const WORKFLOW_TASK_INSTRUCTIONS: Record<WorkflowTaskType, string> = {
     "Investigate, verify and document precisely the requested targets, judging if the piece requires a more informal or technical approach based on its likely intended target audience: if non-technically knowledgeable of the subject, use simpler language and enrich it with examples where more complex concepts need to be explained; if technically knowledgeable, make it detailed and deep, and leave examples only for very complex sections. Write so the documentation reads naturally, as if a person wrote it for this reader: lead with what the reader needs, use plain specific wording and simple verbs (is, are, has), vary sentence rhythm, and use lists only for real steps or comparisons. Cut sales language, inflated claims, stock AI phrases (such as delve, crucial, robust, landscape, showcase, testament, underscore), forced triads, staged openers, one-line closers, repeated sentence openings, stacked hedges, decorative bold or emoji headings, chatbot residue and commentary about the document itself. Keep code blocks, commands, paths, links, names, dates, numbers, quotations and warnings exact, and never trade away accuracy or a needed next step for style.",
   code:
     "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any ambiguous possibilities in doing so. Write accurate, clean code that follows the codebase's existing conventions: read the surrounding code before editing, keep changes focused, and handle errors explicitly instead of guessing. After editing, run the project's linters, formatters and type checks when they are available, and verify the result with tests or other checks when possible. Keep comments short and purposeful: explain intent or non-obvious constraints, avoid long or redundant comments that narrate the code, and remove stale or commented-out code.",
+  "document-review":
+    "Review the document carefully without rewriting it unless asked: check factual accuracy, claims, names, numbers, dates, links and quotations against reliable sources (search the web when the document makes external or time-sensitive claims), and verify that statements are internally consistent and not contradicted by the document itself. Check orthography, spelling, grammar, punctuation, syntax, agreement, tense, capitalization and terminology consistency, and look for subtle writing mistakes such as repetition, repeated words, monotonous sentence openings, overused phrases, filler, redundancy, unclear antecedents, inconsistent formatting and awkward or ambiguous wording. Separate objective errors from stylistic preferences, quote the exact affected text with a concrete correction or suggested replacement, explain why it is wrong when useful, group findings by severity or section, and state which claims could not be verified; make edits only when the user asks for them.",
+  "code-review":
+    "Review the code change like a rigorous pull-request review rather than implementing the feature: establish what the change is meant to do, inspect the full diff and the surrounding code and callers in the existing codebase before judging it, and look for bugs, logic errors, regressions, unintended interactions with existing behavior or interfaces, missing error and edge-case handling, unsafe assumptions, concurrency or resource leaks, security issues, performance problems, missing or weak tests, and deviations from the project's conventions. Trace suspected problems to concrete execution paths instead of speculating; when a finding can be exercised, write and run a temporary test harness or focused test (and the project's linters, type checks or test suite when available) to confirm the failure or validate the change, and remove throwaway harnesses when done. Report prioritized findings with file and line references, reproduction steps or failing cases, and a clear rationale; distinguish confirmed defects from questions and minor style suggestions, call out missing test coverage, and do not modify code unless the user asks for a fix.",
 };
 
 // ---- LOCAL SHELL COMMAND ANALYSIS ----
@@ -4311,6 +4329,27 @@ function normalizeWorkflowTaskType(value: unknown): WorkflowTaskType | null {
     return "documentation";
   }
   if (
+    normalized === "document-review" ||
+    normalized === "doc-review" ||
+    normalized === "docs-review" ||
+    normalized === "review-document" ||
+    normalized === "review-docs" ||
+    normalized === "proofread" ||
+    normalized === "proofreading" ||
+    normalized === "text-review"
+  ) {
+    return "document-review";
+  }
+  if (
+    normalized === "code-review" ||
+    normalized === "pr-review" ||
+    normalized === "pull-request-review" ||
+    normalized === "review-code" ||
+    normalized === "review-pr"
+  ) {
+    return "code-review";
+  }
+  if (
     normalized === "code" ||
     normalized === "coding" ||
     normalized === "programming" ||
@@ -4399,13 +4438,17 @@ export function workflowTaskPrompt(summary: string): {
         instructions: "Which workflow should the agent follow for this request? Choose exactly one option.",
         criteria: {
           information:
-            "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews, how-to answers or explanations of code and bugs delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable. Requests that only ask to explain, investigate, summarize, compare or diagnose code behavior, with no requested edit, remain Information even when they mention source files or ask what causes a bug.",
+            "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews, how-to answers or explanations of code and bugs delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable. Requests that only ask to explain, investigate, summarize, compare or diagnose code behavior, with no requested edit, remain Information even when they mention source files or ask what causes a bug. Requests to review a document or a code change are Document Review or Code Review, not Information.",
           general:
-            "A task that does not fit the Information, Documentation or Code workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact, focused mechanical edit or single-value config change. Includes small scripts, even one generating docs or a table of contents, plus typo, broken-link, heading, formatting, version, metadata, default-port, table-of-contents or front-matter setup, even when the edit touches a docs, README or config file. Not authoring documentation content and not a planned multi-file code change.",
+            "A task that does not fit the Information, Documentation, Document Review, Code or Code Review workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact, focused mechanical edit or single-value config change. Includes small scripts, even one generating docs or a table of contents, plus a single typo, broken-link, heading, formatting, version, metadata, default-port, table-of-contents or front-matter setup, even when the edit touches a docs, README or config file. Not authoring documentation content, not a full document review and not a planned multi-file code change.",
           documentation:
-            "Authoring or improving documentation content for a subject: creating, rewriting, proofreading, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Code, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Mechanical edits to docs files that only add or fix a table of contents, front matter, heading, broken link, typo, formatting or version metadata are General, not Documentation, unless they rewrite or author actual documentation content. Explaining in chat is Information. Crucial: if the work also adds or changes any code, script, generator, site configuration or theme, the task is Code even when the main deliverable is a README, guide or docs page.",
+            "Authoring or improving documentation content for a subject: creating, rewriting, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Code, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Reviewing or proofreading an existing document for errors without rewriting or authoring new content is Document Review; a single typo or broken-link fix is General. Explaining in chat is Information. Crucial: if the work also adds or changes any code, script, generator, site configuration or theme, the task is Code even when the main deliverable is a README, guide or docs page.",
+          "document-review":
+            "Reviewing, proofreading, auditing or fact-checking an existing document for correctness and clarity without authoring new content or changing code: factual accuracy and unsupported claims, spelling or orthography, grammar, punctuation, syntax, agreement, terminology and formatting consistency, repeated words or phrases, monotonous sentence openings, overuse of filler, redundancy, contradictions and awkward or ambiguous wording. The deliverable is a report of issues with exact quoted text and concrete corrections; if the user asks to rewrite, expand, translate or write the content itself, that is Documentation. A single typo or quick mechanical fix is General, not a full review.",
           code:
-            "A code, config or tooling job needing a plan: several dependent steps or requirements, multiple files or areas, a new module or subsystem, exploration plus implementation. A request that explicitly asks to fix, update, implement, add, refactor or change code is Code even when it starts by asking to research, read, inspect or explain how that code works. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Code even in one file, unless every change is docs content only (Documentation). A single small script or single-value config change is General.",
+            "A code, config or tooling job needing a plan and implementation: several dependent steps or requirements, multiple files or areas, a new module or subsystem, exploration plus implementation. A request that explicitly asks to fix, update, implement, add, refactor or change code is Code even when it starts by asking to research, read, inspect or explain how that code works. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Code even in one file, unless every change is docs content only (Documentation). A request to review a pull request and then implement the fix is Code; review-only work is Code Review. A single small script or single-value config change is General.",
+          "code-review":
+            "Reviewing a pull request, diff, patch, commit or contributed code for correctness and quality without implementing the feature: bugs, logic errors, regressions, unintended interactions or broken assumptions with the existing codebase and its callers, missing error handling and edge cases, unsafe inputs, concurrency or resource leaks, security or performance problems, missing or weak tests, and deviations from project conventions. The deliverable is prioritized findings with file and line references, rationale and reproduction or test confirmation; if the user asks to implement, fix, refactor or modify the code, that is Code, not Code Review.",
         },
       },
     },
@@ -4442,9 +4485,10 @@ export async function classifyWorkflowTask(
     }
     // The argmax can land on Information for research-then-change or
     // Documentation for docs combined with code; keep pure explanation and
-    // docs-only requests untouched.
+    // docs-only requests untouched. A Code Review that also asks for the fix
+    // itself becomes Code.
     if (
-      (type === "information" || type === "documentation") &&
+      (type === "information" || type === "documentation" || type === "code-review") &&
       workflowTaskSummaryRequestsCode(requestSummary)
     ) {
       type = "code";
@@ -4478,7 +4522,7 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
 export function buildWorkflowTaskRequestNote(): string {
   return (
     `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
-    `Keep every distinct requirement or deliverable the request names, and state whether the request is only to write or edit documentation or also to change code or configuration; do not compress a list of requirements into one generic goal, because that detail decides between a Documentation, General and Code task. ` +
+    `Keep every distinct requirement or deliverable the request names, and state whether the request is a review-only check of an existing document or code change/PR rather than authoring, implementing or changing files; do not compress a list of requirements into one generic goal, because that detail decides between a Document Review, Code Review, Documentation, General and Code task. ` +
     `Call it now, before any other tool; it is only available on this first model call of the opening request. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );

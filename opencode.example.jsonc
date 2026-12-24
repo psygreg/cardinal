@@ -24,8 +24,8 @@
     //                         behind cardinal_tool_search; false keeps every
     //                         tool description and schema visible.
     //
-    // The `burst` block enables Burst Mode: general, documentation and
-    // code conversations get `burst-explore` (read-only) and `burst-worker` (file
+    // The `burst` block enables Burst Mode: general, documentation, document
+    // review, code and code review conversations get `burst-explore` (read-only) and `burst-worker` (file
     // edits) as native subagents, plus `burst-fetcher` (web operations) when the
     // optional Obscura integration is also enabled. The main agent plans and
     // splits its reads and writes into the smallest self-contained assignments,
@@ -153,13 +153,13 @@
     //                  a local/LAN endpoint is probed once at <baseURL>/models
     //                  and capped at 2048; a remote endpoint defaults to 8192.
     //   workflowTask   true (default) classifies the conversation's opening
-    //                  request as Information, General, Documentation or
-    //                  Code and injects the matching workflow instructions on every
-    //                  model call; the tool is offered only on the first model
-    //                  call of that request and hidden after the first tool
-    //                  call or follow-up prompt; only the main conversation is
-    //                  classified, subagent children are excluded; false
-    //                  disables the feature.
+    //                  request as Information, General, Documentation, Document
+    //                  Review, Code or Code Review and injects the matching
+    //                  workflow instructions on every model call; the tool is
+    //                  offered only on the first model call of that request and
+    //                  hidden after the first tool call or follow-up prompt; only
+    //                  the main conversation is classified, subagent children are
+    //                  excluded; false disables the feature.
     //
     // embeddings block:
     //   provider       set to "opencode-go" or "openrouter" for a hosted
@@ -184,7 +184,7 @@
     //   memoryPrune (true; remove facts an explicit cardinal_remember
     //   supersedes, confirmed by update or negation language)
     //   shortTerm (true): per-task .ai/SHORTTERM.md thought cache for General,
-    //   Documentation and Code conversations. Reasoning-block findings are filtered
+    //   Documentation, Document Review, Code and Code Review conversations. Reasoning-block findings are filtered
     //   for substantive task facts (repository facts, function chains, external
     //   facts, root causes, constraints) by an expanded noise filter plus an embedding
     //   nearest-category relevance gate (fails open to the lexically kept lines) and a
@@ -244,7 +244,7 @@
       }
     },
 
-    // Burst Mode: general, documentation and code conversations get native
+    // Burst Mode: general, documentation, document review, code and code review conversations get native
     // `burst-explore` and `burst-worker` subagents, plus `burst-fetcher` when
     // the optional Obscura integration is also enabled. The main agent plans
     // first, splits the reads and writes it needs into narrow, self-contained

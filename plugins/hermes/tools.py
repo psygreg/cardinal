@@ -54,7 +54,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         name=TASK_TOOL,
         description=(
             "Classify the conversation once into one task workflow type "
-            "(information, general, documentation, or code). Call once per conversation."
+            "(information, general, documentation, document review, code, or code review). "
+            "Call once per conversation."
         ),
         parameters=_schema(
             {

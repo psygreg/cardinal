@@ -603,7 +603,12 @@ export default Plugin.define({
     const workflowTasksRestoredBySession = new Set<string>();
     const workflowTaskStorageKey = (sessionID: string) => `cardinal:workflowTask:${sessionID}`;
     const isWorkflowTaskType = (value: unknown): value is WorkflowTaskType =>
-      value === "information" || value === "general" || value === "documentation" || value === "code";
+      value === "information" ||
+      value === "general" ||
+      value === "documentation" ||
+      value === "document-review" ||
+      value === "code" ||
+      value === "code-review";
     // A successful read marks the session even when nothing was stored, so a
     // missing type is not re-read on every call. Storage failures fail open and
     // leave the session unmarked for a later retry.
@@ -1438,9 +1443,9 @@ export default Plugin.define({
       if (config.workflowTask && primarySession) {
         if (workflowType) {
           event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
-          // Burst Mode is advertised only for General, Documentation and
-          // Code conversations, so simple prompts keep the
-          // single-threaded flow.
+          // Burst Mode is advertised only for General, Documentation, Document
+          // Review, Code and Code Review conversations, so simple prompts keep
+          // the single-threaded flow.
           if (activeBurst && burstTaskEligible(workflowType)) {
             burstAdvertisedBySession.add(event.sessionID);
             event.system.push({ type: "text", text: buildBurstNote(activeBurst, workflowType) });
@@ -1471,13 +1476,14 @@ export default Plugin.define({
       } else if (activeBurst && primarySession) {
         // Without the task-type classifier there is nothing to gate on, so an
         // explicitly configured Burst Mode advertises itself and the main agent
-        // decides whether the request is general, documentation or a code task.
+        // decides whether the request is general, documentation, a review or a code task.
         burstAdvertisedBySession.add(event.sessionID);
         event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
       }
 
       // ---- SUB-ROUTINE B2e: SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ----
-      // General, documentation and code tasks accumulate findings across many tool calls.
+      // General, documentation, document review, code and code review tasks
+      // accumulate findings across many tool calls.
       // The reminder rides every model call of such a task so the cache is
       // consulted before extending the work, while reasoning blocks feed it in
       // the background. The file is only created inside an opted-in .ai/ dir.
@@ -1861,7 +1867,7 @@ export default Plugin.define({
         editor.add({
           name: TASK_TYPE_TOOL,
           description:
-            "Classify the opening request's workflow from a one-sentence summary (pass `summary`, not `thought`). Keep every distinct requirement; a compressed goal hides code tasks. Only available on the first model call; returns the instructions that apply to the rest of the conversation.",
+            "Classify the opening request's workflow from a one-sentence summary (pass `summary`, not `thought`). Keep every distinct requirement; a compressed goal hides code or review tasks. Only available on the first model call; returns the instructions that apply to the rest of the conversation.",
           input: {
             type: "object",
             properties: {
@@ -2341,7 +2347,8 @@ export default Plugin.define({
     // The per-task thought cache. Reasoning blocks are summarized into the
     // Findings section in the background; these tools expose the read side and
     // the explicit write side (plan and goal status). The cache applies to
-    // general, documentation and code tasks and accumulates for the whole task.
+    // general, documentation, document review, code and code review tasks and
+    // accumulate for the whole task.
     if (config.embeddings?.shortTerm) {
       const shortTermTaskOf = (sessionID: string): WorkflowTaskType | undefined =>
         workflowTaskTypeBySession.get(sessionID);
@@ -2350,7 +2357,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_REMINDER_TOOL,
           description:
-            "Read the findings and user decisions in the short-term task memory (.ai/SHORTTERM.md): the facts captured from your reasoning and the answers to your questions. Use it to reload what the task established instead of re-reading files. The plan and goal statuses are returned by cardinal_plan and cardinal_progress. General, documentation and code tasks only.",
+            "Read the findings and user decisions in the short-term task memory (.ai/SHORTTERM.md): the facts captured from your reasoning and the answers to your questions. Use it to reload what the task established instead of re-reading files. The plan and goal statuses are returned by cardinal_plan and cardinal_progress. General, documentation, document review, code and code review tasks only.",
           input: {
             type: "object",
             properties: {},
@@ -2364,7 +2371,7 @@ export default Plugin.define({
             const task = shortTermTaskOf(sessionID);
             if (!task || !shortTermMemoryEligible(task)) {
               return {
-                content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory applies to general, documentation and code tasks only.`,
+                content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory applies to general, documentation, document review, code and code review tasks only.`,
               };
             }
             const ensured = await ensureShortTermMemory(root, sessionID, task);
@@ -2406,7 +2413,7 @@ export default Plugin.define({
             const task = shortTermTaskOf(sessionID);
             if (!task || !shortTermMemoryEligible(task)) {
               return {
-                content: `[${SHORT_TERM_PLAN_TOOL}] Short-term planning applies to general, documentation and code tasks only.`,
+                content: `[${SHORT_TERM_PLAN_TOOL}] Short-term planning applies to general, documentation, document review, code and code review tasks only.`,
               };
             }
             const snapshot = await writeShortTermPlan(root, sessionID, task, input?.goals);
@@ -2453,7 +2460,7 @@ export default Plugin.define({
             const task = shortTermTaskOf(sessionID);
             if (!task || !shortTermMemoryEligible(task)) {
               return {
-                content: `[${SHORT_TERM_PROGRESS_TOOL}] Short-term progress tracking applies to general, documentation and code tasks only.`,
+                content: `[${SHORT_TERM_PROGRESS_TOOL}] Short-term progress tracking applies to general, documentation, document review, code and code review tasks only.`,
               };
             }
             const result = await updateShortTermProgress(

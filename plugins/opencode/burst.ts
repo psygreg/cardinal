@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import { Agent, Model, Provider } from "@opencode/plugin";
 import type { Plugin } from "@opencode/plugin";
 
-// Burst Mode: expose native subagents to general, documentation and code
-// conversations. The main agent plans and groups its reads and writes first,
+// Burst Mode: expose native subagents to general, documentation, document
+// review, code and code review conversations. The main agent plans and groups its reads and writes first,
 // then launches the host's `subagent` tool, which returns as soon as a child
 // session starts, so independent assignments run concurrently instead of behind
 // one aggregate tool call. The main session keeps targeted reads and verification
@@ -392,13 +392,20 @@ function parseLocalBaseURL(value: unknown, warn: (message: string) => void): str
 
 /**
  * Burst Mode targets the conversation types that actually fan out: General,
- * Documentation and Code. Mirrors the task-type gate used elsewhere, but stays
- * local because `burst.ts` is a leaf module that must not import `decision.ts`.
+ * Documentation, Document Review, Code and Code Review. Mirrors the task-type
+ * gate used elsewhere, but stays local because `burst.ts` is a leaf module that
+ * must not import `decision.ts`.
  */
 export function burstTaskEligible(taskType?: string): boolean {
   if (!taskType) return true;
   const kind = taskType.trim().toLowerCase().replace(/[\s_]+/g, "-");
-  return kind === "general" || kind === "documentation" || kind === "code";
+  return (
+    kind === "general" ||
+    kind === "documentation" ||
+    kind === "document-review" ||
+    kind === "code" ||
+    kind === "code-review"
+  );
 }
 
 function price(model: ModelInfo): number {
@@ -2811,9 +2818,13 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
     ? "General"
     : kind === "documentation"
       ? "Documentation"
-      : kind === "code"
-        ? "Code"
-        : taskType;
+      : kind === "document-review"
+        ? "Document Review"
+        : kind === "code"
+          ? "Code"
+          : kind === "code-review"
+            ? "Code Review"
+            : taskType;
   const concurrency = burstConcurrencyLine(config);
   const hasFetcher = config.fetcher;
   const agentListing = hasFetcher

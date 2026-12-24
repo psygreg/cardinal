@@ -18,8 +18,9 @@ verdict and Burst ownership/concurrency guards.
 
 - Call `systemone_task_type` **once per conversation**, early, with a one-sentence
   summary that keeps every distinct requirement. It selects Information,
-  General, Documentation or Code workflow instructions for the rest of the
-  conversation. Do not reclassify in this conversation.
+  General, Documentation, Document Review, Code or Code Review workflow
+  instructions for the rest of the conversation. Do not reclassify in this
+  conversation.
 - Run `systemone_check_confidence` in order with `kind="plan"` before starting,
   `kind="draft"` on partial work and `kind="final"` on the deliverable. Follow
   the returned verdict: `CONTINUE` proceed, `VERIFY` close the named gaps,
@@ -56,7 +57,7 @@ verdict and Burst ownership/concurrency guards.
 
 ## Short-term task memory (embeddings configured)
 
-In General, Documentation and Code work, `.ai/SHORTTERM.md` holds the current
+In General, Documentation, Document Review, Code and Code Review work, `.ai/SHORTTERM.md` holds the current
 task's plan, findings and user decisions.
 
 - Use `cardinal_plan` for the approved goal list, `cardinal_progress` for status
@@ -70,7 +71,7 @@ task's plan, findings and user decisions.
 
 ## Burst Mode (optional `burst` block)
 
-For Code and General conversations, delegate by default using Hermes'
+For Code, Code Review, Document Review and General conversations, delegate by default using Hermes'
 `delegate_task`:
 
 - Open `burst-explore` for read-only investigation: broad searches, multi-file

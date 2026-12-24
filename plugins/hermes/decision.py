@@ -327,12 +327,21 @@ class SystemOneClient:
 
 # ---- TASK CLASSIFICATION ----
 
-TASK_TYPES = ("information", "general", "documentation", "code")
+TASK_TYPES = (
+    "information",
+    "general",
+    "documentation",
+    "document-review",
+    "code",
+    "code-review",
+)
 WORKFLOW_TASK_LABELS = {
     "information": "Information",
     "general": "General",
     "documentation": "Documentation",
+    "document-review": "Document Review",
     "code": "Code",
+    "code-review": "Code Review",
 }
 WORKFLOW_TASK_INSTRUCTIONS = {
     "information": (
@@ -356,6 +365,18 @@ WORKFLOW_TASK_INSTRUCTIONS = {
         "itself. Keep code blocks, commands, paths, links, names, dates, numbers, quotations and warnings exact, and never "
         "trade away accuracy or a needed next step for style."
     ),
+    "document-review": (
+        "Review the document carefully without rewriting it unless asked: check factual accuracy, claims, names, "
+        "numbers, dates, links and quotations against reliable sources (search the web when the document makes "
+        "external or time-sensitive claims), and verify that statements are internally consistent and not contradicted "
+        "by the document itself. Check orthography, spelling, grammar, punctuation, syntax, agreement, tense, "
+        "capitalization and terminology consistency, and look for subtle writing mistakes such as repetition, repeated "
+        "words, monotonous sentence openings, overused phrases, filler, redundancy, unclear antecedents, inconsistent "
+        "formatting and awkward or ambiguous wording. Separate objective errors from stylistic preferences, quote the "
+        "exact affected text with a concrete correction or suggested replacement, explain why it is wrong when useful, "
+        "group findings by severity or section, and state which claims could not be verified; make edits only when the "
+        "user asks for them."
+    ),
     "code": (
         "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish "
         "the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any "
@@ -365,6 +386,19 @@ WORKFLOW_TASK_INSTRUCTIONS = {
         "available, and verify the result with tests or other checks when possible. Keep comments short and purposeful: "
         "explain intent or non-obvious constraints, avoid long or redundant comments that narrate the code, and remove "
         "stale or commented-out code."
+    ),
+    "code-review": (
+        "Review the code change like a rigorous pull-request review rather than implementing the feature: establish what "
+        "the change is meant to do, inspect the full diff and the surrounding code and callers in the existing codebase "
+        "before judging it, and look for bugs, logic errors, regressions, unintended interactions with existing behavior "
+        "or interfaces, missing error and edge-case handling, unsafe assumptions, concurrency or resource leaks, "
+        "security issues, performance problems, missing or weak tests, and deviations from the project's conventions. "
+        "Trace suspected problems to concrete execution paths instead of speculating; when a finding can be exercised, "
+        "write and run a temporary test harness or focused test (and the project's linters, type checks or test suite "
+        "when available) to confirm the failure or validate the change, and remove throwaway harnesses when done. "
+        "Report prioritized findings with file and line references, reproduction steps or failing cases, and a clear "
+        "rationale; distinguish confirmed defects from questions and minor style suggestions, call out missing test "
+        "coverage, and do not modify code unless the user asks for a fix."
     ),
 }
 
@@ -378,9 +412,11 @@ class TaskClassification:
 
 _TASK_CRITERIA = {
     "information": "Facts, an explanation, summary or comparison delivered in chat, with no files edited.",
-    "general": "A small self-contained action with one clear goal and no plan; includes minor mechanical edits.",
-    "documentation": "Authoring or improving docs content such as READMEs, guides, references or release notes; docs-only work.",
-    "code": "A code, config or tooling job needing a plan: several steps, implementation, fixes or refactors, including docs mixed with code.",
+    "general": "A small self-contained action with one clear goal and no plan; includes minor mechanical edits. A single typo or quick fix stays General rather than a full review.",
+    "documentation": "Authoring, rewriting or expanding docs content such as READMEs, guides, references or release notes; docs-only work, not review-only checking and not code changes.",
+    "document-review": "Reviewing or proofreading an existing document for factual accuracy, spelling, grammar, punctuation, syntax, terminology, repetition and subtle writing mistakes; reports findings or corrections rather than authoring new content or changing code.",
+    "code": "A code, config or tooling job needing a plan and implementation: several steps, new features, fixes or refactors, including docs mixed with code; requests to fix or implement code stay Code even if they start with review.",
+    "code-review": "Reviewing a pull request, diff, patch or contributed code for bugs, unintended interactions with the existing codebase, missing case handling and test gaps; does not implement the change unless asked.",
 }
 _TASK_ALIASES = {
     "information": "information",
@@ -402,6 +438,14 @@ _TASK_ALIASES = {
     "document": "documentation",
     "writing": "documentation",
     "technical-writing": "documentation",
+    "document-review": "document-review",
+    "doc-review": "document-review",
+    "docs-review": "document-review",
+    "review-document": "document-review",
+    "review-docs": "document-review",
+    "proofread": "document-review",
+    "proofreading": "document-review",
+    "text-review": "document-review",
     "code": "code",
     "coding": "code",
     "programming": "code",
@@ -412,6 +456,11 @@ _TASK_ALIASES = {
     "debugging": "code",
     "refactor": "code",
     "refactoring": "code",
+    "code-review": "code-review",
+    "pr-review": "code-review",
+    "pull-request-review": "code-review",
+    "review-code": "code-review",
+    "review-pr": "code-review",
 }
 _CODE_RESEARCH_RE = re.compile(
     r"\b(research|investigat\w*|analy[sz]\w*|explain|check|read|study|explore|search|review|understand|inspect)\b",
@@ -515,7 +564,7 @@ def classify_task_type(client: SystemOneClient, summary: str) -> TaskClassificat
     code_probability = _task_probability(probabilities, "code")
     if task_type == "general" and code_probability > 0 and general_probability - code_probability < 0.15:
         task_type = "code"
-    if task_type in ("information", "documentation") and _summary_requires_code(cleaned):
+    if task_type in ("information", "documentation", "code-review") and _summary_requires_code(cleaned):
         task_type = "code"
 
     return TaskClassification(task_type=task_type, confidence=max(probabilities.values(), default=0.0))
@@ -1611,7 +1660,9 @@ class LoopDetector:
 
 # ---- SHORT-TERM TASK MEMORY ----
 
-_SHORT_TERM_ELIGIBLE = frozenset({"general", "documentation", "code"})
+_SHORT_TERM_ELIGIBLE = frozenset(
+    {"general", "documentation", "document-review", "code", "code-review"}
+)
 
 
 def short_term_memory_eligible(task_type: str | None) -> bool:
