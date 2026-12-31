@@ -3759,7 +3759,7 @@ export function scheduleUserMemoryCapture(
 // ============ SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ============
 // The per-task thought cache. Unlike LONGTERM.md, which keeps durable
 // project-wide facts across sessions, this file belongs to one General,
-// Documentation, Document Review, Code or Code Review task: it holds the plan, each goal's status, the decisions the
+// Documentation, Document Review, Media, Code or Code Review task: it holds the plan, each goal's status, the decisions the
 // user made and the findings distilled from the agent's own reasoning blocks. It
 // accumulates for the whole task and is replaced only when a different session
 // takes ownership of the file.
@@ -4323,6 +4323,7 @@ function parseShortTermSnapshot(text: string): ShortTermSnapshot {
     taskText === "general" ||
     taskText === "documentation" ||
     taskText === "document-review" ||
+    taskText === "media" ||
     taskText === "code" ||
     taskText === "code-review" ||
     taskText === "information"

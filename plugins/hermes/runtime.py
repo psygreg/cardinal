@@ -1191,7 +1191,7 @@ class CardinalRuntime:
             return "Short-term memory is disabled."
         if not self._short_term_allowed(key):
             return (
-                "Short-term task memory is only used for general, documentation, document review, "
+                "Short-term task memory is only used for general, documentation, document review, media, "
                 "code, and code review tasks."
             )
         memory = self._short_term(key)
@@ -1213,7 +1213,7 @@ class CardinalRuntime:
             return "Short-term memory is disabled."
         if not self._short_term_allowed(key):
             return (
-                "Short-term task memory is only used for general, documentation, document review, "
+                "Short-term task memory is only used for general, documentation, document review, media, "
                 "code, and code review tasks."
             )
         memory = self._short_term(key)
@@ -1251,7 +1251,7 @@ class CardinalRuntime:
             return "Short-term memory is disabled."
         if not self._short_term_allowed(key):
             return (
-                "Short-term task memory is only used for general, documentation, document review, "
+                "Short-term task memory is only used for general, documentation, document review, media, "
                 "code, and code review tasks."
             )
         memory = self._short_term(key)

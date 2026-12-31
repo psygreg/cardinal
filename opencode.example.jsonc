@@ -24,9 +24,10 @@
     //                         behind cardinal_tool_search; false keeps every
     //                         tool description and schema visible.
     //   humanizer             true (default) injects task-aware writing/voice
-    //                         (Documentation, Document Review) and UI unslop
-    //                         (frontend Code/General/Code Review) rules plus the
-    //                         read-only cardinal_humanize audit/guide tool.
+    //                         (Documentation, Document Review), media
+    //                         post-production (Media) and UI unslop (frontend
+    //                         Code/General/Code Review) rules plus the read-only
+    //                         cardinal_humanize audit/guide tool.
     //   humanizerVoice        "crisp" (default), "warm", "expert" or "story"
     //                         writing voice preset.
     //
@@ -160,12 +161,12 @@
     //                  and capped at 2048; a remote endpoint defaults to 8192.
     //   workflowTask   true (default) classifies the conversation's opening
     //                  request as Information, General, Documentation, Document
-    //                  Review, Code or Code Review and injects the matching
-    //                  workflow instructions on every model call; the tool is
-    //                  offered only on the first model call of that request and
-    //                  hidden after the first tool call or follow-up prompt; only
-    //                  the main conversation is classified, subagent children are
-    //                  excluded; false disables the feature.
+    //                  Review, Media, Code or Code Review and injects the
+    //                  matching workflow instructions on every model call; the
+    //                  tool is offered only on the first model call of that
+    //                  request and hidden after the first tool call or follow-up
+    //                  prompt; only the main conversation is classified, subagent
+    //                  children are excluded; false disables the feature.
     //
     // embeddings block:
     //   provider       set to "opencode-go" or "openrouter" for a hosted
@@ -190,7 +191,7 @@
     //   memoryPrune (true; remove facts an explicit cardinal_remember
     //   supersedes, confirmed by update or negation language)
     //   shortTerm (true): per-task .ai/SHORTTERM.md thought cache for General,
-    //   Documentation, Document Review, Code and Code Review conversations. Reasoning-block findings are filtered
+    //   Documentation, Document Review, Media, Code and Code Review conversations. Reasoning-block findings are filtered
     //   for substantive task facts (repository facts, function chains, external
     //   facts, root causes, constraints) by an expanded noise filter plus an embedding
     //   nearest-category relevance gate (fails open to the lexically kept lines) and a
@@ -242,7 +243,7 @@
         // tool-output compression. Remote main models are never enhanced.
         "tinyEnhancer": true,
         // Task-aware humanization notes and read-only cardinal_humanize
-        // writing/UI audit + guide tool. Default true.
+        // writing/UI/media audit + guide tool. Default true.
         "humanizer": true,
         "humanizerVoice": "crisp"
         // Burst Mode is off unless a "burst" block is added here (or to any

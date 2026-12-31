@@ -3,8 +3,9 @@
 // Writing/voicing rules and phrase/structure scanning adapt
 // https://github.com/theclaymethod/unslop (MIT). UI design signs, direction
 // and pass order adapt https://github.com/heydamir/unslop by Damir Sokolovsky
-// (CC BY 4.0). Audits report findings only; they never modify source text or
-// project files, and every path fails open.
+// (CC BY 4.0). The media guide extends both to voicing, audio, video and
+// compositing work. Audits report findings only; they never modify source text
+// or project files, and every path fails open.
 
 export const HUMANIZE_TOOL = "cardinal_humanize";
 export const VOICE_PRESETS = ["crisp", "warm", "expert", "story"] as const;
@@ -16,6 +17,10 @@ const UI_CUES =
   /\b(?:ui|ux|front-?end|web\s*page|landing(?:\s+page)?|hero|dashboard|component|react|next\.?js|vue|svelte|tailwind|css|scss|sass|html|jsx|tsx|stylesheet|layout|button|modal|sidebar|dialog|drawer|chart|theme|palette|typography|design|redesign|polish(?:ing)?|unslop|responsive|mobile\s+view)\b|\.(?:html?|css|scss|jsx|tsx|vue|svelte)\b/i;
 const WRITING_CUES =
   /\b(?:write|rewrite|draft|edit|humani[sz]e|unslop|prose|copy|wording|tone|voice|email|article|post|blog|essay|report|summary|document|documentation|readme|guide|proofread|grammar|clarify)\b/i;
+const MEDIA_CUES =
+  /\b(?:voice-?over|voicing|voiceover|narration|dubbing|tts|audio|sound\s*design|mix(?:ing)?|master(?:ing)?|loudness|podcast|video|footage|timeline|reel|compositing|composite|vfx|visual\s*effects|motion\s*graphics|video\s*graphics|post[- ]?production|colou?r\s*grad(?:e|ing)|keying|after\s*effects|premiere|davinci|final\s*cut|blender|ffmpeg|subtitles?|captions?|lower\s*third)\b|\.(?:mp3|wav|flac|aac|m4a|ogg|mp4|mov|mkv|webm|avi|mxf|aep|prproj|drp|blend|exr)\b/i;
+const MEDIA_NOTE_ACTION =
+  /\b(?:record|dub|narrat\w*|synthesi[sz]e|mix(?:ing)?|master(?:ing)?|render(?:ing)?|export(?:ing)?|encode|transcode|compositing|composite|keying|animat\w*|colou?r\s*grad\w*|edit(?:ing)?\s+(?:the\s+)?(?:video|audio|clip|footage|track|mix|reel|sequence|timeline)|cut\s+(?:the\s+)?(?:video|clip|footage|reel)|add\s+(?:captions?|subtitles?|music|voice|sfx|sound|transitions?|titles)|voiceover\s+script|write\s+(?:a\s+)?(?:video|voiceover|narration|podcast|audio)(?:\s+script)?|draft\s+(?:a\s+)?(?:video|voiceover|narration|podcast|audio))\b/i;
 
 export const VOICE_PRESET_GUIDES: Record<VoicePreset, string> = {
   crisp:
@@ -46,6 +51,29 @@ export function humanizationNoteFor(
   const task = String(taskType || "general").trim().toLowerCase();
   const text = String(prompt ?? "");
   const preset = normalizeVoice(voice);
+  if (
+    task === "media" ||
+    ((task === "general" || task === "information") &&
+      MEDIA_CUES.test(text) &&
+      (MEDIA_NOTE_ACTION.test(text) || !WRITING_CUES.test(text)))
+  ) {
+    return (
+      "[Humanization - Media]\n" +
+      "Treat voicing, audio, video and compositing work as careful post-production, not template " +
+      "generation. Start by calling `cardinal_humanize` with mode=\"guide\", medium=\"media\" for the " +
+      "voicing/audio/video/compositing checklist and QC targets. For a voiceover, narration or podcast " +
+      `script, write for the ear with the configured voice preset (${voicePresetSummary(preset)}), test ` +
+      "names and terms aloud or with the voice engine, and audit the script with mode=\"audit\", " +
+      "medium=\"writing\" (pass original=<source> when revising). For motion graphics, titles or overlay UI " +
+      "source, audit with medium=\"ui\" to catch gradient, glow, emoji, type and motion slop. Keep real " +
+      "footage, voices, names, numbers, pronunciation and claims exact; never invent footage, voices, " +
+      "testimonials or data, and ask before paid generation or voice cloning. Keep cuts and transitions " +
+      "motivated, use one motion and easing language, clean audio at the source, and verify loudness " +
+      "(about -14 LUFS web, -16 LUFS podcast, -23 LUFS broadcast; true peak at or below -1 dBTP), sync, " +
+      "captions and export specs. Preserve originals, work non-destructively, and probe the actual " +
+      "render before claiming success."
+    );
+  }
   if (
     task === "documentation" ||
     task === "document-review" ||
@@ -1547,6 +1575,72 @@ export function buildUiGuide(): string {
   );
 }
 
+export function buildMediaGuide(preset: unknown = DEFAULT_VOICE): string {
+  const voice = normalizeVoice(preset);
+  return (
+    "[Humanization - Media guide] (voicing, audio, video and compositing; writing/UI passes adapt " +
+    "theclaymethod/unslop, MIT and heydamir/unslop by Damir Sokolovsky, CC BY 4.0)\n" +
+    "What good looks like: one clear idea carried by picture and sound; footage, voices, sounds and " +
+    "graphics belong to this project rather than a template; every cut, transition, graphic and sound " +
+    "cue has a reason; dialogue and voice stay intelligible over music; picture, audio, captions and " +
+    "graphics agree on timing and story; use real material and claims, never placeholder or invented " +
+    "assets.\n\n" +
+    "Direction (write these before touching assets, derived from the brief): Audience & platform " +
+    "(where it plays, aspect ratio, duration, loudness and format targets); Story (one-sentence goal " +
+    "and feeling); Character (two or three concrete words, never generic 'modern', 'cinematic' or " +
+    "'premium'); World (real setting, material, palette and sound texture); Moments (one or two beats " +
+    "that earn emphasis, color, music or motion); Signature (one recurring detail — type, transition, " +
+    "sound motif or grade — tied to the subject).\n\n" +
+    "Order of work: 1) Probe and inventory every input (streams, codecs, duration, frame rate, " +
+    "resolution, sample rate, channels, loudness, timecode, fonts and missing assets); 2) script, " +
+    "storyboard, shot list or beat sheet and asset list; 3) assemble the picture/edit in order with " +
+    "the strongest opening and a motivated ending; 4) record or generate voice and sound, then edit " +
+    "dialogue, music, sfx and room tone into a balanced mix; 5) build motion graphics, titles, " +
+    "compositing and VFX; 6) grade picture and audio consistently; 7) add captions, titles and " +
+    "export; 8) verify the actual output and deliver renders plus project/stems.\n\n" +
+    `Voicing (preset used for scripts: ${voicePresetSummary(voice)}): write for the ear — short ` +
+    "spoken sentences, natural contractions, one idea per sentence, no AI filler, buzzwords, forced " +
+    "triads, greeting headlines or corporate warmth. Mark pronunciation for names, acronyms, numbers " +
+    "and foreign terms; mark pauses, emphasis, pace and tone where they matter. Pick a voice that fits " +
+    "the story and test a short sample before a full read; vary pacing and emphasis so takes do not " +
+    "sound monotone, keep breaths natural and cuts seamless, and label takes. Never clone a voice, " +
+    "imitate a real person or use a paid voice/asset service without permission; check rights and " +
+    "consent. Keep names, numbers, claims and quotations exact.\n\n" +
+    "Audio: capture or source the cleanest track you can and fix noise at the source before " +
+    "processing; use gentle high-pass, de-noise and de-essing and avoid watery artifacts. Work at " +
+    "48 kHz (24-bit masters for video; keep higher source rates when given). Build a hierarchy: " +
+    "dialogue/voice first, then key sfx, then music and ambience; duck music under speech, use short " +
+    "fades to avoid clicks and abrupt cuts, and keep room tone continuous. Target platform loudness " +
+    "(about -14 LUFS integrated stereo for web/video, -16 LUFS for mono/podcast, -23 LUFS for " +
+    "broadcast) with true peak at or below -1 dBTP and no clipping; check consistent level across " +
+    "scenes, stereo balance, phase and audio/video sync. Keep stems and original audio.\n\n" +
+    "Video and edit: check source frame rate, resolution, color space and timecode, then keep one " +
+    "consistent timeline format; cut on action and motivation, use J/L cuts to smooth dialogue, and " +
+    "vary shot length with the story instead of frantic cutting or dead air. Respect continuity, " +
+    "eye-line, screen direction, 180-degree rule and platform safe areas for 16:9, 9:16 and 1:1; keep " +
+    "captions readable, in sync and inside safe margins. Use transitions only when they express a cut " +
+    "in time, place or tone; avoid whoosh/glitch libraries and decorative loops. Export the right " +
+    "codec, bitrate, pixel format and audio track (typically H.264/H.265 yuv420p with AAC 48 kHz) and " +
+    "probe the file before delivery.\n\n" +
+    "Compositing and motion graphics: keep layers named, precomps small and projects " +
+    "non-destructive; match plate resolution, frame rate, color space, grain and lens character; key " +
+    "and track with clean edges and check motion blur, hold frames and roto over moving backgrounds. " +
+    "Match light direction, shadow softness, color temperature and grain so elements sit in the " +
+    "plate; animate with one consistent easing language (ease-out for arrivals, holds on readable " +
+    "frames, 120-180 ms UI-like feedback, motivated 300-500 ms entrances, 40-60 ms stagger) and only " +
+    "when motion explains a change. Use one type family, clear hierarchy, tabular numerals for " +
+    "changing data and safe margins for titles/lower thirds; avoid gradient glows, neon grids, " +
+    "floating particles, chrome blobs, generic tech HUDs and template motion. Render passes/previews " +
+    "where useful and check alpha edges and color.\n\n" +
+    "Do not: invent footage, voices, testimonials, data or claims; hide bad audio under loud music; " +
+    "use unmotivated whip-pan/zoom/glitch/loop transitions; slap generic cinematic teal-orange " +
+    "grades or huge all-caps titles on everything; overwrite originals; or claim a render succeeded " +
+    "without probing and reviewing the actual file. Use `cardinal_humanize` with mode=\"guide\", " +
+    "medium=\"media\" for this checklist, and audit scripts/overlay UI with medium=\"writing\" or " +
+    "\"ui\"."
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Formatting and tool entrypoint
 // ---------------------------------------------------------------------------
@@ -1666,11 +1760,14 @@ export async function humanizeRequest(
           ? "writing"
           : options.taskType === "code" || options.taskType === "code-review"
             ? "ui"
-            : "writing";
+            : options.taskType === "media"
+              ? "media"
+              : "writing";
     }
     if (medium === "ui") return buildUiGuide();
+    if (medium === "media") return buildMediaGuide(preset);
     if (medium === "writing") return buildWritingGuide(preset);
-    return '[Humanization] Unknown medium. Use "writing" or "ui".';
+    return '[Humanization] Unknown medium. Use "writing", "ui" or "media".';
   }
   if (!["audit", "scan", "check"].includes(mode)) {
     return '[Humanization] Unknown mode. Use "audit" or "guide".';
@@ -1689,19 +1786,36 @@ export async function humanizeRequest(
   }
   if (text.length > MAX_AUDIT_CHARS) text = text.slice(0, MAX_AUDIT_CHARS);
 
+  const requestedMedium = medium;
   if (medium === "auto") {
     if (/\.(?:html?|css|scss|sass|jsx|tsx|vue|svelte|astro)$/i.test(path)) medium = "ui";
     else if (/\.(?:md|mdx|txt|rst|adoc|org)$/i.test(path)) medium = "writing";
     else medium = isUiSource(text) ? "ui" : "writing";
+  } else if (medium === "media") {
+    medium =
+      /\.(?:html?|css|scss|sass|jsx|tsx|vue|svelte|astro)$/i.test(path) || isUiSource(text)
+        ? "ui"
+        : "writing";
   }
-  if (medium === "ui") return formatUiAudit(auditUi(text, { path }));
-  if (medium !== "writing") return '[Humanization] Unknown medium. Use "writing" or "ui".';
-
-  const defaultGenre =
-    /\.(?:md|mdx|rst|adoc)$/i.test(path) || options.taskType === "documentation" ? "docs" : "prose";
-  const genre = String(payload.genre ?? defaultGenre).trim().toLowerCase();
-  const original = typeof payload.original === "string" ? payload.original : undefined;
-  const includeQuoted = Boolean(payload.include_quoted ?? payload.includeQuoted);
-  const audit = auditWriting(text, { original, genre, includeQuoted });
-  return formatWritingAudit(audit, { path });
+  if (medium !== "ui" && medium !== "writing") {
+    return '[Humanization] Unknown medium. Use "writing", "ui" or "media".';
+  }
+  let result: string;
+  if (medium === "ui") {
+    result = formatUiAudit(auditUi(text, { path }));
+  } else {
+    const defaultGenre =
+      /\.(?:md|mdx|rst|adoc)$/i.test(path) || options.taskType === "documentation" ? "docs" : "prose";
+    const genre = String(payload.genre ?? defaultGenre).trim().toLowerCase();
+    const original = typeof payload.original === "string" ? payload.original : undefined;
+    const includeQuoted = Boolean(payload.include_quoted ?? payload.includeQuoted);
+    const audit = auditWriting(text, { original, genre, includeQuoted });
+    result = formatWritingAudit(audit, { path });
+  }
+  if (requestedMedium === "media") {
+    result +=
+      '\nMedia next: check pronunciation, pacing, loudness and sync, probe the actual export and ' +
+      'use mode="guide", medium="media" for the full voicing/audio/video/compositing checklist.';
+  }
+  return result;
 }

@@ -160,7 +160,7 @@ config_schema:
   humanizer:
     type: bool
     default: true
-    description: "Inject task-aware humanization rules and expose the read-only cardinal_humanize writing/UI audit tool."
+    description: "Inject task-aware humanization rules and expose the read-only cardinal_humanize writing/UI/media audit and guide tool."
   humanizer_voice:
     type: str
     choices:

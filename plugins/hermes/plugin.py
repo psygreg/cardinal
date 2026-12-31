@@ -204,7 +204,7 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
 
     @plugin.tool(toolset="cardinal", available=decision_available)
     def systemone_task_type(ctx: ToolCallType, params: TaskInput) -> str:
-        """Classify the conversation once into information, general, documentation, document review, code, or code review."""
+        """Classify the conversation once into information, general, documentation, document review, media, code, or code review."""
         key = _hook_key(ctx, ctx)
         return dispatch_tool(runtime, key, "systemone_task_type", {"summary": params.summary}, cwd=_safe_cwd(ctx))
 
@@ -292,7 +292,7 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
 
     @plugin.tool(toolset="cardinal", available=humanizer_available)
     def cardinal_humanize(ctx: ToolCallType, params: HumanizeInput) -> str:
-        """Audit writing or UI source for AI-slop tells, or return a humanization guide."""
+        """Audit writing or UI source for AI-slop tells, or return a writing, UI or media humanization guide."""
         key = _hook_key(ctx, ctx)
         return dispatch_tool(
             runtime,

@@ -332,6 +332,7 @@ TASK_TYPES = (
     "general",
     "documentation",
     "document-review",
+    "media",
     "code",
     "code-review",
 )
@@ -340,6 +341,7 @@ WORKFLOW_TASK_LABELS = {
     "general": "General",
     "documentation": "Documentation",
     "document-review": "Document Review",
+    "media": "Media",
     "code": "Code",
     "code-review": "Code Review",
 }
@@ -376,6 +378,24 @@ WORKFLOW_TASK_INSTRUCTIONS = {
         "exact affected text with a concrete correction or suggested replacement, explain why it is wrong when useful, "
         "group findings by severity or section, and state which claims could not be verified; make edits only when the "
         "user asks for them."
+    ),
+    "media": (
+        "Verify the brief and constraints first: purpose, audience, target platform and format (aspect ratio, "
+        "resolution, frame rate, color space), duration, loudness, language and caption requirements, and source "
+        "assets; confirm ambiguous creative choices with the user before paid or irreversible work. Inspect every "
+        "input before editing with media probes (streams, codecs, timing, sample rate, channels, loudness, "
+        "dimensions, missing fonts or assets) and check which media, audio, video and compositing tools are "
+        "available. Plan the production before touching assets: creative direction, script or storyboard/shot list, "
+        "asset inventory, edit/mix/compositing order and verification checks. Work non-destructively from originals "
+        "with clear output names. For voicing and audio, write for the ear with natural human phrasing, "
+        "pronunciation notes and performance pacing; clean at the source; target platform loudness (about -14 LUFS "
+        "stereo web, -16 LUFS podcast, -23 LUFS broadcast; true peak at or below -1 dBTP) and check clipping, noise, "
+        "de-essing artifacts and sync. For video and compositing, keep cuts and transitions motivated, observe "
+        "continuity and safe areas, match keying, tracking, lighting, grain and color, use one consistent motion "
+        "language and typography hierarchy, and avoid stock AI visuals, decorative loops and template motion. "
+        "After rendering or generating, verify the actual output (probe codec, resolution, frame rate, duration and "
+        "loudness; review contact sheets or playback excerpts; check captions and audio sync) before reporting "
+        "completion; if a render or paid tool fails, report the exact error instead of claiming success."
     ),
     "code": (
         "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish "
@@ -415,6 +435,7 @@ _TASK_CRITERIA = {
     "general": "A small self-contained action with one clear goal and no plan; includes minor mechanical edits. A single typo or quick fix stays General rather than a full review.",
     "documentation": "Authoring, rewriting or expanding docs content such as READMEs, guides, references or release notes; docs-only work, not review-only checking and not code changes.",
     "document-review": "Reviewing or proofreading an existing document for factual accuracy, spelling, grammar, punctuation, syntax, terminology, repetition and subtle writing mistakes; reports findings or corrections rather than authoring new content or changing code.",
+    "media": "Producing or editing voiceover/narration, audio mixes, video edits, compositing, motion graphics or post-production assets; software or code changes for media stay Code.",
     "code": "A code, config or tooling job needing a plan and implementation: several steps, new features, fixes or refactors, including docs mixed with code; requests to fix or implement code stay Code even if they start with review.",
     "code-review": "Reviewing a pull request, diff, patch or contributed code for bugs, unintended interactions with the existing codebase, missing case handling and test gaps; does not implement the change unless asked.",
 }
@@ -446,6 +467,23 @@ _TASK_ALIASES = {
     "proofread": "document-review",
     "proofreading": "document-review",
     "text-review": "document-review",
+    "media": "media",
+    "audio": "media",
+    "video": "media",
+    "voicing": "media",
+    "voice": "media",
+    "voiceover": "media",
+    "voice-over": "media",
+    "av": "media",
+    "audio-video": "media",
+    "post-production": "media",
+    "postproduction": "media",
+    "compositing": "media",
+    "video-editing": "media",
+    "video-graphics": "media",
+    "motion-graphics": "media",
+    "audio-editing": "media",
+    "audio-mixing": "media",
     "code": "code",
     "coding": "code",
     "programming": "code",
@@ -478,6 +516,62 @@ _DOCS_SCOPE_RE = re.compile(
     r"\b(docs?|documentation|readme|guides?|tutorials?|references?|wiki|release notes|changelog)\b",
     re.I,
 )
+_MEDIA_SCOPE_RE = re.compile(
+    r"\b(?:voice-?over|voicing|voiceover|narration|dubbing|tts|text-to-speech|voice(?:\s+(?:track|recording|generation|synthesis|cloning))?|"
+    r"audio|sound\s*design|mixing|mastering|loudness|podcast|video|footage|timeline|reel|compositing|composite|vfx|"
+    r"visual\s*effects|motion\s*graphics|video\s*graphics|post[- ]?production|color\s*grad(?:e|ing)|colou?r\s*grad(?:e|ing)|"
+    r"keying|rotoscop\w*|after\s*effects|premiere|davinci|final\s*cut|blender|nuke|ffmpeg|subtitles?|captions?|lower\s*third)\b|"
+    r"\.(?:mp3|wav|flac|aac|m4a|ogg|mp4|mov|mkv|webm|avi|mxf|aep|prproj|drp|blend|exr)\b",
+    re.I,
+)
+_MEDIA_ACTION_RE = re.compile(
+    r"\b(?:record|voice|dub|narrat\w*|synthesi[sz]e|generate|edit|cut|trim|assemble|mix|master|normalize|denoise|clean|"
+    r"repair|compose|composite|key|track|grade|animate|render|export|encode|transcode|transcribe|caption|subtitle|"
+    r"mux|stitch|produce|create|make|build|draft\s+(?:a\s+)?(?:video|voiceover|narration|podcast|audio)|"
+    r"write\s+(?:a\s+)?(?:video|voiceover|narration|podcast|audio)\s+script|"
+    r"add\s+(?:music|voice|audio|sfx|sound|titles|captions|transitions|effects))\b",
+    re.I,
+)
+_DOCS_LITERAL_RE = re.compile(
+    r"\b(?:write|author|update|rewrite|edit|create|add|improve|expand|translate|restructure)\s+"
+    r"(?:the\s+|a\s+|an\s+)?(?:[\w-]+\s+){0,3}(?:docs?|documentation|readme|guides?|tutorials?|"
+    r"references?|wiki|release\s+notes|changelog)\b",
+    re.I,
+)
+_MEDIA_QUESTION_RE = re.compile(
+    r"^(?:explain|summari[sz]e|compare|list|describe|what|why|how|when|where|which|who)\b",
+    re.I,
+)
+_MEDIA_CODE_SCOPE_RE = re.compile(
+    r"\b(?:code|codebase|source\s*code|plugin|extension|library|sdk|api|cli|function|class|module|component|bug|"
+    r"refactor|implement\w*|developer|programming|software|typescript|javascript|python|rust|golang|node\.?js|"
+    r"unit\s*tests?|test\s+suite|backend|frontend)\b|"
+    r"\b(?:python|javascript|typescript|bash|shell|node|rust|go|java|ruby|php)\s+script\b|"
+    r"\b(?:build|develop|implement|program|code|write)\s+(?:a\s+|an\s+|the\s+)?(?:[\w-]+\s+){0,2}"
+    r"(?:app|application|tool|plugin|extension|editor|service|library|sdk|cli|api)\b|"
+    r"\b(?:create|make)\s+(?:a\s+|an\s+|the\s+)?(?:[\w-]+\s+){0,2}(?:plugin|extension|library|sdk|cli|api|editor)\b",
+    re.I,
+)
+
+
+def _summary_requires_media(summary: str) -> bool:
+    if not summary or not _MEDIA_SCOPE_RE.search(summary) or not _MEDIA_ACTION_RE.search(summary):
+        return False
+    if _MEDIA_QUESTION_RE.match(summary.strip()):
+        return False
+    if _DOCS_LITERAL_RE.search(summary):
+        return False
+    if _DOCS_SCOPE_RE.search(summary) and not re.search(
+        r"\b(?:voiceover|voice-over|narration|video|audio|compositing|motion\s*graphics|reel|podcast)\b",
+        summary,
+        re.I,
+    ):
+        return False
+    return True
+
+
+def _summary_requests_code_development(summary: str) -> bool:
+    return bool(_MEDIA_CODE_SCOPE_RE.search(summary or ""))
 
 
 def _normalize_task_type(value: Any) -> str | None:
@@ -565,6 +659,11 @@ def classify_task_type(client: SystemOneClient, summary: str) -> TaskClassificat
     if task_type == "general" and code_probability > 0 and general_probability - code_probability < 0.15:
         task_type = "code"
     if task_type in ("information", "documentation", "code-review") and _summary_requires_code(cleaned):
+        task_type = "code"
+    if task_type in ("general", "information", "documentation", "code") and _summary_requires_media(cleaned):
+        if not _summary_requests_code_development(cleaned):
+            task_type = "media"
+    if task_type == "media" and _summary_requests_code_development(cleaned):
         task_type = "code"
 
     return TaskClassification(task_type=task_type, confidence=max(probabilities.values(), default=0.0))
@@ -1661,7 +1760,7 @@ class LoopDetector:
 # ---- SHORT-TERM TASK MEMORY ----
 
 _SHORT_TERM_ELIGIBLE = frozenset(
-    {"general", "documentation", "document-review", "code", "code-review"}
+    {"general", "documentation", "document-review", "media", "code", "code-review"}
 )
 
 

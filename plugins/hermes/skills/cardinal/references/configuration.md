@@ -117,8 +117,8 @@ These are flat keys under `settings`, beside the optional legacy `decision`,
 | `agentDocs` / `agent_docs` | Agent-doc nudge mode, same values/default as loop detection. |
 | `tinyEnhancer` / `tiny_enhancer` | Tiny-model prompt and output enhancer, default true. |
 | `toolSearch` / `tool_search` | Lexical tool deferral plus `cardinal_tool_search`, default true. |
-| `humanizer` / `humanizer_enabled` | Task-aware writing/UI humanization notes and the `cardinal_humanize` tool, default true. |
-| `humanizerVoice` / `humanizer_voice` | Writing voice preset: `crisp` (default), `warm`, `expert`, `story`. |
+| `humanizer` / `humanizer_enabled` | Task-aware writing/media/UI humanization notes and the `cardinal_humanize` tool, default true. |
+| `humanizerVoice` / `humanizer_voice` | Writing/voiceover voice preset: `crisp` (default), `warm`, `expert`, `story`. |
 | `editGuardrail` / `edit_guardrail` | ACP file-edit approval automation, default true; inert without a decision model, disabled with false. |
 | `inferenceConcurrency` / `inference_concurrency` | Shared gate width, default 4, clamped 1–8. |
 

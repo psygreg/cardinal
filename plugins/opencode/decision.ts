@@ -506,6 +506,7 @@ export function shortTermMemoryEligible(type: WorkflowTaskType | undefined): boo
     type === "general" ||
     type === "documentation" ||
     type === "document-review" ||
+    type === "media" ||
     type === "code" ||
     type === "code-review"
   );
@@ -1167,6 +1168,7 @@ export type WorkflowTaskType =
   | "general"
   | "documentation"
   | "document-review"
+  | "media"
   | "code"
   | "code-review";
 
@@ -1175,6 +1177,7 @@ export const WORKFLOW_TASK_LABELS: Record<WorkflowTaskType, string> = {
   general: "General",
   documentation: "Documentation",
   "document-review": "Document Review",
+  media: "Media",
   code: "Code",
   "code-review": "Code Review",
 };
@@ -1193,6 +1196,8 @@ export const WORKFLOW_TASK_INSTRUCTIONS: Record<WorkflowTaskType, string> = {
     "Verify and investigate straightforwardly the necessary facts and perform web searches when necessary, establish the goals, then formulate a plan of action to achieve them and execute it, asking the user if you find any ambiguous possibilities in doing so. Write accurate, clean code that follows the codebase's existing conventions: read the surrounding code before editing, keep changes focused, and handle errors explicitly instead of guessing. After editing, run the project's linters, formatters and type checks when they are available, and verify the result with tests or other checks when possible. Keep comments short and purposeful: explain intent or non-obvious constraints, avoid long or redundant comments that narrate the code, and remove stale or commented-out code.",
   "document-review":
     "Review the document carefully without rewriting it unless asked: check factual accuracy, claims, names, numbers, dates, links and quotations against reliable sources (search the web when the document makes external or time-sensitive claims), and verify that statements are internally consistent and not contradicted by the document itself. Check orthography, spelling, grammar, punctuation, syntax, agreement, tense, capitalization and terminology consistency, and look for subtle writing mistakes such as repetition, repeated words, monotonous sentence openings, overused phrases, filler, redundancy, unclear antecedents, inconsistent formatting and awkward or ambiguous wording. Separate objective errors from stylistic preferences, quote the exact affected text with a concrete correction or suggested replacement, explain why it is wrong when useful, group findings by severity or section, and state which claims could not be verified; make edits only when the user asks for them.",
+  media:
+    "Verify the brief and constraints first: purpose, audience, target platform and format (aspect ratio, resolution, frame rate, color space), duration, loudness, language and caption requirements, and source assets; confirm ambiguous creative choices with the user before paid or irreversible work. Inspect every input before editing with media probes (streams, codecs, timing, sample rate, channels, loudness, dimensions, missing fonts or assets) and check which media, audio, video and compositing tools are available. Plan the production before touching assets: creative direction, script or storyboard/shot list, asset inventory, edit/mix/compositing order and verification checks. Work non-destructively from originals with clear output names. For voicing and audio, write for the ear with natural human phrasing, pronunciation notes and performance pacing; clean at the source; target platform loudness (about -14 LUFS stereo web, -16 LUFS podcast, -23 LUFS broadcast; true peak at or below -1 dBTP) and check clipping, noise, de-essing artifacts and sync. For video and compositing, keep cuts and transitions motivated, observe continuity and safe areas, match keying, tracking, lighting, grain and color, use one consistent motion language and typography hierarchy, and avoid stock AI visuals, decorative loops and template motion. After rendering or generating, verify the actual output (probe codec, resolution, frame rate, duration and loudness; review contact sheets or playback excerpts; check captions and audio sync) before reporting completion; if a render or paid tool fails, report the exact error instead of claiming success.",
   "code-review":
     "Review the code change like a rigorous pull-request review rather than implementing the feature: establish what the change is meant to do, inspect the full diff and the surrounding code and callers in the existing codebase before judging it, and look for bugs, logic errors, regressions, unintended interactions with existing behavior or interfaces, missing error and edge-case handling, unsafe assumptions, concurrency or resource leaks, security issues, performance problems, missing or weak tests, and deviations from the project's conventions. Trace suspected problems to concrete execution paths instead of speculating; when a finding can be exercised, write and run a temporary test harness or focused test (and the project's linters, type checks or test suite when available) to confirm the failure or validate the change, and remove throwaway harnesses when done. Report prioritized findings with file and line references, reproduction steps or failing cases, and a clear rationale; distinguish confirmed defects from questions and minor style suggestions, call out missing test coverage, and do not modify code unless the user asks for a fix.",
 };
@@ -4342,6 +4347,27 @@ function normalizeWorkflowTaskType(value: unknown): WorkflowTaskType | null {
     return "document-review";
   }
   if (
+    normalized === "media" ||
+    normalized === "audio" ||
+    normalized === "video" ||
+    normalized === "voicing" ||
+    normalized === "voice" ||
+    normalized === "voiceover" ||
+    normalized === "voice-over" ||
+    normalized === "av" ||
+    normalized === "audio-video" ||
+    normalized === "post-production" ||
+    normalized === "postproduction" ||
+    normalized === "compositing" ||
+    normalized === "video-editing" ||
+    normalized === "video-graphics" ||
+    normalized === "motion-graphics" ||
+    normalized === "audio-editing" ||
+    normalized === "audio-mixing"
+  ) {
+    return "media";
+  }
+  if (
     normalized === "code-review" ||
     normalized === "pr-review" ||
     normalized === "pull-request-review" ||
@@ -4403,6 +4429,37 @@ const WORKFLOW_CODE_ARTIFACT_RE =
   /\b(?:code|codebase|script|generator|test|tests|build|module|function|class|component|endpoint|parser|schema|database|cli|bug|hook|handler|typescript|package|dependency|dependencies)\b|\.(?:ts|tsx|js|jsx|json|jsonc|py|sh|yml|yaml|toml|rs|go)\b/i;
 const WORKFLOW_DOC_SCOPE_RE =
   /\b(?:docs?|documentation|readme|guide|tutorial|reference|wiki|release notes|changelog|contributing)\b/i;
+const WORKFLOW_MEDIA_SCOPE_RE =
+  /\b(?:voice-?over|voicing|voiceover|narration|dubbing|tts|text-to-speech|voice(?:\s+(?:track|recording|generation|synthesis|cloning))?|audio|sound\s*design|mixing|mastering|loudness|podcast|video|footage|timeline|reel|compositing|composite|vfx|visual\s*effects|motion\s*graphics|video\s*graphics|post[- ]?production|colou?r\s*grad(?:e|ing)|keying|rotoscop\w*|after\s*effects|premiere|davinci|final\s*cut|blender|nuke|ffmpeg|subtitles?|captions?|lower\s*third)\b|\.(?:mp3|wav|flac|aac|m4a|ogg|mp4|mov|mkv|webm|avi|mxf|aep|prproj|drp|blend|exr)\b/i;
+const WORKFLOW_MEDIA_ACTION_RE =
+  /\b(?:record|voice|dub|narrat\w*|synthesi[sz]e|generate|edit|cut|trim|assemble|mix|master|normalize|denoise|clean|repair|compose|composite|key|track|grade|animate|render|export|encode|transcode|transcribe|caption|subtitle|mux|stitch|produce|create|make|build|draft\s+(?:a\s+)?(?:video|voiceover|narration|podcast|audio)|write\s+(?:a\s+)?(?:video|voiceover|narration|podcast|audio)\s+script|add\s+(?:music|voice|audio|sfx|sound|titles|captions|transitions|effects))\b/i;
+const WORKFLOW_DOCS_LITERAL_RE =
+  /\b(?:write|author|update|rewrite|edit|create|add|improve|expand|translate|restructure)\s+(?:the\s+|a\s+|an\s+)?(?:[\w-]+\s+){0,3}(?:docs?|documentation|readme|guides?|tutorials?|references?|wiki|release\s+notes|changelog)\b/i;
+const WORKFLOW_MEDIA_CODE_SCOPE_RE =
+  /\b(?:code|codebase|source\s*code|plugin|extension|library|sdk|api|cli|function|class|module|component|bug|refactor|implement\w*|developer|programming|software|typescript|javascript|python|rust|golang|node\.?js|unit\s*tests?|test\s+suite|backend|frontend)\b|\b(?:python|javascript|typescript|bash|shell|node|rust|go|java|ruby|php)\s+script\b|\b(?:build|develop|implement|program|code|write)\s+(?:a\s+|an\s+|the\s+)?(?:[\w-]+\s+){0,2}(?:app|application|tool|plugin|extension|editor|service|library|sdk|cli|api)\b|\b(?:create|make)\s+(?:a\s+|an\s+|the\s+)?(?:[\w-]+\s+){0,2}(?:plugin|extension|library|sdk|cli|api|editor)\b/i;
+
+function workflowTaskSummaryRequestsMedia(summary: string): boolean {
+  if (!WORKFLOW_MEDIA_SCOPE_RE.test(summary) || !WORKFLOW_MEDIA_ACTION_RE.test(summary)) {
+    return false;
+  }
+  if (/^(?:explain|summari[sz]e|compare|list|describe|what|why|how|when|where|which|who)\b/i.test(summary.trim())) {
+    return false;
+  }
+  if (WORKFLOW_DOCS_LITERAL_RE.test(summary)) return false;
+  if (
+    WORKFLOW_DOC_SCOPE_RE.test(summary) &&
+    !/\b(?:voiceover|voice-over|narration|video|audio|compositing|motion\s*graphics|reel|podcast)\b/i.test(
+      summary,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function workflowTaskSummaryRequestsCodeDevelopment(summary: string): boolean {
+  return WORKFLOW_MEDIA_CODE_SCOPE_RE.test(summary);
+}
 const WORKFLOW_DOCS_AND_CODE_RE =
   /\b(?:docs?|documentation|readme|guide|tutorial|reference|wiki|release notes|changelog)\b[\s\S]*\b(?:and|plus|then)\b[\s\S]*\b(?:add|create|write|generate|configure|build|update|modify)\b[\s\S]*\b(?:scripts?|generators?|code|site|theme|config(?:uration)?|tools?|plugins?|build)\b|\b(?:add|create|write|generate|configure|build|update|modify)\b[\s\S]*\b(?:scripts?|generators?|code|site|theme|config(?:uration)?|tools?|plugins?|build)\b[\s\S]*\b(?:and|plus|then)\b[\s\S]*\b(?:docs?|documentation|readme|guide|tutorial|reference|wiki|release notes|changelog)\b/i;
 
@@ -4441,11 +4498,13 @@ export function workflowTaskPrompt(summary: string): {
           information:
             "The user asks for information or an explanation from web, documents or other sources: summaries, comparisons, overviews, how-to answers or explanations of code and bugs delivered as chat text. The agent only gathers and presents it and does not create or edit files or any document deliverable. Requests that only ask to explain, investigate, summarize, compare or diagnose code behavior, with no requested edit, remain Information even when they mention source files or ask what causes a bug. Requests to review a document or a code change are Document Review or Code Review, not Information.",
           general:
-            "A task that does not fit the Information, Documentation, Document Review, Code or Code Review workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact, focused mechanical edit or single-value config change. Includes small scripts, even one generating docs or a table of contents, plus a single typo, broken-link, heading, formatting, version, metadata, default-port, table-of-contents or front-matter setup, even when the edit touches a docs, README or config file. Not authoring documentation content, not a full document review and not a planned multi-file code change.",
+            "A task that does not fit the Information, Documentation, Document Review, Media, Code or Code Review workflows and should be done straightforwardly and objectively: a direct, small, self-contained task with one clear goal needing no plan, such as a single small file, artifact, focused mechanical edit or single-value config change. Includes small scripts, even one generating docs or a table of contents, plus a single typo, broken-link, heading, formatting, version, metadata, default-port, table-of-contents or front-matter setup, even when the edit touches a docs, README or config file. Not authoring documentation content, not a full document review, not media production and not a planned multi-file code change.",
           documentation:
             "Authoring or improving documentation content for a subject: creating, rewriting, expanding, restructuring, translating or updating READMEs, guides, tutorials, API references, release notes or wiki pages. Docs-only work stays Documentation, not Code, even across many files or when it involves reading source code, auditing pages, verifying commands, updating API docs or correcting outdated statements. Reviewing or proofreading an existing document for errors without rewriting or authoring new content is Document Review; a single typo or broken-link fix is General. Explaining in chat is Information. Crucial: if the work also adds or changes any code, script, generator, site configuration or theme, the task is Code even when the main deliverable is a README, guide or docs page.",
           "document-review":
             "Reviewing, proofreading, auditing or fact-checking an existing document for correctness and clarity without authoring new content or changing code: factual accuracy and unsupported claims, spelling or orthography, grammar, punctuation, syntax, agreement, terminology and formatting consistency, repeated words or phrases, monotonous sentence openings, overuse of filler, redundancy, contradictions and awkward or ambiguous wording. The deliverable is a report of issues with exact quoted text and concrete corrections; if the user asks to rewrite, expand, translate or write the content itself, that is Documentation. A single typo or quick mechanical fix is General, not a full review.",
+          media:
+            "Producing or editing voiceover/narration, audio mixes, video edits, compositing, motion graphics or post-production assets: the deliverable is a media asset, edit, project or render; software or code changes for media stay Code.",
           code:
             "A code, config or tooling job needing a plan and implementation: several dependent steps or requirements, multiple files or areas, a new module or subsystem, exploration plus implementation. A request that explicitly asks to fix, update, implement, add, refactor or change code is Code even when it starts by asking to research, read, inspect or explain how that code works. Includes combining documentation with code, scripts, generators or config, e.g. updating a README and adding a generator script, or writing docs and configuring a docs site build. Multiple requirements or 3+ actions are Code even in one file, unless every change is docs content only (Documentation). A request to review a pull request and then implement the fix is Code; review-only work is Code Review. A single small script or single-value config change is General.",
           "code-review":
@@ -4494,6 +4553,16 @@ export async function classifyWorkflowTask(
     ) {
       type = "code";
     }
+    if (
+      (type === "general" || type === "information" || type === "documentation" || type === "code") &&
+      workflowTaskSummaryRequestsMedia(requestSummary) &&
+      !workflowTaskSummaryRequestsCodeDevelopment(requestSummary)
+    ) {
+      type = "media";
+    }
+    if (type === "media" && workflowTaskSummaryRequestsCodeDevelopment(requestSummary)) {
+      type = "code";
+    }
     const probabilities = Object.values(answer.probabilities ?? {});
     return {
       type,
@@ -4523,7 +4592,7 @@ export function buildWorkflowTaskNote(type: WorkflowTaskType): string {
 export function buildWorkflowTaskRequestNote(): string {
   return (
     `[Task workflow]: Before starting, analyze what the user's request entails and call the \`${TASK_TYPE_TOOL}\` tool with a one-sentence summary of what the user is asking you to do, passed in the \`summary\` parameter. ` +
-    `Keep every distinct requirement or deliverable the request names, and state whether the request is a review-only check of an existing document or code change/PR rather than authoring, implementing or changing files; do not compress a list of requirements into one generic goal, because that detail decides between a Document Review, Code Review, Documentation, General and Code task. ` +
+    `Keep every distinct requirement or deliverable the request names, and state whether the request is a review-only check of an existing document or code change/PR rather than authoring, implementing or changing files; do not compress a list of requirements into one generic goal, because that detail decides between a Document Review, Code Review, Documentation, Media, General and Code task. ` +
     `Call it now, before any other tool; it is only available on this first model call of the opening request. ` +
     `The tool classifies this conversation and returns its workflow instructions; follow them and do not call the tool again on later prompts.`
   );

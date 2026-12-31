@@ -55,7 +55,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         name=TASK_TOOL,
         description=(
             "Classify the conversation once into one task workflow type "
-            "(information, general, documentation, document review, code, or code review). "
+            "(information, general, documentation, document review, media, code, or code review). "
             "Call once per conversation."
         ),
         parameters=_schema(
@@ -208,9 +208,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description=(
             "Read-only humanization helper. mode=\"audit\" scans writing for AI-slop phrases, "
             "structure tells and preserved-fact gaps (pass original=<source> when checking a "
-            "rewrite) or scans UI source for gradients, glows, emoji, bad spacing/type/copy and "
-            "motion slop. mode=\"guide\" returns the writing+voice contract or the UI direction, "
-            "pass order and tokens. Pass text or a workspace path; medium auto-detects prose vs UI."
+            "rewrite), or scans UI source for gradients, glows, emoji, bad spacing/type/copy and "
+            "motion slop. mode=\"guide\" returns the writing+voice contract, the UI direction, "
+            "pass order and tokens, or the voicing/audio/video/compositing guide. Pass text or a "
+            "workspace path; medium auto-detects prose vs UI."
         ),
         parameters=_schema(
             {

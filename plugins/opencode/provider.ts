@@ -239,7 +239,7 @@ export interface DecisionConfig {
   shellCwd?: string;
   // Workflow task type: on a conversation's opening prompt the plugin asks the
   // model for a one-sentence summary and classifies it (Information / General /
-  // Documentation / Document Review / Code / Code Review) with one typed
+  // Documentation / Document Review / Media / Code / Code Review) with one typed
   // question. The matching instruction payload is then injected for the rest
   // of that conversation. Default on; lives in the decision block because it
   // depends on the classifier endpoint.
@@ -275,9 +275,9 @@ export interface SystemOneConfig extends DecisionConfig {
   // by default and independent of the embeddings endpoint.
   toolSearch: boolean;
   // Task-type-aware humanization rules and the read-only cardinal_humanize
-  // writing/UI audit tool. True by default; it needs no model endpoint.
+  // writing/UI/media audit and guide tool. True by default; it needs no model endpoint.
   humanizer: boolean;
-  // Default voice preset for writing humanization guidance.
+  // Default voice preset for writing and voiceover script humanization guidance.
   humanizerVoice?: string;
   // Optional embeddings endpoint. Absent disables memory, semantic search and
   // the answer cache; the decision model and tool search still work.

@@ -18,7 +18,7 @@ verdict and Burst ownership/concurrency guards.
 
 - Call `systemone_task_type` **once per conversation**, early, with a one-sentence
   summary that keeps every distinct requirement. It selects Information,
-  General, Documentation, Document Review, Code or Code Review workflow
+  General, Documentation, Document Review, Media, Code or Code Review workflow
   instructions for the rest of the conversation. Do not reclassify in this
   conversation.
 - Run `systemone_check_confidence` in order with `kind="plan"` before starting,
@@ -37,8 +37,12 @@ verdict and Burst ownership/concurrency guards.
 workflow instructions and registers the read-only `cardinal_humanize` tool.
 Documentation gets the writing/voice contract and `humanizer_voice` preset
 (`crisp` default, `warm`, `expert`, `story`); Document Review gets the audit
-protocol; Code, Code Review and General prompts that mention a UI get the UI
-direction and nine-pass order. The tool never edits files:
+protocol; Media gets the voicing/audio/video/compositing post-production
+contract (write-for-the-ear scripts, pronunciation/pacing, source-first audio
+cleanup, loudness targets, motivated cuts/transitions, matched keying/tracking/
+lighting/grain, one motion/easing language, render verification); Code, Code
+Review and General prompts that mention a UI get the UI direction and nine-pass
+order. The tool never edits files:
 
 - `mode="audit"`, `medium="writing"` scans prose for AI-slop phrases and
   structure flags; pass `original=<source>` to report missing preserved facts
@@ -47,8 +51,12 @@ direction and nine-pass order. The tool never edits files:
 - `mode="audit"`, `medium="ui"` scans UI source for gradients, glows, emoji,
   arbitrary spacing, heavy type, copy slop, looping/layout animation and
   RTL/CJK issues. Pass `text` or a workspace-relative `path`.
-- `mode="guide"` returns the full writing+voice or UI guide (direction, passes,
-  tokens). Set `humanizer: false` to disable the notes and tool.
+- `mode="audit"`, `medium="media"` audits a media script or overlay UI and adds
+  the post-production reminder; pass `mode="guide"`, `medium="media"` for the
+  full voicing/audio/video/compositing guide.
+- `mode="guide"` returns the full writing+voice, UI or media guide (direction,
+  passes, tokens/QC targets). Set `humanizer: false` to disable the notes and
+  tool.
 
 ## Safety and retrieval
 
@@ -76,7 +84,7 @@ direction and nine-pass order. The tool never edits files:
 
 ## Short-term task memory (embeddings configured)
 
-In General, Documentation, Document Review, Code and Code Review work, `.ai/SHORTTERM.md` holds the current
+In General, Documentation, Document Review, Media, Code and Code Review work, `.ai/SHORTTERM.md` holds the current
 task's plan, findings and user decisions.
 
 - Use `cardinal_plan` for the approved goal list, `cardinal_progress` for status

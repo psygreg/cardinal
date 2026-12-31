@@ -609,6 +609,7 @@ export default Plugin.define({
       value === "general" ||
       value === "documentation" ||
       value === "document-review" ||
+      value === "media" ||
       value === "code" ||
       value === "code-review";
     // A successful read marks the session even when nothing was stored, so a
@@ -1454,8 +1455,9 @@ export default Plugin.define({
             if (humanization) event.system.push({ type: "text", text: humanization });
           }
           // Burst Mode is advertised only for General, Documentation, Document
-          // Review, Code and Code Review conversations, so simple prompts keep
-          // the single-threaded flow.
+          // Review, Code and Code Review conversations, so simple prompts and
+          // media production tasks (which need shell/media tools) keep the
+          // single-threaded flow.
           if (activeBurst && burstTaskEligible(workflowType)) {
             burstAdvertisedBySession.add(event.sessionID);
             event.system.push({ type: "text", text: buildBurstNote(activeBurst, workflowType) });
@@ -1486,14 +1488,15 @@ export default Plugin.define({
       } else if (activeBurst && primarySession) {
         // Without the task-type classifier there is nothing to gate on, so an
         // explicitly configured Burst Mode advertises itself and the main agent
-        // decides whether the request is general, documentation, a review or a code task.
+        // decides whether the request is general, documentation, a review, media
+        // production or a code task.
         burstAdvertisedBySession.add(event.sessionID);
         event.system.push({ type: "text", text: buildBurstNote(activeBurst) });
       }
 
       // ---- SUB-ROUTINE B2e: SHORT-TERM TASK MEMORY (.ai/SHORTTERM.md) ----
-      // General, documentation, document review, code and code review tasks
-      // accumulate findings across many tool calls.
+      // General, documentation, document review, media, code and code review
+      // tasks accumulate findings across many tool calls.
       // The reminder rides every model call of such a task so the cache is
       // consulted before extending the work, while reasoning blocks feed it in
       // the background. The file is only created inside an opted-in .ai/ dir.
@@ -1985,14 +1988,15 @@ export default Plugin.define({
     // TOOL: HUMANIZATION AUDIT / GUIDE
     // Read-only, deterministic, and task-type-aware: writing/voice audits for
     // Documentation and Document Review, UI audits for Code and General tasks
-    // that touch a frontend. It never edits files or source text.
+    // that touch a frontend, and a voicing/audio/video/compositing guide for
+    // Media tasks. It never edits files or source text.
     // ==========================================
     if (config.humanizer) {
       await ctx.tool.transform((editor) => {
         editor.add({
           name: HUMANIZE_TOOL,
           description:
-            "Read-only humanization helper. mode=\"audit\" scans writing for AI-slop phrases, structure tells and preserved-fact gaps (pass original=<source> when checking a rewrite) or scans UI source for gradients, glows, emoji, bad spacing/type/copy and motion slop. mode=\"guide\" returns the writing+voice contract or the UI direction, pass order and tokens. Pass text or a workspace path; medium auto-detects prose vs UI.",
+            "Read-only humanization helper. mode=\"audit\" scans writing for AI-slop phrases, structure tells and preserved-fact gaps (pass original=<source> when checking a rewrite) or scans UI source for gradients, glows, emoji, bad spacing/type/copy and motion slop; medium=\"media\" audits scripts/overlay UI and adds the post-production reminder. mode=\"guide\" returns the writing+voice contract, the UI direction, pass order and tokens, or the voicing/audio/video/compositing guide. Pass text or a workspace path; medium auto-detects prose vs UI.",
           input: {
             type: "object",
             properties: {
@@ -2003,8 +2007,8 @@ export default Plugin.define({
               },
               medium: {
                 type: "string",
-                enum: ["auto", "writing", "ui"],
-                description: "What to audit or guide; auto detects prose vs UI source.",
+                enum: ["auto", "writing", "ui", "media"],
+                description: "What to audit or guide; auto detects prose vs UI source; media returns the post-production guide or audits a script/overlay.",
               },
               text: {
                 type: "string",
@@ -2457,7 +2461,7 @@ export default Plugin.define({
     // The per-task thought cache. Reasoning blocks are summarized into the
     // Findings section in the background; these tools expose the read side and
     // the explicit write side (plan and goal status). The cache applies to
-    // general, documentation, document review, code and code review tasks and
+    // general, documentation, document review, media, code and code review tasks and
     // accumulate for the whole task.
     if (config.embeddings?.shortTerm) {
       const shortTermTaskOf = (sessionID: string): WorkflowTaskType | undefined =>
@@ -2467,7 +2471,7 @@ export default Plugin.define({
         editor.add({
           name: SHORT_TERM_REMINDER_TOOL,
           description:
-            "Read the findings and user decisions in the short-term task memory (.ai/SHORTTERM.md): the facts captured from your reasoning and the answers to your questions. Use it to reload what the task established instead of re-reading files. The plan and goal statuses are returned by cardinal_plan and cardinal_progress. General, documentation, document review, code and code review tasks only.",
+            "Read the findings and user decisions in the short-term task memory (.ai/SHORTTERM.md): the facts captured from your reasoning and the answers to your questions. Use it to reload what the task established instead of re-reading files. The plan and goal statuses are returned by cardinal_plan and cardinal_progress. General, documentation, document review, media, code and code review tasks only.",
           input: {
             type: "object",
             properties: {},
@@ -2481,7 +2485,7 @@ export default Plugin.define({
             const task = shortTermTaskOf(sessionID);
             if (!task || !shortTermMemoryEligible(task)) {
               return {
-                content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory applies to general, documentation, document review, code and code review tasks only.`,
+                content: `[${SHORT_TERM_REMINDER_TOOL}] Short-term memory applies to general, documentation, document review, media, code and code review tasks only.`,
               };
             }
             const ensured = await ensureShortTermMemory(root, sessionID, task);
@@ -2523,7 +2527,7 @@ export default Plugin.define({
             const task = shortTermTaskOf(sessionID);
             if (!task || !shortTermMemoryEligible(task)) {
               return {
-                content: `[${SHORT_TERM_PLAN_TOOL}] Short-term planning applies to general, documentation, document review, code and code review tasks only.`,
+                content: `[${SHORT_TERM_PLAN_TOOL}] Short-term planning applies to general, documentation, document review, media, code and code review tasks only.`,
               };
             }
             const snapshot = await writeShortTermPlan(root, sessionID, task, input?.goals);
@@ -2570,7 +2574,7 @@ export default Plugin.define({
             const task = shortTermTaskOf(sessionID);
             if (!task || !shortTermMemoryEligible(task)) {
               return {
-                content: `[${SHORT_TERM_PROGRESS_TOOL}] Short-term progress tracking applies to general, documentation, document review, code and code review tasks only.`,
+                content: `[${SHORT_TERM_PROGRESS_TOOL}] Short-term progress tracking applies to general, documentation, document review, media, code and code review tasks only.`,
               };
             }
             const result = await updateShortTermProgress(

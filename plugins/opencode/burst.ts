@@ -392,9 +392,11 @@ function parseLocalBaseURL(value: unknown, warn: (message: string) => void): str
 
 /**
  * Burst Mode targets the conversation types that actually fan out: General,
- * Documentation, Document Review, Code and Code Review. Mirrors the task-type
- * gate used elsewhere, but stays local because `burst.ts` is a leaf module that
- * must not import `decision.ts`.
+ * Documentation, Document Review, Code and Code Review. Media is intentionally
+ * excluded because voicing, audio, video and compositing work needs shell and
+ * media tools that Burst subagents do not have. Mirrors the task-type gate used
+ * elsewhere, but stays local because `burst.ts` is a leaf module that must not
+ * import `decision.ts`.
  */
 export function burstTaskEligible(taskType?: string): boolean {
   if (!taskType) return true;
@@ -2820,10 +2822,12 @@ export function buildBurstNote(config: BurstConfig, taskType?: string): string {
       ? "Documentation"
       : kind === "document-review"
         ? "Document Review"
-        : kind === "code"
-          ? "Code"
-          : kind === "code-review"
-            ? "Code Review"
+        : kind === "media"
+          ? "Media"
+          : kind === "code"
+            ? "Code"
+            : kind === "code-review"
+              ? "Code Review"
             : taskType;
   const concurrency = burstConcurrencyLine(config);
   const hasFetcher = config.fetcher;

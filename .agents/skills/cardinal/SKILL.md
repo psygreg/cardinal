@@ -77,25 +77,29 @@ conversation.
 - `decision.fallbackModel`, `decision.contextWindow`, and `decision.apiKey` are
   optional and live in the same block.
 - `decision.workflowTask` (default `true`) classifies the conversation's
-  opening request as Information, General, Documentation, Document Review, Code
-  or Code Review and injects the matching workflow instructions on every model
-  call. General covers tasks that do not fit the other workflows and should be
-  done straightforwardly and objectively; Documentation covers writing or
-  editing docs for a subject or set of subjects in one or many files, with
+  opening request as Information, General, Documentation, Document Review, Media,
+  Code or Code Review and injects the matching workflow instructions on every
+  model call. General covers tasks that do not fit the other workflows and
+  should be done straightforwardly and objectively; Documentation covers writing
+  or editing docs for a subject or set of subjects in one or many files, with
   investigation and fact verification but no code, config or product change;
   Document Review covers proofreading or auditing an existing document for
   factual accuracy, spelling, grammar, punctuation, syntax, terminology,
-  repetition and subtle writing mistakes without rewriting it; Code covers
-  planned code, config or tooling work and adds accuracy and cleanliness rules
-  such as following local conventions, running available linters, formatters,
-  type checks and tests, and keeping comments short and purposeful; Code Review
-  covers reviewing a pull request, diff, patch or contributed code for bugs,
-  unintended interactions with the existing codebase, missing case handling and
-  test gaps, confirming findings with temporary tests or harnesses when
-  practical. Documentation-only and review-only work stays on its own type; a
-  request to fix or implement changes is Code. A conversation keeps its first
-  classification; classifier failure leaves it uninjected. Only the main
-  conversation is classified; subagent child sessions are excluded.
+  repetition and subtle writing mistakes without rewriting it; Media covers
+  voicing, audio, video, compositing, motion graphics and post-production work
+  on media assets/edits/renders (software or code changes for media stay Code);
+  Code covers planned code, config or tooling work and adds accuracy and
+  cleanliness rules such as following local conventions, running available
+  linters, formatters, type checks and tests, and keeping comments short and
+  purposeful; Code Review covers reviewing a pull request, diff, patch or
+  contributed code for bugs, unintended interactions with the existing codebase,
+  missing case handling and test gaps, confirming findings with temporary tests
+  or harnesses when practical. Documentation-only and review-only work stays on
+  its own type; a media-production summary is promoted to Media unless it
+  explicitly requests code development, and a request to fix or implement
+  changes is Code. A conversation keeps its first classification; classifier
+  failure leaves it uninjected. Only the main conversation is classified;
+  subagent child sessions are excluded.
 - OpenCode Go uses the account signed in through the OpenCode integration; no
   separate key is needed. An explicit `decision.apiKey` (prefer `{env:NAME}`)
   still wins.
@@ -235,13 +239,16 @@ leaves the rules advisory.
 Without a `burst` block nothing is registered.
 
 Top-level tool-search toggle: `toolSearch` (`true`). Top-level humanization
-controls: `humanizer` (`true`) injects task-aware writing/UI rules and exposes
-the read-only `cardinal_humanize` tool; `humanizerVoice` (`crisp`; also `warm`,
-`expert`, `story`) picks the writing voice preset. The tool audits writing
-against theclaymethod/unslop's phrase/structure/constraint rules or UI source
-against heydamir/unslop's slop signs and returns a full guide; Documentation and
-Document Review get writing/audit notes, and Code/General prompts that touch a
-frontend get the UI direction and nine-pass order. Feature switches and
+controls: `humanizer` (`true`) injects task-aware writing/media/UI rules and
+exposes the read-only `cardinal_humanize` tool; `humanizerVoice` (`crisp`; also
+`warm`, `expert`, `story`) picks the writing/voiceover voice preset. The tool
+audits writing against theclaymethod/unslop's phrase/structure/constraint rules,
+audits UI source against heydamir/unslop's slop signs, audits media
+scripts/overlay UI with `medium="media"`, and returns a full writing, UI or
+media guide; Documentation and Document Review get writing/audit notes, Media
+gets the voicing/audio/video/compositing post-production note and guide, and
+Code/General prompts that touch a frontend get the UI direction and nine-pass
+order. Feature switches and
 defaults inside `embeddings`: `skillMinScore` (`0.2`, one global
 floor for every embedder), skill suggestions always use the full
 `suggest` policy (`skillSuggestions` / `skills` are accepted but ignored),
@@ -484,7 +491,7 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   compared with each skill description and the closest matches are suggested.
   Follow-up prompts are not re-checked; a skill drops out once loaded.
 - **Short-term task memory** (with embeddings, `embeddings.shortTerm`): a
-  General, Documentation, Document Review, Code or Code Review conversation keeps a `.ai/SHORTTERM.md` thought cache
+  General, Documentation, Document Review, Media, Code or Code Review conversation keeps a `.ai/SHORTTERM.md` thought cache
   for the current task. Only substantive findings are extracted from the
   agent's reasoning blocks — repository facts, function structures and call
   chains, web-fetched information, root causes and constraints — and accumulate
