@@ -23,6 +23,12 @@
     //   toolSearch            true (default) defers non-core tool definitions
     //                         behind cardinal_tool_search; false keeps every
     //                         tool description and schema visible.
+    //   humanizer             true (default) injects task-aware writing/voice
+    //                         (Documentation, Document Review) and UI unslop
+    //                         (frontend Code/General/Code Review) rules plus the
+    //                         read-only cardinal_humanize audit/guide tool.
+    //   humanizerVoice        "crisp" (default), "warm", "expert" or "story"
+    //                         writing voice preset.
     //
     // The `burst` block enables Burst Mode: general, documentation, document
     // review, code and code review conversations get `burst-explore` (read-only) and `burst-worker` (file
@@ -234,7 +240,11 @@
         // Tiny enhancer for a locally served main model. Default true; set
         // false to disable the task contract, per-round compaction and
         // tool-output compression. Remote main models are never enhanced.
-        "tinyEnhancer": true
+        "tinyEnhancer": true,
+        // Task-aware humanization notes and read-only cardinal_humanize
+        // writing/UI audit + guide tool. Default true.
+        "humanizer": true,
+        "humanizerVoice": "crisp"
         // Burst Mode is off unless a "burst" block is added here (or to any
         // entry below); setting its provider enables it automatically. See the
         // commented Burst Mode entry after this one.
@@ -420,6 +430,8 @@
     //     "agentDocs": "auto",
     //     "tinyEnhancer": true,
     //     "toolSearch": true,
+    //     "humanizer": true,
+    //     "humanizerVoice": "crisp",
     //     "burst": { "provider": "opencode-go" }
     //   }
     // },

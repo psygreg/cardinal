@@ -87,11 +87,15 @@ _UNIVERSAL_COMPACT = (
 _GUIDANCE = {
     "code": (
         "For code work: name the exact file or command, give the smallest working change, "
-        "show commands in one fenced block with no placeholders, and state how you verified it."
+        "show commands in one fenced block with no placeholders, and state how you verified it. "
+        "For UI work use a quiet tinted neutral palette with one accent, a 4px spacing grid, one "
+        "line icon set and no emoji or gradients/glows; keep real copy and data."
     ),
     "docs": (
         "For writing: follow the requested format and length, keep names, numbers and dates "
-        "exact, and say what is missing instead of filling gaps."
+        "exact, and say what is missing instead of filling gaps. Write plain direct prose: cut "
+        "stock AI phrases, filler, forced triads, binary contrasts and exaggerated claims; keep "
+        "facts, quotations and code unchanged."
     ),
     "web": (
         "For web work: use a short query, prefer authoritative sources, note dates, cite only "
@@ -111,8 +115,8 @@ _FINAL_RULE = {
     "general": "Final rule: call tools only when needed, then give the concise answer.",
 }
 _COMPACT_GUIDANCE = {
-    "code": "Exact paths/commands; smallest change; verify.",
-    "docs": "Requested format; exact names and numbers; invent nothing.",
+    "code": "Exact paths/commands; smallest change; quiet neutral UI, 4px grid, no emoji/glows; verify.",
+    "docs": "Requested format; exact names/numbers; plain direct prose, no AI filler or buzzwords; invent nothing.",
     "web": "Cite result URLs and dates; flag conflicts.",
     "tools": "Exact schema arguments; one tool at a time; read results.",
     "general": "Direct answer only.",

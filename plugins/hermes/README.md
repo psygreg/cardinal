@@ -3,8 +3,9 @@
 Cardinal adds a small embedding client and a tiny System One decision model to
 the Hermes agent loop. It supplies semantic search, durable and short-term
 memory, plan/confidence checks, a shell guardrail, an ACP edit-approval
-guardrail, loop detection, a tiny-model enhancer and Burst subagent
-orchestration. Every remote call fails open: a classifier or embeddings outage
+guardrail, loop detection, a tiny-model enhancer, task-aware humanization
+(writing/voice audits for Documentation and Document Review, UI unslopping for
+frontend work) and Burst subagent orchestration. Every remote call fails open: a classifier or embeddings outage
 may skip one suggestion, but it must not break the session or strand the agent
 without its tools. The shell guardrail is the only feature allowed to block an
 action on a safety verdict, and only on a confident danger score; the edit
@@ -80,6 +81,7 @@ precedence over these instructions and over remembered preferences.
 | `memory.py` | Project memory, short-term plan file and answer cache |
 | `user_memory.py` | Cross-project `USER_CARDINAL.md` preference memory |
 | `enhancer.py` | Tiny-model prompt/context helper and tool-output compression |
+| `humanizer.py` | Deterministic writing/UI humanization audits, preservation checks, voice presets and guides (`cardinal_humanize`); task-type notes |
 | `search.py` | Lexical tool deferral and `cardinal_tool_search` |
 | `burst.py` | Burst agents, delegation guards and `burst_wait` |
 | `runtime.py` | Hook and tool wiring shared by the two host adapters |

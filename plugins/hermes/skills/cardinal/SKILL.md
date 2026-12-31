@@ -31,6 +31,25 @@ verdict and Burst ownership/concurrency guards.
   final plan (once per plan change, not once per Burst assignment). The captured
   draft preserves matching goals' status and notes.
 
+## Humanization (default on)
+
+`humanizer` (default true) adds a task-aware humanization note next to the
+workflow instructions and registers the read-only `cardinal_humanize` tool.
+Documentation gets the writing/voice contract and `humanizer_voice` preset
+(`crisp` default, `warm`, `expert`, `story`); Document Review gets the audit
+protocol; Code, Code Review and General prompts that mention a UI get the UI
+direction and nine-pass order. The tool never edits files:
+
+- `mode="audit"`, `medium="writing"` scans prose for AI-slop phrases and
+  structure flags; pass `original=<source>` to report missing preserved facts
+  (numbers, dates, names, URLs, quotes). Quotes, code fences and blockquotes
+  are protected unless `include_quoted` is true.
+- `mode="audit"`, `medium="ui"` scans UI source for gradients, glows, emoji,
+  arbitrary spacing, heavy type, copy slop, looping/layout animation and
+  RTL/CJK issues. Pass `text` or a workspace-relative `path`.
+- `mode="guide"` returns the full writing+voice or UI guide (direction, passes,
+  tokens). Set `humanizer: false` to disable the notes and tool.
+
 ## Safety and retrieval
 
 - Shell calls pass an automatic guardrail: ordinary development commands go

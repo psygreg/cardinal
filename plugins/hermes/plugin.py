@@ -148,6 +148,16 @@ def _make_models(sdk: Any) -> dict[str, type]:
         query: str
         limit: int = 5
 
+    class HumanizeInput(ToolParams):
+        mode: str = "audit"
+        medium: str = "auto"
+        text: Optional[str] = None
+        path: Optional[str] = None
+        original: Optional[str] = None
+        genre: Optional[str] = None
+        preset: Optional[str] = None
+        include_quoted: bool = False
+
     class BurstWaitInput(ToolParams):
         ids: str = ""
         timeout_s: float = 30.0
@@ -162,6 +172,7 @@ def _make_models(sdk: Any) -> dict[str, type]:
         "PreferenceInput": PreferenceInput,
         "SearchInput": SearchInput,
         "ToolSearchInput": ToolSearchInput,
+        "HumanizeInput": HumanizeInput,
         "BurstWaitInput": BurstWaitInput,
     }
 
@@ -180,6 +191,7 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
     PreferenceInput = models["PreferenceInput"]
     SearchInput = models["SearchInput"]
     ToolSearchInput = models["ToolSearchInput"]
+    HumanizeInput = models["HumanizeInput"]
     BurstWaitInput = models["BurstWaitInput"]
     ToolCallType = getattr(sdk, "ToolCall", Any)
     decision_available = lambda: runtime.config.decision is not None
@@ -188,6 +200,7 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
         and bool(runtime.config.embeddings.base_url.strip())
     )
     burst_available = lambda: runtime.config.burst is not None and runtime.config.burst.enabled
+    humanizer_available = lambda: runtime.config.humanizer
 
     @plugin.tool(toolset="cardinal", available=decision_available)
     def systemone_task_type(ctx: ToolCallType, params: TaskInput) -> str:
@@ -275,6 +288,27 @@ def build_sdk_plugin(sdk: Any, runtime: CardinalRuntime) -> Any:
         key = _hook_key(ctx, ctx)
         return dispatch_tool(
             runtime, key, "cardinal_tool_search", {"query": params.query, "limit": params.limit}, cwd=_safe_cwd(ctx)
+        )
+
+    @plugin.tool(toolset="cardinal", available=humanizer_available)
+    def cardinal_humanize(ctx: ToolCallType, params: HumanizeInput) -> str:
+        """Audit writing or UI source for AI-slop tells, or return a humanization guide."""
+        key = _hook_key(ctx, ctx)
+        return dispatch_tool(
+            runtime,
+            key,
+            "cardinal_humanize",
+            {
+                "mode": params.mode,
+                "medium": params.medium,
+                "text": params.text,
+                "path": params.path,
+                "original": params.original,
+                "genre": params.genre,
+                "preset": params.preset,
+                "include_quoted": params.include_quoted,
+            },
+            cwd=_safe_cwd(ctx),
         )
 
     @plugin.tool(toolset="cardinal", available=burst_available)

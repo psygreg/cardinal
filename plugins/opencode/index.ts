@@ -13,6 +13,7 @@ import {
   SKILL_SUGGEST_MIN_SCORE,
 } from "./provider";
 import { registerObscuraIntegration, resolveObscuraConfig } from "./obscura";
+import { MAX_AUDIT_CHARS, humanizationNoteFor, humanizeRequest } from "./humanizer";
 import type { EmbeddingsConfig } from "./provider";
 import { configureInferenceGate } from "./runtime";
 import {
@@ -24,6 +25,7 @@ import {
   COMPACT_MIN_MESSAGES,
   CONFIDENCE_TOOL,
   EDIT_TOOLS,
+  HUMANIZE_TOOL,
   LOOP_FLUSH_THRESHOLD,
   LOOP_LEXICAL_SKIP_SIMILARITY,
   LOOP_LEXICAL_WARN_SIMILARITY,
@@ -1443,6 +1445,14 @@ export default Plugin.define({
       if (config.workflowTask && primarySession) {
         if (workflowType) {
           event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
+          if (config.humanizer) {
+            const humanization = humanizationNoteFor(
+              workflowType,
+              latestUserPromptBySession.get(event.sessionID) ?? "",
+              config.humanizerVoice,
+            );
+            if (humanization) event.system.push({ type: "text", text: humanization });
+          }
           // Burst Mode is advertised only for General, Documentation, Document
           // Review, Code and Code Review conversations, so simple prompts keep
           // the single-threaded flow.
@@ -1614,7 +1624,17 @@ export default Plugin.define({
       await ctx.session.hook("compaction", async (event) => {
         if (!config.workflowTask) return;
         const workflowType = await restoreWorkflowTaskType(event.sessionID);
-        if (workflowType) event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
+        if (workflowType) {
+          event.system.push({ type: "text", text: buildWorkflowTaskNote(workflowType) });
+          if (config.humanizer) {
+            const humanization = humanizationNoteFor(
+              workflowType,
+              latestUserPromptBySession.get(event.sessionID) ?? "",
+              config.humanizerVoice,
+            );
+            if (humanization) event.system.push({ type: "text", text: humanization });
+          }
+        }
       });
     }
 
@@ -1954,6 +1974,96 @@ export default Plugin.define({
             } catch (error: any) {
               return {
                 content: `[${TASK_TYPE_TOOL}] System One workflow classification failed (${error.message}). Continue without a workflow instruction set.`,
+              };
+            }
+          },
+        });
+      });
+    }
+
+    // ==========================================
+    // TOOL: HUMANIZATION AUDIT / GUIDE
+    // Read-only, deterministic, and task-type-aware: writing/voice audits for
+    // Documentation and Document Review, UI audits for Code and General tasks
+    // that touch a frontend. It never edits files or source text.
+    // ==========================================
+    if (config.humanizer) {
+      await ctx.tool.transform((editor) => {
+        editor.add({
+          name: HUMANIZE_TOOL,
+          description:
+            "Read-only humanization helper. mode=\"audit\" scans writing for AI-slop phrases, structure tells and preserved-fact gaps (pass original=<source> when checking a rewrite) or scans UI source for gradients, glows, emoji, bad spacing/type/copy and motion slop. mode=\"guide\" returns the writing+voice contract or the UI direction, pass order and tokens. Pass text or a workspace path; medium auto-detects prose vs UI.",
+          input: {
+            type: "object",
+            properties: {
+              mode: {
+                type: "string",
+                enum: ["audit", "guide"],
+                description: "audit to scan text/source; guide for the full checklist and rules.",
+              },
+              medium: {
+                type: "string",
+                enum: ["auto", "writing", "ui"],
+                description: "What to audit or guide; auto detects prose vs UI source.",
+              },
+              text: {
+                type: "string",
+                description: "Text or UI source to audit. Omit when passing path.",
+              },
+              path: {
+                type: "string",
+                description: "Optional workspace file to read and audit instead of text.",
+              },
+              original: {
+                type: "string",
+                description: "Original source for a writing rewrite, to report missing facts.",
+              },
+              genre: {
+                type: "string",
+                enum: ["prose", "docs", "social"],
+                description: "Writing genre for structure thresholds (default prose, or docs for markdown).",
+              },
+              preset: {
+                type: "string",
+                enum: ["crisp", "warm", "expert", "story"],
+                description: "Voice preset for writing guidance or task notes.",
+              },
+              include_quoted: {
+                type: "boolean",
+                description: "Also scan quoted text and Markdown blockquotes (off by default).",
+              },
+            },
+            additionalProperties: false,
+          },
+          execute: async (input: any, context: any) => {
+            const sessionID = String(context?.sessionID ?? "");
+            try {
+              const root = ctx.location?.directory || process.cwd();
+              const readFile = async (rawPath: string): Promise<string> => {
+                const fs = await import("node:fs/promises");
+                const path = await import("node:path");
+                const rootResolved = await fs.realpath(root).catch(() => path.resolve(root));
+                const candidate = path.isAbsolute(rawPath) ? rawPath : path.join(rootResolved, rawPath);
+                const resolved = await fs.realpath(candidate).catch(() => path.resolve(candidate));
+                if (resolved !== rootResolved && !resolved.startsWith(rootResolved + path.sep)) {
+                  throw new Error("path must be inside the workspace");
+                }
+                const stat = await fs.stat(resolved);
+                if (!stat.isFile()) throw new Error("path is not a readable file");
+                if (stat.size > MAX_AUDIT_CHARS) {
+                  throw new Error(`file exceeds ${MAX_AUDIT_CHARS} characters`);
+                }
+                return fs.readFile(resolved, "utf8");
+              };
+              const content = await humanizeRequest((input ?? {}) as Record<string, unknown>, {
+                taskType: sessionID ? workflowTaskTypeBySession.get(sessionID) : undefined,
+                voice: config.humanizerVoice,
+                readFile,
+              });
+              return { content };
+            } catch (error: any) {
+              return {
+                content: `[Humanization] Audit failed (${error?.message ?? error}); continue with your current approach.`,
               };
             }
           },

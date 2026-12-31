@@ -71,6 +71,7 @@ CORE_TOOL_NAMES: frozenset[str] = frozenset(
         "cardinal_reminder",
         "cardinal_plan",
         "cardinal_progress",
+        "cardinal_humanize",
         "burst_wait",
         TOOL_SEARCH_TOOL,
     }

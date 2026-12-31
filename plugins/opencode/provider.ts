@@ -274,6 +274,11 @@ export interface SystemOneConfig extends DecisionConfig {
   // their names but carry a one-token description stub until discovered. True
   // by default and independent of the embeddings endpoint.
   toolSearch: boolean;
+  // Task-type-aware humanization rules and the read-only cardinal_humanize
+  // writing/UI audit tool. True by default; it needs no model endpoint.
+  humanizer: boolean;
+  // Default voice preset for writing humanization guidance.
+  humanizerVoice?: string;
   // Optional embeddings endpoint. Absent disables memory, semantic search and
   // the answer cache; the decision model and tool search still work.
   embeddings?: EmbeddingsConfig;
@@ -760,6 +765,13 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
 
   const loopOpt = options.loopDetection as string | undefined;
   const docsOpt = options.agentDocs as string | undefined;
+  const voiceRaw =
+    typeof options.humanizerVoice === "string"
+      ? options.humanizerVoice
+      : typeof options.humanizer_voice === "string"
+        ? options.humanizer_voice
+        : "";
+  const voice = voiceRaw.trim().toLowerCase();
   return {
     ...decision,
     debugLog: typeof options.debugLog === "string" ? options.debugLog : undefined,
@@ -771,6 +783,8 @@ export function resolveConfig(options: Record<string, unknown>): SystemOneConfig
     agentDocs: docsOpt === "off" ? "off" : "auto",
     tinyEnhancer: options.tinyEnhancer !== false,
     toolSearch: options.toolSearch !== false,
+    humanizer: options.humanizer !== false,
+    humanizerVoice: ["crisp", "warm", "expert", "story"].includes(voice) ? voice : "crisp",
     embeddings,
     deprecations,
   };

@@ -523,10 +523,13 @@ const TINY_TASK_GUIDANCE: Record<TinyTaskKind, string> = {
   code:
     "For code or terminal work: name the exact file or command, give the smallest working change, " +
     "put commands in one fenced block with no placeholders, and state how you verified it. " +
-    "Do not paste whole files unless asked.",
+    "Do not paste whole files unless asked. For UI work use a quiet tinted neutral palette with " +
+    "one accent, a 4px spacing grid, one line icon set and no emoji or gradients/glows; keep real " +
+    "copy and data.",
   docs:
     "For writing: follow the requested format and length. Keep names, numbers, dates and decisions exact. " +
-    "For a summary, give the gist in one line, then 3-6 bullets. If the input is incomplete, say what is missing instead of filling it in.",
+    "For a summary, give the gist in one line, then 3-6 bullets. If the input is incomplete, say what is missing instead of filling it in. " +
+    "Write plain direct prose: cut stock AI phrases, filler, forced triads, binary contrasts and exaggerated claims; keep facts, quotations and code unchanged.",
   web:
     "For web work: use a short search query, prefer primary or authoritative sources, note dates, " +
     "and cite the URL for each claim. Summarize only what the results actually say; if they conflict, say so.",

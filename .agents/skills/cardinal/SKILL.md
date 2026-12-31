@@ -46,7 +46,7 @@ CLI may write a bare package string; the options belong in the object form:
 
 Only general features that do not depend on either endpoint stay at the top
 level: `debugLog`, `inferenceConcurrency`, `loopDetection`, `agentDocs`,
-`tinyEnhancer`, `toolSearch`, and the optional `obscura` block (disabled by
+`tinyEnhancer`, `toolSearch`, `humanizer`, `humanizerVoice`, and the optional `obscura` block (disabled by
 default, explicitly opt-in); see the Obscura integration section below.
 Everything model-specific belongs in the `decision`, `embeddings` or optional
 `burst` block. Old top-level decision keys and the
@@ -234,7 +234,14 @@ the `patch` refusal and lets broad searches and direct edits through; `"off"`
 leaves the rules advisory.
 Without a `burst` block nothing is registered.
 
-Top-level tool-search toggle: `toolSearch` (`true`). Feature switches and
+Top-level tool-search toggle: `toolSearch` (`true`). Top-level humanization
+controls: `humanizer` (`true`) injects task-aware writing/UI rules and exposes
+the read-only `cardinal_humanize` tool; `humanizerVoice` (`crisp`; also `warm`,
+`expert`, `story`) picks the writing voice preset. The tool audits writing
+against theclaymethod/unslop's phrase/structure/constraint rules or UI source
+against heydamir/unslop's slop signs and returns a full guide; Documentation and
+Document Review get writing/audit notes, and Code/General prompts that touch a
+frontend get the UI direction and nine-pass order. Feature switches and
 defaults inside `embeddings`: `skillMinScore` (`0.2`, one global
 floor for every embedder), skill suggestions always use the full
 `suggest` policy (`skillSuggestions` / `skills` are accepted but ignored),
@@ -460,7 +467,8 @@ texts, and a first semantic search indexes at most 48 new chunks per call.
   It routes each prompt to code/terminal, document, web or tool work with the
   embeddings model (lexical fallback, then a guarded typed decision fallback),
   injects a compact task contract on the prompt's first call and a reminder on
-  tool continuations, compacts history on every model call with a keep window
+  tool continuations (including plain-writing and quiet-UI rules), compacts
+  history on every model call with a keep window
   scaled to the model's real context (the same current-turn edit/write/cardinal
   pin applies), and extractively compresses long web/search/shell outputs
   against the user's request. `read`/`edit` payloads are never compressed.

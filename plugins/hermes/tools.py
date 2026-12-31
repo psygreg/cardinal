@@ -10,6 +10,7 @@ from .runtime import (
     CONFIDENCE_TOOL,
     FORGET_TOOL,
     FORGET_USER_TOOL,
+    HUMANIZE_TOOL,
     PLAN_TOOL,
     PROGRESS_TOOL,
     REMEMBER_TOOL,
@@ -203,6 +204,59 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
+        name=HUMANIZE_TOOL,
+        description=(
+            "Read-only humanization helper. mode=\"audit\" scans writing for AI-slop phrases, "
+            "structure tells and preserved-fact gaps (pass original=<source> when checking a "
+            "rewrite) or scans UI source for gradients, glows, emoji, bad spacing/type/copy and "
+            "motion slop. mode=\"guide\" returns the writing+voice contract or the UI direction, "
+            "pass order and tokens. Pass text or a workspace path; medium auto-detects prose vs UI."
+        ),
+        parameters=_schema(
+            {
+                "mode": {
+                    "type": "string",
+                    "enum": ["audit", "guide"],
+                    "default": "audit",
+                    "description": "audit to scan text/source; guide for the full checklist and rules.",
+                },
+                "medium": {
+                    "type": "string",
+                    "enum": ["auto", "writing", "ui"],
+                    "default": "auto",
+                    "description": "What to audit or guide; auto detects prose vs UI source.",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text or UI source to audit. Omit when passing path.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional workspace file to read and audit instead of text.",
+                },
+                "original": {
+                    "type": "string",
+                    "description": "Original source for a writing rewrite, to report missing facts.",
+                },
+                "genre": {
+                    "type": "string",
+                    "enum": ["prose", "docs", "social"],
+                    "description": "Writing genre for structure thresholds (default prose, or docs for markdown).",
+                },
+                "preset": {
+                    "type": "string",
+                    "enum": ["crisp", "warm", "expert", "story"],
+                    "description": "Voice preset for writing guidance or task notes.",
+                },
+                "include_quoted": {
+                    "type": "boolean",
+                    "description": "Also scan quoted text and Markdown blockquotes (off by default).",
+                },
+            },
+            [],
+        ),
+    ),
+    ToolSpec(
         name=BURST_WAIT_TOOL,
         description=(
             "Wait briefly for Burst subagents to become terminal and summarize their state."
@@ -285,6 +339,8 @@ def dispatch_tool(
         except (TypeError, ValueError):
             limit = 5
         return runtime.run_tool_search(key, str(payload.get("query", "")), limit)
+    if name == HUMANIZE_TOOL:
+        return runtime.cardinal_humanize(key, payload, cwd=cwd)
     if name == BURST_WAIT_TOOL:
         try:
             timeout_s = float(payload.get("timeout_s", 30))

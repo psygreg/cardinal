@@ -1,5 +1,6 @@
 import {
   CONFIDENCE_TOOL,
+  HUMANIZE_TOOL,
   MEMORY_FORGET_TOOL,
   MEMORY_TOOL,
   SEMANTIC_SEARCH_TOOL,
@@ -83,6 +84,7 @@ export const TOOL_SEARCH_CORE = new Set<string>([
   SHORT_TERM_REMINDER_TOOL,
   SHORT_TERM_PLAN_TOOL,
   SHORT_TERM_PROGRESS_TOOL,
+  HUMANIZE_TOOL,
   "obscura_fetch",
   "obscura_scrape",
   "obscura_identity",

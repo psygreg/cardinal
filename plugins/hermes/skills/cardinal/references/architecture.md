@@ -29,6 +29,7 @@ before config resolves; a missing backend disables only its dependent features.
 | `memory.py` | `.ai/LONGTERM.md` project memory, `.ai/SHORTTERM.md` plan/progress/findings (`cardinal_plan`, `cardinal_progress`, `cardinal_reminder`) and the semantic answer cache. |
 | `user_memory.py` | Cross-project `USER_CARDINAL.md` preference memory (`cardinal_remember_user`, `cardinal_forget_user`). |
 | `enhancer.py` | Tiny/local-model gating, task-routed compact prompt contracts, context compaction plan and extractive tool-output compression. |
+| `humanizer.py` | Deterministic writing/UI humanization audits, fact-preservation checks, voice presets, guides and task-type humanization notes; powers `cardinal_humanize`. |
 | `runtime.py` | Shared context, lifecycle, hook and tool logic, session-scoped state and per-call notes used by both host adapters. |
 | `tools.py` | Shared tool schemas and dispatch for the SDK and legacy adapters. |
 | `burst.py` | Burst-mode configuration, subagent guidance, concurrency guard and `burst_wait`. |
@@ -47,6 +48,7 @@ are operational guidance, not executable code.
 | Capability | Source | Enabled by | Behavior / limits |
 | --- | --- | --- | --- |
 | Workflow task type | `decision.py` | Decision model | One typed `choice` question per conversation from a one-sentence request summary; selects the persistent workflow instructions (Information, General, Documentation, Document Review, Code, Code Review). Classifier failure leaves the conversation unclassified. |
+| Humanization | `humanizer.py`, `runtime.py` | `humanizer` (default true) | Injects writing/voice rules for Documentation and audit rules for Document Review, and UI direction/nine-pass rules when a Code, Code Review or General prompt touches a frontend; exposes read-only `cardinal_humanize` (`audit` writing/UI or `guide`). Never edits files. |
 | Staged confidence | `decision.py` | Decision model | `systemone_check_confidence` grades coverage and quality at `plan`, `draft` and `final`; `CONTINUE` / `VERIFY` / `COMPLETE` / `RESTART` directs the next step. Outages fail open. |
 | Shell guardrail | `decision.py` | Decision model plus local pre-screen | Ordinary development commands are allowed without a model call; structural risks are confirmed by typed questions. Confident danger blocks the command, uncertain risk asks for approval. The only safety verdict allowed to block. |
 | Edit approval guardrail | `decision.py`, `acp_bridge.py` | Decision model plus `tool_request` middleware and ACP requester context | Auto-approves `write_file`/`patch` proposals that pass the sensitive-path/content pre-screen and a compact `noul` risk score at or below `0.35`; risky, dangerous, sensitive or unavailable verdicts delegate to the editor prompt. Oversized local requests shrink and retry without tripping the outage cooldown. |

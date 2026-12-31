@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 
 from . import burst as burst_module
 from . import enhancer
+from . import humanizer
 from .config import (
     PluginConfig,
     default_http_transport,
@@ -65,6 +66,7 @@ REMEMBER_USER_TOOL = "cardinal_remember_user"
 FORGET_USER_TOOL = "cardinal_forget_user"
 SEMANTIC_SEARCH_TOOL = "semantic_search"
 BURST_WAIT_TOOL = "burst_wait"
+HUMANIZE_TOOL = humanizer.HUMANIZE_TOOL
 
 MAIN_ONLY_TOOLS = frozenset(
     {
@@ -94,6 +96,7 @@ PLUGIN_TOOL_NAMES = frozenset(
         SEMANTIC_SEARCH_TOOL,
         TOOL_SEARCH_TOOL,
         BURST_WAIT_TOOL,
+        HUMANIZE_TOOL,
     }
 )
 
@@ -553,6 +556,15 @@ class CardinalRuntime:
         instructions = WORKFLOW_TASK_INSTRUCTIONS.get(task_type, WORKFLOW_TASK_INSTRUCTIONS["general"])
         return f"[Cardinal task workflow: {label}]\n{instructions}"
 
+    def _humanization_text(self, key: str) -> str:
+        if not self.config.humanizer:
+            return ""
+        return humanizer.humanization_note_for(
+            self._task_types.get(key),
+            self._queries.get(key, ""),
+            self.config.humanizer_voice,
+        )
+
     def _short_term_note(self, key: str) -> str:
         memory = self._eligible_short_term(key)
         if memory is None:
@@ -582,6 +594,7 @@ class CardinalRuntime:
         for marker in (
             "[Repository agent guidance]",
             "[Cardinal task workflow",
+            "[Humanization",
             "[Short-term task memory]",
             "[User preference memory]",
             "[Burst Mode]",
@@ -590,7 +603,7 @@ class CardinalRuntime:
         ):
             if marker not in part:
                 continue
-            if marker == "[Cardinal task workflow":
+            if marker in ("[Cardinal task workflow", "[Humanization"):
                 signature = part[part.find(marker) :].splitlines()[0].strip()
                 if signature and signature in existing_text:
                     return True
@@ -614,6 +627,9 @@ class CardinalRuntime:
         task = self._task_context_text(key)
         if task:
             parts.append(task)
+        humanized = self._humanization_text(key)
+        if humanized:
+            parts.append(humanized)
         burst = self._burst_guidance_text(key)
         if burst:
             parts.append(burst)
@@ -872,6 +888,41 @@ class CardinalRuntime:
         except Exception as exc:
             return f"Tool search failed: {exc}"
         return format_tool_search_outcome(outcome)
+
+    def cardinal_humanize(
+        self,
+        key: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        cwd: str | Path | None = None,
+    ) -> str:
+        if not self.config.humanizer:
+            return "[Humanization] Disabled by configuration (humanizer: false)."
+        root = self.root_for(key, cwd)
+
+        def read_file(raw_path: str) -> str:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            resolved = candidate.resolve()
+            root_resolved = root.resolve()
+            if resolved != root_resolved and root_resolved not in resolved.parents:
+                raise ValueError("path must be inside the workspace")
+            if not resolved.is_file():
+                raise FileNotFoundError("path is not a readable file")
+            if resolved.stat().st_size > humanizer.MAX_AUDIT_CHARS:
+                raise ValueError(f"file exceeds {humanizer.MAX_AUDIT_CHARS} characters")
+            return resolved.read_text(encoding="utf-8", errors="replace")
+
+        try:
+            return humanizer.humanize_request(
+                dict(payload or {}),
+                task_type=self._task_types.get(key),
+                voice=self.config.humanizer_voice,
+                read_file=read_file,
+            )
+        except Exception as exc:
+            return f"[Humanization] Audit failed ({exc}); continue with your current approach."
 
     def on_tool_started(self, key: str, tool_name: str, args: Mapping[str, Any] | None = None) -> None:
         return None

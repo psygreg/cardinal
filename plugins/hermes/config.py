@@ -80,6 +80,8 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "tiny_enhancer",
     "tool_search",
     "edit_guardrail",
+    "humanizer",
+    "humanizer_voice",
     "inference_concurrency",
     "decision_provider",
     "decision_model",
@@ -231,6 +233,8 @@ class PluginConfig:
     tiny_enhancer: bool = True
     tool_search: bool = True
     edit_guardrail: bool = True
+    humanizer: bool = True
+    humanizer_voice: str = "crisp"
     inference_concurrency: int = 4
 
     @property
@@ -830,6 +834,23 @@ def load_plugin_config(
         ),
         True,
     )
+    humanizer = coerce_bool(
+        _first_present(
+            _lookup(root, "humanizer"),
+            _lookup(root, "humanizer_enabled"),
+            _env_text(environ, "CARDINAL_HUMANIZER") or None,
+        ),
+        True,
+    )
+    humanizer_voice = coerce_str(
+        _first_present(
+            _lookup(root, "humanizerVoice"),
+            _lookup(root, "humanizer_voice"),
+            _env_text(environ, "CARDINAL_HUMANIZER_VOICE") or None,
+        )
+    ).lower()
+    if humanizer_voice not in {"crisp", "warm", "expert", "story"}:
+        humanizer_voice = "crisp"
     inference_concurrency = coerce_int(
         _first_present(
             _lookup(root, "inferenceConcurrency"),
@@ -857,6 +878,8 @@ def load_plugin_config(
         tiny_enhancer=tiny_enhancer,
         tool_search=tool_search,
         edit_guardrail=edit_guardrail,
+        humanizer=humanizer,
+        humanizer_voice=humanizer_voice,
         inference_concurrency=inference_concurrency,
     )
 

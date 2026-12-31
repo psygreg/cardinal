@@ -23,7 +23,8 @@ snake_case keys: `decision_provider`, `decision_model`, `decision_base_url`,
 `decision_timeout_ms`, `embeddings_provider`, `embeddings_model`,
 `embeddings_base_url`, `embeddings_timeout_ms`, the `embeddings_*` feature keys
 listed below, `debug_log`, `loop_detection`, `agent_docs`, `tiny_enhancer`,
-`tool_search`, `edit_guardrail`, `inference_concurrency`, `burst_enabled`,
+`tool_search`, `humanizer`, `humanizer_voice`, `edit_guardrail`,
+`inference_concurrency`, `burst_enabled`,
 `burst_enforce`, `burst_multi_limit`, `burst_provider`, `burst_base_url` and
 `burst_model`.
 
@@ -116,6 +117,8 @@ These are flat keys under `settings`, beside the optional legacy `decision`,
 | `agentDocs` / `agent_docs` | Agent-doc nudge mode, same values/default as loop detection. |
 | `tinyEnhancer` / `tiny_enhancer` | Tiny-model prompt and output enhancer, default true. |
 | `toolSearch` / `tool_search` | Lexical tool deferral plus `cardinal_tool_search`, default true. |
+| `humanizer` / `humanizer_enabled` | Task-aware writing/UI humanization notes and the `cardinal_humanize` tool, default true. |
+| `humanizerVoice` / `humanizer_voice` | Writing voice preset: `crisp` (default), `warm`, `expert`, `story`. |
 | `editGuardrail` / `edit_guardrail` | ACP file-edit approval automation, default true; inert without a decision model, disabled with false. |
 | `inferenceConcurrency` / `inference_concurrency` | Shared gate width, default 4, clamped 1–8. |
 
@@ -153,7 +156,8 @@ explicit settings keys.
   `CARDINAL_BURST_BASE_URL`, `CARDINAL_BURST_MODEL`.
 - Top level: `CARDINAL_DEBUG_LOG`, `CARDINAL_LOOP_DETECTION`,
   `CARDINAL_AGENT_DOCS`, `CARDINAL_TINY_ENHANCER`, `CARDINAL_TOOL_SEARCH`,
-  `CARDINAL_EDIT_GUARDRAIL`, `CARDINAL_INFERENCE_CONCURRENCY`.
+  `CARDINAL_EDIT_GUARDRAIL`, `CARDINAL_HUMANIZER`, `CARDINAL_HUMANIZER_VOICE`,
+  `CARDINAL_INFERENCE_CONCURRENCY`.
 
 Explicit settings keys win over env values. Empty values are treated as unset.
 Only placeholders belong in documentation: export real credentials in the

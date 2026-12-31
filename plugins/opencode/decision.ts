@@ -444,6 +444,7 @@ export const USER_MEMORY_FORGET_TOOL = "cardinal_forget_user";
 export const SHORT_TERM_REMINDER_TOOL = "cardinal_reminder";
 export const SHORT_TERM_PLAN_TOOL = "cardinal_plan";
 export const SHORT_TERM_PROGRESS_TOOL = "cardinal_progress";
+export const HUMANIZE_TOOL = "cardinal_humanize";
 export const SKILL_TOOL = "skill";
 export function contentToText(content: unknown): string {
   if (typeof content === "string") return content;

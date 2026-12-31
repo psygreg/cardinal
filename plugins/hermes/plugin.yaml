@@ -3,8 +3,8 @@ version: 1.0.0
 description: >-
   Puts embeddings and a tiny System One decision model in the Hermes agent loop
   for semantic search, memory, short-term planning, confidence checks, shell
-  guardrail, loop detection, tiny model enhancer and Burst subagent
-  orchestration.
+  guardrail, loop detection, tiny model enhancer, writing/UI humanization and
+  Burst subagent orchestration.
 config_schema:
   decision_provider:
     type: str
@@ -157,6 +157,19 @@ config_schema:
     type: bool
     default: true
     description: "Defer non-core tool schemas behind cardinal_tool_search."
+  humanizer:
+    type: bool
+    default: true
+    description: "Inject task-aware humanization rules and expose the read-only cardinal_humanize writing/UI audit tool."
+  humanizer_voice:
+    type: str
+    choices:
+      - crisp
+      - warm
+      - expert
+      - story
+    default: "crisp"
+    description: "Default voice preset for writing humanization guidance."
   edit_guardrail:
     type: bool
     default: true
@@ -197,6 +210,7 @@ provides_tools:
   - burst_wait
   - cardinal_forget
   - cardinal_forget_user
+  - cardinal_humanize
   - cardinal_plan
   - cardinal_progress
   - cardinal_remember
